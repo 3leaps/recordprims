@@ -7,6 +7,33 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ---
 
+## v0.1.1 - 2026-11-28
+
+Patch release pinned to `3leaps/crucible` `v0.2.14` (`38e40aa`), adding
+exact-pin serving, Go/Rust `store_invalid` stream-refusal parity, and the first
+release to include the `recordprims` Rust crate preview for crates.io
+publication from the common `v0.1.1` source tag.
+
+- `Stream.ReadServed` / `Stream::read_served` read one exact revision pin
+  through the serving path at one decision cut, collapsing non-servable pins to
+  `not_served`.
+- Go stream-path store refusals return `ErrStoreInvalid` (matching Rust), with
+  indeterminate outcomes preserved when met after durable progress
+  (`IsIndeterminate` in Go, `Error::StoreInvalidAfterProgress` in Rust).
+- First release to include the `recordprims` `0.1.1` Rust crate preview (plain
+  streams only), verified outside the checkout in CI; crates.io availability
+  follows the separate digest-gated registry publication step after the
+  immutable GitHub Release is published.
+- Contract pin moved to `3leaps/crucible` `v0.2.14` (`durable-record/v1`
+  unchanged; `record-collection/v0` vendored for contract checks only, with no
+  implementation yet).
+- One signed tag, `v0.1.1`, is the common source for the Go module and the
+  `recordprims` `0.1.1` Rust crate.
+
+Details: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
+
+---
+
 ## v0.1.0 - 2026-11-23
 
 The first minor release: the pure-Go `durable-record/v1` store
@@ -51,21 +78,3 @@ Rust twin and language bindings land before 0.1.0.
   module tag.
 
 Details: [docs/releases/v0.0.2.md](docs/releases/v0.0.2.md).
-
----
-
-## v0.0.1 - 2026-10-27
-
-The first tag: the foundation of a durable record store for the
-`durable-record/v1` contract, in pure Go. Pre-release; the API will change
-before 0.1.0.
-
-- Go module `github.com/3leaps/recordprims`, cgo-free, Go 1.26 or later.
-- A verified, confined store root with owner and permission checks on every
-  platform, and a filesystem allowlist.
-- A cross-process store lock.
-- Content-addressed bodies with publication leases, incarnations and
-  retention tombstones, idempotent by state.
-- One signed tag, `v0.0.1`. No registry package is published.
-
-Details: [docs/releases/v0.0.1.md](docs/releases/v0.0.1.md).
