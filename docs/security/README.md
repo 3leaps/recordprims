@@ -7,9 +7,8 @@ the first release, and landed through review.
 ## Release identity
 
 A release is one signed annotated tag, `vX.Y.Z`, at a commit of `main`. The
-tag releases the root Go module (`github.com/3leaps/recordprims`). The Rust
-crate is a preview in the repository and is not published; when it is, the
-same tag will cover it.
+tag releases the root Go module (`github.com/3leaps/recordprims`) and the
+`recordprims` Rust crate (`crates.io`) together.
 
 Each release page carries the source archive of the tagged commit, the
 license files and NOTICE, the committed public keys and fingerprints, and
@@ -33,6 +32,7 @@ signature is not independent authentication.
 | `keys/expected-fingerprints.txt` | Two lines: the OpenPGP primary fingerprint, then the minisign public-blob SHA-256 |
 | `keys/expected-fingerprints.ndjson` | The checker's fingerprint records for the same two keys |
 | `config/release/tagger-identity.txt` | The exact git tagger identity for release tags |
+| `config/release/publishable-crates.txt` | The ordered list of Rust crates published to crates.io |
 | `config/release/release-workflow.sha256` | Digests of every reviewed workflow and local action |
 
 ## Workflows
@@ -56,8 +56,8 @@ fingerprint covers the decoded public blob, not its comment or the whole file.
 
 ## Tags
 
-A release is one tag, `vX.Y.Z`, which releases the root Go module (and the
-Rust crate, once it is published). It must be annotated, signed by the
+A release is one tag, `vX.Y.Z`, which releases the root Go module and the
+`recordprims` Rust crate together. It must be annotated, signed by the
 committed signing subkey, tagged by the committed tagger identity, carry exactly the generated message
 (`recordprims X.Y.Z`), and
 point at a commit whose root `go.mod` declares `github.com/3leaps/recordprims`.
@@ -105,3 +105,13 @@ with the imported key (its `VALIDSIG` line must name the trusted subkey and
 primary), then `sha256sum --check SHA256SUMS`. Maintainers verify the whole
 published page with `make release-verify-published` (section 4 of the
 checklist).
+
+For the `recordprims` crate on crates.io, credential-free CI assembles the
+package archive before compilation, compiles and tests from that exact archive,
+confirms its SHA-256 is unchanged across verification, and records the archive
+and `release.yml` digests; the maintainer re-verifies the CI artifact,
+reproduces that `.crate` archive without compiling, uploads it only if its
+SHA-256 matches, and verifies both the crates.io sparse-index `cksum` and the
+downloaded `.crate` archive against that digest (`make
+release-crate-verify-published` provides the read-only check when index
+propagation or upload completion is uncertain; section 5 of the checklist).
