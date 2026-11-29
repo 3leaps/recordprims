@@ -83,6 +83,11 @@ jobs:
           python3 -B -E -c 'import yaml'
       - name: make check
         run: make check PYTHON=python3
+      - name: cargo publish dry-run
+        run: |
+          set -euo pipefail
+          dry_target="$(mktemp -d "$RUNNER_TEMP/cargo-dry-run.XXXXXX")"
+          CARGO_TARGET_DIR="$dry_target" cargo publish --dry-run --locked -p recordprims
       - name: Working tree unchanged by the gate
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -157,6 +162,11 @@ jobs:
           python3 -B -E -c 'import yaml'
       - name: make check
         run: make check PYTHON=python3
+      - name: cargo publish dry-run
+        run: |
+          set -euo pipefail
+          dry_target="$(mktemp -d "$RUNNER_TEMP/cargo-dry-run.XXXXXX")"
+          CARGO_TARGET_DIR="$dry_target" cargo publish --dry-run --locked -p recordprims
       - name: Working tree unchanged by the gate
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

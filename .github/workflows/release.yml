@@ -2,8 +2,9 @@
 #
 # On a v* tag: restore the annotated tag, verify it against the public pin and
 # anchors committed in the tagged commit with the digest-pinned checker, then
-# build the source archive of that exact commit. Both are kept as workflow
-# artifacts (release-identity, source).
+# build the source archive of that exact commit and verify the crates.io
+# package (credential-free). They are kept as workflow artifacts
+# (release-identity, source, crate-recordprims).
 #
 # This workflow holds no signing, release or registry authority. It is defined
 # by the tagged commit, so a green run is a consistency signal, not release
@@ -66,6 +67,7 @@ jobs:
           export RELEASE_DECERNOR_BIN
           ./scripts/release-validate-pin.sh
           ./scripts/verify-pinned-tag.sh
+          python3 -I -B scripts/release-source-check.py "$(git rev-parse "refs/tags/$RECORDPRIMS_RELEASE_TAG^{commit}")"
           version="$(tr -d '\r\n' < VERSION)"
           object="$(git rev-parse "refs/tags/$RECORDPRIMS_RELEASE_TAG")"
           commit="$(git rev-parse "refs/tags/$RECORDPRIMS_RELEASE_TAG^{}")"
@@ -128,3 +130,52 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           path: recordprims-${{ needs.verify.outputs.version }}-src.tar.gz
+  crate:
+    name: Verify crate package
+    needs: verify
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      options: --user 1001:1001
+    env:
+      HOME: /github/home
+      RUSTUP_HOME: /github/home/.rustup
+      CARGO_HOME: /github/home/.cargo
+      CARGO_TERM_COLOR: always
+      RUST_TOOLCHAIN: 1.88.0
+      PYTHONUTF8: "1"
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Confirm the annotated tag identity
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RECORDPRIMS_RELEASE_TAG: ${{ github.ref_name }}
+          RECORDPRIMS_EXPECTED_TAG_OBJECT: ${{ needs.verify.outputs.object }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          ./scripts/release-restore-tag-ref.sh
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # reviewed 2026-08-04 commit
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Verify the crate package (credential-free)
+        env:
+          RECORDPRIMS_RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/ci-crate-verify.sh recordprims "$RUNNER_TEMP/crate-verification"
+      - name: Upload the verified package and its record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: crate-recordprims
+          if-no-files-found: error
+          retention-days: 30
+          path: ${{ runner.temp }}/crate-verification/

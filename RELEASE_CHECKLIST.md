@@ -1,8 +1,8 @@
 # Release Checklist
 
 How a maintainer cuts a recordprims release. A release is one signed annotated
-tag, `vX.Y.Z`, at a commit of `main`; it releases the root Go module, and the
-Rust crate once that is published. The signing material and the trust rules are in
+tag, `vX.Y.Z`, at a commit of `main`; it releases the root Go module and the
+`recordprims` Rust crate together. The signing material and the trust rules are in
 [docs/security/README.md](docs/security/README.md).
 
 Signing, tagging, publishing and registry uploads are maintainer steps on the
@@ -204,3 +204,61 @@ commit's blobs and the staged files, and can run offline. Assets stage in
   GitHub to report the release immutable. A partial draft is refused.
 - [ ] `make release-verify-published`, and the same from a second checkout by
   someone other than the publisher.
+
+## 5. crates.io
+
+The publication steps never compile release code on the maintainer's machine
+and run only after the immutable GitHub Release page for `vX.Y.Z` is published.
+Credential-free CI (`Release` workflow, `Verify crate package` job) compiles
+and verifies the `recordprims` crate package at the workspace MSRV and records
+its SHA-256; the maintainer packages without compiling, must reproduce that
+archive byte for byte, and uploads through `scripts/release-cargo-provider.py`,
+a Cargo credential provider that releases the token only for `recordprims`,
+version `X.Y.Z` and that exact archive checksum.
+
+- [ ] The crates.io token is in a regular file outside the repository
+  (`RECORDPRIMS_CARGO_TOKEN_FILE`), and neither `~/.cargo/credentials*` nor
+  `CARGO_REGISTRY_TOKEN` / `CARGO_REGISTRIES_CRATES_IO_TOKEN` is present. Pass
+  `RECORDPRIMS_CARGO_TOKEN_FILE` only on the final publication command in a
+  clean shell with no `LD_*` or `DYLD_*` loader overrides (and `TMPDIR` pointing
+  to a private `0700` directory with no world-writable ancestors on Linux). For
+  the first publication (`v0.1.1`), use a short-lived token scoped to
+  publishing new crates, revoke it immediately afterwards, and configure crates.io
+  Trusted Publishing (or a crate-scoped update token) once `recordprims` exists
+  on crates.io.
+- [ ] `make release-crates-clean` so no `dist/crates/*.identity.json`,
+  `*.artifact.json` or `.crate` from an earlier release remains (this preserves
+  any publication attempt journals in `dist/crate-outcomes/`).
+- [ ] Confirm the `Verify crate package` job of the tag's `Release` workflow run
+  is green.
+- [ ] `make release-crates-fetch`: downloads `crate-recordprims` by its exact
+  numeric GitHub Actions artifact id from the successful `Release` run at the
+  anchored commit, verifies the artifact zip digest, `release.yml` workflow
+  digest, tag object, commit, run, attempt and archive SHA-256, and records the
+  artifact binding in `dist/crates/recordprims.artifact.json` (pin with
+  `RECORDPRIMS_CRATE_RUN_ID` if needed).
+- [ ] `make release-crate-dry-run`: packages `recordprims` locally without
+  compiling (`cargo package --no-verify --locked`), verifies `.cargo_vcs_info.json`
+  and confirms the archive SHA-256 equals the CI-verified archive; nothing is
+  uploaded.
+- [ ] `make release-crate-publish`: verifies the immutable GitHub Release page is
+  published for `vX.Y.Z`, re-fetches and verifies the live CI `crate-recordprims`
+  artifact into private state against `dist/crates/`, prompts for typed
+  confirmation (`recordprims`, or
+  `RECORDPRIMS_CRATE_PUBLISH_CONFIRM=recordprims@X.Y.Z:<sha256>` without a
+  terminal), durably claims the attempt in
+  `dist/crate-outcomes/crates-io-recordprims-X.Y.Z.outcome.json` before invoking
+  Cargo, uploads through `scripts/release-cargo-provider.py`, waits for the
+  sparse-index entry, and verifies both the sparse-index `cksum` and the
+  downloaded `.crate` archive against the CI-verified SHA-256. A version already
+  on the index or an existing unresolved `.outcome.json` is refused.
+- [ ] If upload acceptance, index propagation, or post-index archive download is
+  uncertain (`outcome-unknown` or `published-but-verification-failed` with
+  `reason: "download-failed"` in
+  `dist/crate-outcomes/crates-io-recordprims-X.Y.Z.outcome.json`), **never retry
+  blindly**: run the read-only `make release-crate-verify-published` (no registry
+  token needed) to inspect the sparse-index `cksum` and downloaded `.crate`
+  archive against the approved SHA-256. If it reports `complete`, publication
+  succeeded and no retry is needed; if a content mismatch is recorded in
+  `published-but-verification-failed`, stop and follow withdrawal/new-version
+  procedures rather than retrying.

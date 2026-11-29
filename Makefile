@@ -2,20 +2,28 @@
 #
 # `make check` is everything CI runs on one host.
 
+ifneq ($(filter release-crate-dry-run release-crate-publish release-crate-verify-published,$(MAKECMDGOALS)),)
+ifneq ($(filter-out release-crate-dry-run release-crate-publish release-crate-verify-published,$(MAKECMDGOALS)),)
+$(error release-crate-dry-run, release-crate-publish, and release-crate-verify-published must be invoked alone, not combined with other goals)
+endif
+SHELL := /bin/sh
+else
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 PYTHON ?= $(shell for p in python3 python3.14 python3.13 python3.12; do if command -v $$p >/dev/null 2>&1 && $$p -P -B -E -c 'import yaml' >/dev/null 2>&1; then echo $$p; exit 0; fi; done; echo python3)
 export PYTHON
+endif
 
 .DEFAULT_GOAL := help
 .PHONY: all help check check-platform precommit fmt fmt-check lint test test-go test-rust \
         example-check example-schemas lint-yaml fmt-yaml \
-        test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test contract-oracle conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test deny go-standalone surface-scan content-check \
+        test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test release-crates-check release-source-check contract-oracle conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test deny go-standalone surface-scan content-check \
         surface-tests prepush pr-final workflow-pin release-tooling-test checklist-targets doctor doctor-test \
         release-ceremony-test release-export-pin release-validate-pin release-insert-anchors \
         release-github-preflight release-preflight release-prepare-tag-message release-tag release-push-tag release-verify-tag \
         release-verify-remote-tag release-record-anchor release-download release-notes release-checksums \
         release-sign release-verify release-create-draft release-publish release-recover-draft release-verify-published \
+        release-crates-clean release-crates-fetch release-crate-dry-run release-crate-publish release-crate-verify-published \
         license-check license-check-test version version-check version-sync version-set version-patch \
         version-minor version-major build clean
 
@@ -24,7 +32,7 @@ all: check
 help: ## Show available targets
 	@awk 'BEGIN{FS=":.*## "} /^[a-z][a-z0-9-]*:.*## /{printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-check-platform: fmt-check lint test example-check test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test content-check surface-tests checklist-targets version-check license-check license-check-test ## Platform-native subset of check (no goneat, cargo-deny, or PyYAML required)
+check-platform: fmt-check lint test example-check test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test release-crates-check release-source-check conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test content-check surface-tests checklist-targets version-check license-check license-check-test ## Platform-native subset of check (no goneat, cargo-deny, or PyYAML required)
 
 check: check-platform contract-oracle workflow-pin release-tooling-test deny lint-yaml ## Everything CI runs on one host
 
@@ -63,6 +71,11 @@ checklist-targets: ## Every make target named in RELEASE_CHECKLIST.md exists
 release-tooling-test: ## Controls for the release tooling (synthetic; no keys or credentials)
 	@PYTHON=$(PYTHON) scripts/release-workflow-pin.test.sh
 	@scripts/release-restore-tag-ref.test.sh
+	@PYTHON=$(PYTHON) scripts/release-crates.test.sh
+	@PYTHON=$(PYTHON) scripts/release-source-check.test.sh
+	@PYTHON=$(PYTHON) scripts/check-registry-config.test.sh
+	@PYTHON=$(PYTHON) scripts/release-index-entry.test.sh
+	@scripts/release-crates-fetch.test.sh
 
 # The doctor reports maintainer host tools; its controls stub them on PATH with
 # symlinks, so they run on maintainer hosts (prepush), not on Windows CI.
@@ -82,12 +95,13 @@ release-ceremony-test: ## Synthetic release-ceremony controls (throwaway keys; m
 	@scripts/verify-pinned-tag.test.sh
 	@scripts/release-verify-published-tag.test.sh
 	@scripts/release-page.test.sh
+	@scripts/release-crate-publish.test.sh
 
 # Release
 # -----------------------------------------------------------------------------
 #
 # A release is one signed annotated tag, vX.Y.Z, at a commit of main; it
-# releases the root Go module (and the Rust crate once that is published). The tag is an
+# releases the root Go module and the recordprims Rust crate together. The tag is an
 # explicit input (RECORDPRIMS_RELEASE_TAG); it is never derived from VERSION,
 # git describe or the branch, and a bare RELEASE_TAG from any origin is refused
 # so it cannot stand in for it.
@@ -121,9 +135,14 @@ release-github-preflight: ## Read-only preflight for GitHub-hosted release setti
 release-preflight: ## Pre-tag gate on a clean main synced with origin
 	@source scripts/release-decernor.sh && resolve_release_decernor && echo "[ok] checker $$RELEASE_DECERNOR_BIN"
 	@test -z "$$(git status --porcelain)" || { echo "error: working tree not clean"; git status --short; exit 1; }
+	@for f in "$${CARGO_HOME:-$$HOME/.cargo}/credentials.toml" "$${CARGO_HOME:-$$HOME/.cargo}/credentials"; do \
+		test ! -e "$$f" || { echo "error: $$f exists; the release token lives only in RECORDPRIMS_CARGO_TOKEN_FILE"; exit 1; }; \
+	done
+	@test -z "$${CARGO_REGISTRY_TOKEN+x}$${CARGO_REGISTRIES_CRATES_IO_TOKEN+x}" || { echo "error: unset CARGO_REGISTRY_TOKEN"; exit 1; }
 	@test "$$(git symbolic-ref --quiet --short HEAD)" = main || { echo "error: release from main"; exit 1; }
 	git fetch --quiet origin main
 	@test "$$(git rev-parse HEAD)" = "$$(git rev-parse origin/main)" || { echo "error: HEAD differs from origin/main"; exit 1; }
+	@$(PYTHON) -I -B scripts/release-source-check.py HEAD
 	$(MAKE) release-github-preflight
 	$(MAKE) check doctor-test release-ceremony-test
 	RECORDPRIMS_SURFACE_SCAN_REQUIRED=1 RECORDPRIMS_SURFACE_SCOPE=release PYTHON=$(PYTHON) scripts/surface-scan.sh
@@ -198,6 +217,26 @@ release-verify-published: ## Download the published release and verify it
 	$(REQUIRE_RELEASE_TAG)
 	scripts/release-page.sh verify-published
 
+DIST_CRATES := dist/crates
+
+# Note: release-crates-clean removes only staged CI artifacts in dist/crates;
+# durable publication attempt journals in dist/crate-outcomes are preserved.
+release-crates-clean: ## Remove staged crate verification records from dist/crates (preserves dist/crate-outcomes)
+	rm -rf "$(DIST_CRATES)"
+
+release-crates-fetch: ## Fetch the CI-verified crate archive and identity record for the anchored tag
+	$(REQUIRE_RELEASE_TAG)
+	scripts/release-crates-fetch.sh "$(RECORDPRIMS_RELEASE_TAG)" recordprims "$(DIST_CRATES)"
+
+release-crate-dry-run: ## Package locally without compiling and compare byte for byte with the CI-verified archive
+	/bin/bash -p scripts/release-crate-publish.sh recordprims
+
+release-crate-publish: ## Upload the verified crate archive to crates.io through the digest-gated credential provider
+	/bin/bash -p scripts/release-crate-publish.sh --publish recordprims
+
+release-crate-verify-published: ## Read-only check of the sparse index and downloaded crate archive against the approved digest
+	/bin/bash -p scripts/release-crate-publish.sh --verify-published recordprims
+
 release-export-pin: ## One time: write the public signing pins for review (refuses overwrite)
 	scripts/release-export-pin.sh
 
@@ -259,6 +298,12 @@ crate-package: ## The Rust crate packages from its own directory, and its tests 
 
 crate-copies-check-test: ## crate-copies-check refuses planted drift
 	PYTHON=$(PYTHON) bash scripts/crate-copies-check.test.sh
+
+release-crates-check: ## Publishable crate list matches Cargo metadata and VERSION
+	@$(PYTHON) -I -B scripts/release-crates.py check
+
+release-source-check: ## Release source carries no Cargo config, build script, symlink or escaping path
+	@$(PYTHON) -I -B scripts/release-source-check.py HEAD
 
 contract-check-test: ## contract-check refuses malformed pins, uncovered files and byte drift
 	@PYTHON=$(PYTHON) scripts/contract-check.test.sh

@@ -97,7 +97,7 @@ release_source_tar() {
 }
 
 release_hash() {
-	python3 -I -B -c 'import hashlib, sys
+	"${PYTHON:-python3}" -I -B -c 'import hashlib, sys
 h = hashlib.new(sys.argv[1])
 with open(sys.argv[2], "rb") as f:
     for chunk in iter(lambda: f.read(1 << 20), b""):

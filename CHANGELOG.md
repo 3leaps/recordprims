@@ -36,6 +36,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   check keeps each copy equal to its source, and `make crate-package` runs the
   packaged crate's tests outside the checkout. Tests that read the checkout's
   shared fixtures skip in the package and are required in the checkout
+- Release tooling: CI runs `cargo publish --dry-run --locked -p recordprims`,
+  the release source is checked for Cargo and path safety before compilation,
+  and the `Release` workflow and maintainer ceremony verify and publish the
+  `recordprims` crate to crates.io through a digest-gated credential provider
 
 ## [0.1.0] - 2026-11-23
 
