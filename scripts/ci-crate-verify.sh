@@ -101,18 +101,7 @@ cp "$verify_tmp/ref/$crate-$version.crate" "$verify_tmp/work/$crate-$version.cra
 chmod 0644 "$verify_tmp/work/$crate-$version.crate"
 
 # 2. Extract and verify (compile + test) from that exact packaged archive.
-"$PYTHON_BIN" -I -B - "$verify_tmp/ref/$crate-$version.crate" "$verify_tmp/work/unpack" "$crate-$version" <<'PYUNPACK'
-import os
-import sys
-import tarfile
-
-archive_path, dest_dir, expected_prefix = sys.argv[1:4]
-with tarfile.open(archive_path, "r:gz") as tf:
-    tf.extractall(path=dest_dir, filter="data")
-pkg_dir = os.path.join(dest_dir, expected_prefix)
-if not os.path.isfile(os.path.join(pkg_dir, "Cargo.toml")):
-    raise SystemExit("error: unpacked crate archive has no Cargo.toml")
-PYUNPACK
+"$PYTHON_BIN" -I -B scripts/release-crates.py unpack "$verify_tmp/ref/$crate-$version.crate" "$verify_tmp/work/unpack" "$crate-$version"
 
 (
 	cd "$verify_tmp/work/unpack/$crate-$version"

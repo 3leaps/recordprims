@@ -72,6 +72,7 @@ release-tooling-test: ## Controls for the release tooling (synthetic; no keys or
 	@PYTHON=$(PYTHON) scripts/release-workflow-pin.test.sh
 	@scripts/release-restore-tag-ref.test.sh
 	@PYTHON=$(PYTHON) scripts/release-crates.test.sh
+	@PYTHON=$(PYTHON) scripts/ci-crate-verify.test.sh
 	@PYTHON=$(PYTHON) scripts/release-source-check.test.sh
 	@PYTHON=$(PYTHON) scripts/check-registry-config.test.sh
 	@PYTHON=$(PYTHON) scripts/release-index-entry.test.sh

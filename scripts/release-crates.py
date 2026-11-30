@@ -101,6 +101,110 @@ def check_vcs_info(crate_file, crate, version, commit, path):
         )
 
 
+def unpack_crate(crate_file, dest_dir, expected_prefix):
+    """Extract a .crate archive using Python 3.11.0-compatible validation of the
+    effective TarInfo members resolved by tarfile (regular files and directories
+    confined under expected_prefix; benign archive-level PAX metadata is allowed
+    so long as every effective member passes path, type, mode, and size checks)."""
+    if (
+        not expected_prefix
+        or "/" in expected_prefix
+        or "\\" in expected_prefix
+        or expected_prefix in (".", "..")
+    ):
+        raise ValueError(f"invalid expected crate prefix: {expected_prefix!r}")
+    if (
+        not os.path.isabs(dest_dir)
+        or os.path.islink(dest_dir.rstrip("/"))
+        or not os.path.isdir(dest_dir)
+        or os.listdir(dest_dir)
+    ):
+        raise ValueError("destination must be an existing empty non-symlink directory")
+    dest_real = os.path.realpath(dest_dir)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    seen = set()
+    with tarfile.open(crate_file, "r:gz") as archive:
+        members = archive.getmembers()
+        if not members:
+            raise ValueError(f"{crate_file} is empty")
+        for member in members:
+            raw_name = member.name
+            if (
+                not raw_name
+                or raw_name.startswith("/")
+                or "\\" in raw_name
+                or any(ord(ch) < 32 for ch in raw_name)
+            ):
+                raise ValueError(f"unsafe archive member path {raw_name!r}")
+            is_dir = member.type == tarfile.DIRTYPE
+            is_reg = member.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
+            if not (is_dir or is_reg):
+                raise ValueError(f"disallowed archive member type for {raw_name!r}")
+            if raw_name.endswith("/") and not is_dir:
+                raise ValueError(f"non-directory archive member ends with '/': {raw_name!r}")
+            trimmed = raw_name.rstrip("/")
+            parts = trimmed.split("/")
+            if (
+                not trimmed
+                or any(not seg or seg in (".", "..") for seg in parts)
+                or ":" in parts[0]
+                or parts[0] != expected_prefix
+            ):
+                raise ValueError(f"unsafe archive member path {raw_name!r}")
+            rel = "/".join(parts)
+            if rel in seen:
+                raise ValueError(f"duplicate archive member {rel!r}")
+            seen.add(rel)
+            if member.size < 0:
+                raise ValueError(f"negative archive member size for {raw_name!r}")
+            cur = dest_real
+            for seg in parts[:-1]:
+                cur = os.path.join(cur, seg)
+                if os.path.islink(cur):
+                    raise ValueError(f"symlinked parent directory for {raw_name!r}")
+                if not os.path.exists(cur):
+                    os.mkdir(cur, 0o755)
+                elif not os.path.isdir(cur):
+                    raise ValueError(f"non-directory parent for {raw_name!r}")
+            target = os.path.join(cur, parts[-1])
+            parent_real = os.path.realpath(os.path.dirname(target))
+            if parent_real != dest_real and not parent_real.startswith(dest_real + os.sep):
+                raise ValueError(f"archive member escapes destination: {raw_name!r}")
+            if is_dir:
+                if os.path.islink(target):
+                    raise ValueError(f"symlink at directory target {raw_name!r}")
+                if not os.path.exists(target):
+                    os.mkdir(target, 0o755)
+                elif not os.path.isdir(target):
+                    raise ValueError(f"file conflicts with directory {raw_name!r}")
+            else:
+                if len(parts) < 2:
+                    raise ValueError(f"regular file outside crate directory: {raw_name!r}")
+                mode = 0o755 if (member.mode & 0o111) else 0o644
+                src = archive.extractfile(member)
+                if src is None:
+                    raise ValueError(f"unreadable archive member {raw_name!r}")
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode)
+                written = 0
+                try:
+                    with src:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            off = 0
+                            while off < len(chunk):
+                                off += os.write(fd, chunk[off:])
+                            written += len(chunk)
+                finally:
+                    os.close(fd)
+                if written != member.size:
+                    raise ValueError(f"size mismatch extracting {raw_name!r}")
+    manifest_path = os.path.join(dest_real, expected_prefix, "Cargo.toml")
+    if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+        raise ValueError("unpacked crate archive has no Cargo.toml")
+
+
 def inside_tree(candidate: pathlib.Path, tree: pathlib.Path) -> bool:
     tree_st = os.stat(tree)
     tree_id = (tree_st.st_dev, tree_st.st_ino)
@@ -119,6 +223,9 @@ def main():
     args = sys.argv[1:]
     if len(args) == 6 and args[0] == "vcs-info":
         check_vcs_info(*args[1:])
+        return
+    if len(args) == 4 and args[0] == "unpack":
+        unpack_crate(*args[1:])
         return
     source_root = ROOT
     if args[:1] == ["--source-root"]:
