@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-28
+
 - `Stream.ReadServed` / `Stream::read_served`: read one exact pin through the
   serving path. It is a serve release whose selection is that pin, with the
   same hold, retirement and continuation checks at one cut, and it delivers at
@@ -31,7 +33,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Rust returns the new `Error::StoreInvalidAfterProgress` (code
   `store_invalid`). Go and Rust tests cover a refused journal and stream
   directory on open, release and append
-- Rust crate: packages from its own directory, with its own README. The shape
+- Rust crate: first release packaged for crates.io preview publication
+  (`recordprims` `0.1.1`), with crates.io availability following the separate
+  verified registry publication step after the release tag and GitHub release.
+  The crate packages from its own directory with its own README; the shape
   schemas, license texts and notice are copied into `crates/recordprims`, a
   check keeps each copy equal to its source, and `make crate-package` runs the
   packaged crate's tests outside the checkout. Tests that read the checkout's
@@ -152,7 +157,8 @@ The first tag. Pre-release; the API will change before 0.1.0.
   oracle, sibling-prim allow-list, exported-API scan, workflow digest pins, a
   vocabulary-free content check, and a maintainer public-surface scan
 
-[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/3leaps/recordprims/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/3leaps/recordprims/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/3leaps/recordprims/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/3leaps/recordprims/tree/v0.0.1

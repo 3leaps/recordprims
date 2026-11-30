@@ -20,7 +20,7 @@ filesystem.
 | Language | Package | Status |
 | --- | --- | --- |
 | Go | `github.com/3leaps/recordprims` | supported; the first implementation |
-| Rust | `recordprims` (crates.io) | preview, not yet published: store root, lock, bodies and plain streams (open, append, retire, protect, head, revisions, reconcile, release); continuations and compaction to follow |
+| Rust | `recordprims` (crates.io) | preview; packaged for crates.io publication from the release tag: store root, lock, bodies and plain streams (open, append, retire, protect, head, revisions, reconcile, release, read_served); continuations and compaction to follow |
 | TypeScript | `@3leaps/recordprims` (npm), from the Rust implementation | planned |
 | Python | `recordprims` (PyPI), from the Rust implementation | planned |
 
@@ -29,14 +29,14 @@ plan is recorded in [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindin
 
 ## Status
 
-0.1.0. What each surface promises:
+0.1.1. What each surface promises:
 
 | Surface | Status |
 | --- | --- |
-| `durable-record/v1` records written by the Go module | Conform to `durable-record/v1` as pinned, and later releases keep reading them. The contract itself is proposed and experimental upstream. |
+| `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned, and later releases keep reading them. The contract itself is proposed and experimental upstream. |
 | Go module | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
-| Local filesystem store format (`recordprims-fs/v2`) | Later 0.x releases open a store written by 0.1.0, or a store-format change ships with a documented migration and a changelog entry. |
-| Rust crate | Preview, not published. Plain streams only. |
+| Local filesystem store format (`recordprims-fs/v2`) | Later 0.x releases open a store written by 0.1.0 or 0.1.1, or a store-format change ships with a documented migration and a changelog entry. |
+| Rust crate | Preview. Plain streams only; crates.io availability follows the verified registry publication step for each release. |
 | Bucket stratum (`internal/stratum/bucketcas`) | Experimental and internal; no public API, not tested against a cloud storage provider. |
 | TypeScript and Python bindings | Planned. |
 
@@ -47,13 +47,15 @@ The Go module implements the `durable-record/v1` store (`recordprims-fs/v2`),
 passing all 400 vectors of the pinned `3leaps/crucible` `v0.2.14` contract: a
 verified, confined store root, the store lock, content-addressed bodies with
 designated-stream lifecycle and removal eligibility, streams (`OpenStream`,
-`Append`, `Retire`, `Protect`, `Reconcile`, `Head`, `Revisions`, `Release`),
+`Append`, `Retire`, `Protect`, `Reconcile`, `Head`, `Revisions`, `Release`,
+`ReadServed`),
 continuations, detached stream seals, sealed-continuation compaction with
 predecessor reclamation, and watermarked local stream indexes.
 
 The Rust crate implements the verified store root, the store lock,
 content-addressed bodies and plain streams: open, append, retire, protect,
-head, revisions, reconcile and release. It runs the `durable-record/v1`
+head, revisions, reconcile, release and read by pin (`read_served`). It runs
+the `durable-record/v1`
 vectors with its own ledger. A differential check runs the same operations
 through both implementations and requires identical bytes, and each opens
 stores the other wrote. Rust continuations and compaction, and the TypeScript
@@ -71,8 +73,10 @@ promise, and is not part of a release.
 
 ## Releases
 
-Each release is one signed tag, `vX.Y.Z`, covering the Go module (and the Rust
-crate once it is published). See [RELEASE_NOTES.md](RELEASE_NOTES.md) for recent releases,
+Each release has one signed tag, `vX.Y.Z`, as the common source for the Go
+module and (starting in `0.1.1`) the `recordprims` Rust crate; crates.io
+availability follows the separate verified registry publication step after the
+GitHub release is published. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for recent releases,
 [CHANGELOG.md](CHANGELOG.md) for the full history, and
 [docs/security/README.md](docs/security/README.md) for how to verify a release.
 
