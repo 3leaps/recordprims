@@ -7,12 +7,13 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ---
 
-## v0.1.1 - 2026-11-28
+## v0.1.2 - 2026-11-30
 
-Patch release pinned to `3leaps/crucible` `v0.2.14` (`38e40aa`), adding
-exact-pin serving, Go/Rust `store_invalid` stream-refusal parity, and the first
-release to include the `recordprims` Rust crate preview for crates.io
-publication from the common `v0.1.1` source tag.
+Patch release pinned to `3leaps/crucible` `v0.2.14` (`38e40aa`), with library
+code unchanged from `v0.1.1` (`v0.1.1` has a signed tag only and no GitHub
+Release or crates.io package), and the first GitHub Release to include the
+`recordprims` Rust crate preview for crates.io publication from the common
+`v0.1.2` source tag.
 
 - `Stream.ReadServed` / `Stream::read_served` read one exact revision pin
   through the serving path at one decision cut, collapsing non-servable pins to
@@ -20,15 +21,29 @@ publication from the common `v0.1.1` source tag.
 - Go stream-path store refusals return `ErrStoreInvalid` (matching Rust), with
   indeterminate outcomes preserved when met after durable progress
   (`IsIndeterminate` in Go, `Error::StoreInvalidAfterProgress` in Rust).
-- First release to include the `recordprims` `0.1.1` Rust crate preview (plain
-  streams only), verified outside the checkout in CI; crates.io availability
-  follows the separate digest-gated registry publication step after the
-  immutable GitHub Release is published.
+- Includes the `recordprims` `0.1.2` Rust crate preview (plain streams only),
+  verified outside the checkout in CI (with Python 3.11.0+ archive extraction);
+  crates.io availability follows the separate digest-gated registry publication
+  step after the immutable GitHub Release is published.
 - Contract pin moved to `3leaps/crucible` `v0.2.14` (`durable-record/v1`
   unchanged; `record-collection/v0` vendored for contract checks only, with no
   implementation yet).
-- One signed tag, `v0.1.1`, is the common source for the Go module and the
-  `recordprims` `0.1.1` Rust crate.
+- One signed tag, `v0.1.2`, is the common source for the Go module and the
+  `recordprims` `0.1.2` Rust crate.
+
+Details: [docs/releases/v0.1.2.md](docs/releases/v0.1.2.md).
+
+---
+
+## v0.1.1 - 2026-11-28
+
+Signed tag `v0.1.1` only; no GitHub Release or crates.io package was published
+for `0.1.1`. Superseded by `v0.1.2` with identical library code.
+
+- Added `Stream.ReadServed` / `Stream::read_served`, Go `ErrStoreInvalid`
+  stream-refusal parity (`Error::StoreInvalidAfterProgress` in Rust), the
+  `3leaps/crucible` `v0.2.14` contract pin, standalone `crates/recordprims`
+  packaging, and the digest-gated crates.io release tooling.
 
 Details: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
 
@@ -57,24 +72,3 @@ pinned `3leaps/crucible` `v0.2.10` contract.
   module tag.
 
 Details: [docs/releases/v0.1.0.md](docs/releases/v0.1.0.md).
-
----
-
-## v0.0.2 - 2026-11-11
-
-The pure-Go `durable-record/v1` store (`recordprims-fs/v2`), passing all 400
-vectors of the pinned `3leaps/crucible` `v0.2.10` contract. Pre-release; the
-Rust twin and language bindings land before 0.1.0.
-
-- Complete `durable-record/v1` journal and stream semantics in pure Go:
-  streams, continuations, detached seals, content writes, keyed idempotency,
-  protection holds, retirement, designated `body_removal_stream` recovery and
-  removal eligibility, and `Release` with callback-scoped reader revocation.
-- `recordprims-fs/v2` local filesystem store with watermarked stream indexes
-  (`heads.idx`, `keys.idx`, `records.idx`) and bounded partial-write abort, plus
-  the internal `ndjson-cas` conditional-PUT bucket stratum (`internal/stratum/bucketcas`).
-- Pinned to `3leaps/crucible` `v0.2.10` (`400 / 400` v1 conformance vectors).
-- One signed tag, `v0.0.2`. No registry package is published beyond the Go
-  module tag.
-
-Details: [docs/releases/v0.0.2.md](docs/releases/v0.0.2.md).

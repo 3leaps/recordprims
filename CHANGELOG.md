@@ -7,6 +7,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-30
+
+- Release tooling: replace `TarFile.extractall(..., filter="data")` in
+  `scripts/ci-crate-verify.sh` with a Python 3.11.0-compatible archive
+  extractor (`scripts/release-crates.py unpack`) and add
+  `scripts/ci-crate-verify.test.sh` to `make check`. Library code is unchanged
+  from `0.1.1` (`v0.1.1` has a signed tag only and no GitHub Release or
+  crates.io package)
+
 ## [0.1.1] - 2026-11-28
 
 - `Stream.ReadServed` / `Stream::read_served`: read one exact pin through the
@@ -157,7 +166,8 @@ The first tag. Pre-release; the API will change before 0.1.0.
   oracle, sibling-prim allow-list, exported-API scan, workflow digest pins, a
   vocabulary-free content check, and a maintainer public-surface scan
 
-[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/3leaps/recordprims/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/3leaps/recordprims/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/3leaps/recordprims/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/3leaps/recordprims/compare/v0.0.1...v0.0.2
