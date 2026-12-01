@@ -30,7 +30,7 @@ maintainer's machine. CI holds no signing, release or registry authority.
 
   ```bash
   export RECORDPRIMS_RELEASE_TAG="vX.Y.Z"                  # explicit; never derived
-  export RECORDPRIMS_TAG_MESSAGE_DIR="/path/outside/the/repository/$RECORDPRIMS_RELEASE_TAG"
+  export RECORDPRIMS_TAG_MESSAGE_DIR="$(mktemp -d)/$RECORDPRIMS_RELEASE_TAG"
   export RECORDPRIMS_DECERNOR_BIN=/absolute/path/to/decernor
   export RECORDPRIMS_TAGGER_NAME='3 Leaps Infosec Team'    # config/release/tagger-identity.txt
   export RECORDPRIMS_TAGGER_EMAIL=infosec@3leaps.net
@@ -41,16 +41,20 @@ maintainer's machine. CI holds no signing, release or registry authority.
   export LIMENSAFE_CATALOG_PATH=/path/outside/the/repository/catalog
   ```
 
-  `RECORDPRIMS_TAG_MESSAGE_DIR` must already exist as a directory outside the
-  repository whose basename equals `$RECORDPRIMS_RELEASE_TAG` (`mkdir -p
-  "$RECORDPRIMS_TAG_MESSAGE_DIR"` before `make release-prepare-tag-message`), and
-  `RECORDPRIMS_RELEASE_ANCHOR_FILE` must lie in an existing directory outside
-  the repository and not yet exist before `make release-record-anchor`. A bare
-  `RELEASE_TAG` is refused by `make`.
+  `RECORDPRIMS_TAG_MESSAGE_DIR` must resolve outside the repository to a
+  maintainer-owned, non-group/world-writable directory whose basename equals
+  `$RECORDPRIMS_RELEASE_TAG` under a maintainer-owned, non-group/world-writable
+  parent (for example `"$(mktemp -d)/$RECORDPRIMS_RELEASE_TAG"` in OS temp or a
+  private external release directory; `make release-prepare-tag-message`
+  creates the `$RECORDPRIMS_RELEASE_TAG` directory with mode `0700` if absent).
+  `RECORDPRIMS_RELEASE_ANCHOR_FILE` must lie in an existing durable directory
+  outside the repository (not OS temp, since later ceremony steps read it) and
+  not yet exist before `make release-record-anchor`. A bare `RELEASE_TAG` is
+  refused by `make`.
 
 Start each ceremony in a fresh shell on a clean `main`: load the maintainer
 environment file, check that it reports the intended `RECORDPRIMS_RELEASE_TAG`,
-create `$RECORDPRIMS_TAG_MESSAGE_DIR`, and run every later step in that shell.
+and run every later step in that shell.
 
 ## 0. First adoption only: public pins
 
@@ -173,7 +177,9 @@ commit's blobs and the staged files, and can run offline. Assets stage in
   tagged commit.
 - [ ] `make release-checksums`, then inspect `SHA256SUMS` and `SHA512SUMS`.
 - [ ] `make release-sign` with `RECORDPRIMS_MINISIGN_KEY`,
-  `RECORDPRIMS_PGP_KEY_ID` and `RECORDPRIMS_GPG_HOMEDIR`. It copies the set
+  `RECORDPRIMS_PGP_KEY_ID` and `RECORDPRIMS_GPG_HOMEDIR` (`minisign` prompts
+  `Password:` twice — once for `SHA256SUMS` and once for `SHA512SUMS` — to
+  unlock the secret key in `RECORDPRIMS_MINISIGN_KEY`). It copies the set
   to a sibling (`<dir>.signing.*`), runs every unsigned check on that copy (a
   stale manifest is refused before any signature), signs and verifies the
   copy, then swaps it in as a set: `<dir>` is renamed to `<dir>.unsigned`, the
@@ -221,11 +227,10 @@ version `X.Y.Z` and that exact archive checksum.
   `CARGO_REGISTRY_TOKEN` / `CARGO_REGISTRIES_CRATES_IO_TOKEN` is present. Pass
   `RECORDPRIMS_CARGO_TOKEN_FILE` only on the final publication command in a
   clean shell with no `LD_*` or `DYLD_*` loader overrides (and `TMPDIR` pointing
-  to a private `0700` directory with no world-writable ancestors on Linux). For
-  the first publication (`v0.1.1`), use a short-lived token scoped to
-  publishing new crates, revoke it immediately afterwards, and configure crates.io
-  Trusted Publishing (or a crate-scoped update token) once `recordprims` exists
-  on crates.io.
+  to a private `0700` directory with no world-writable ancestors on Linux). Use
+  a short-lived crate-scoped `publish-update` token for `recordprims` (crates.io
+  Trusted Publishing requires a separately reviewed workflow integration and is
+  not wired here).
 - [ ] `make release-crates-clean` so no `dist/crates/*.identity.json`,
   `*.artifact.json` or `.crate` from an earlier release remains (this preserves
   any publication attempt journals in `dist/crate-outcomes/`).
@@ -262,3 +267,6 @@ version `X.Y.Z` and that exact archive checksum.
   succeeded and no retry is needed; if a content mismatch is recorded in
   `published-but-verification-failed`, stop and follow withdrawal/new-version
   procedures rather than retrying.
+- [ ] Optional post-ceremony cleanup: `make release-clean` removes staged
+  `dist/release` and `dist/crates` artifacts while preserving durable
+  publication attempt journals in `dist/crate-outcomes/`.

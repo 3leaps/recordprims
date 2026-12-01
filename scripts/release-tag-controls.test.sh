@@ -105,6 +105,55 @@ printf 'hand edited\n' >"$prep/v$version.txt"
 expect_fail_with 'must be exactly' in_repo RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$prep" ./scripts/release-prepare-tag-message.py
 [[ "$(cat "$prep/v$version.txt")" == 'hand edited' ]]
 expect_fail_with 'must match VERSION' in_repo RECORDPRIMS_RELEASE_TAG=v0.0.1 RECORDPRIMS_TAG_MESSAGE_DIR="$fixture_dir/prep/v0.0.1" ./scripts/release-prepare-tag-message.py
+# Group/world-writable message directories, files, and group/world-writable parents are refused.
+world_parent="$fixture_dir/world-parent"
+mkdir -p "$world_parent"
+chmod 0777 "$world_parent"
+expect_fail_with 'parent must be owned by the current user and not group- or world-writable' \
+	in_repo RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$world_parent/v$version" ./scripts/release-prepare-tag-message.py
+chmod 0770 "$world_parent"
+expect_fail_with 'parent must be owned by the current user and not group- or world-writable' \
+	in_repo RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$world_parent/v$version" ./scripts/release-prepare-tag-message.py
+expect_fail_with 'parent must be owned by the current user and not group- or world-writable' \
+	in_repo RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$world_parent/missing-holder/v$version" ./scripts/release-prepare-tag-message.py
+[[ ! -e "$world_parent/v$version" && ! -e "$world_parent/missing-holder" ]]
+chmod 0700 "$world_parent"
+(
+	umask 0002
+	in_repo RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$fixture_dir/umask0002-holder/v$version" ./scripts/release-prepare-tag-message.py >/dev/null
+)
+[[ "$(call "tag_validated_message 'v$version'" RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$fixture_dir/umask0002-holder/v$version")" == "recordprims $version" ]]
+in_repo RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$world_parent/v$version" ./scripts/release-prepare-tag-message.py >/dev/null
+chmod 0770 "$world_parent"
+expect_fail_with 'parent must be owned by the current user and not group- or world-writable' msg "v$version" "$world_parent/v$version"
+chmod 0700 "$world_parent"
+[[ "$(call "tag_validated_message 'v$version'" RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$world_parent/v$version")" == "recordprims $version" ]]
+# A raw /tmp path (including macOS symlinked /tmp -> private/tmp) with a private
+# mktemp parent is accepted by both prepare and validation, while a symlink
+# inside a group-writable directory is refused.
+if [[ -d /tmp ]]; then
+	slash_tmp_parent="$(mktemp -d /tmp/recordprims-tag.XXXXXX)"
+	in_repo RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$slash_tmp_parent/v$version" ./scripts/release-prepare-tag-message.py >/dev/null
+	[[ "$(call "tag_validated_message 'v$version'" RECORDPRIMS_RELEASE_TAG="v$version" RECORDPRIMS_TAG_MESSAGE_DIR="$slash_tmp_parent/v$version")" == "recordprims $version" ]]
+	rm -rf "$slash_tmp_parent"
+fi
+ln -s "$world_parent" "$fixture_dir/group-holder-check"
+rm -f "$fixture_dir/group-holder-check"
+group_holder="$fixture_dir/group-holder"
+mkdir -p "$group_holder"
+ln -s "$world_parent" "$group_holder/link"
+chmod 0770 "$group_holder"
+expect_fail_with 'non-sticky ancestors must not be group- or world-writable' msg "v$version" "$group_holder/link/v$version"
+chmod 0700 "$group_holder"
+msg "v$version" "$group_holder/link/v$version" >/dev/null
+chmod 0775 "$prep"
+expect_fail_with 'not group- or world-writable' msg "v$version" "$prep"
+chmod 0700 "$prep"
+printf 'recordprims %s\n' "$version" >"$prep/v$version.txt"
+chmod 0664 "$prep/v$version.txt"
+expect_fail_with 'not group- or world-writable' msg "v$version" "$prep"
+chmod 0600 "$prep/v$version.txt"
+msg "v$version" "$prep" >/dev/null
 
 # The subkey selector must be the committed subkey, exact and with "!".
 call tag_selector RECORDPRIMS_PGP_KEY_ID='0123456789ABCDEF0123456789ABCDEF01234567!'

@@ -6,6 +6,7 @@
 # Source this file; it sets fixture_* variables and helpers.
 
 fixture_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+umask 022
 fixture_dir="$(cd "$(mktemp -d)" && pwd -P)"
 fixture_cleanup() {
 	gpgconf --homedir "$fixture_dir/gpg" --kill all >/dev/null 2>&1 || true

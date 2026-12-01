@@ -142,7 +142,25 @@ no_signatures
 mkdir "$dist.unsigned"
 expect_fail_with 'run make release-verify on' sign v0.1.0 "$dist"
 rmdir "$dist.unsigned"
-sign v0.1.0 "$dist" >/dev/null 2>&1
+sign_out="$fixture_dir/sign.out"
+sign v0.1.0 "$dist" >"$sign_out" 2>&1
+grep -Fq '=== Minisign Signatures ===' "$sign_out"
+grep -Fq "minisign prompts 'Password:' once per manifest (SHA256SUMS, then SHA512SUMS)" "$sign_out"
+grep -Fq '[1/2] Signing SHA256SUMS with minisign...' "$sign_out"
+grep -Fq '[2/2] Signing SHA512SUMS with minisign...' "$sign_out"
+grep -Fq '=== OpenPGP Signatures ===' "$sign_out"
+assert_no_secret_paths() {
+	if grep -Fq "$fixture_dir/minisign.key" "$1" || grep -Fq "$fixture_dir/gpg" "$1"; then
+		echo 'error: signing output leaked a secret key or homedir path' >&2
+		return 1
+	fi
+}
+assert_no_secret_paths "$sign_out"
+printf '%s\n' "$fixture_dir/minisign.key" >"$fixture_dir/leak-key.out"
+expect_fail assert_no_secret_paths "$fixture_dir/leak-key.out"
+printf '%s\n' "$fixture_dir/gpg" >"$fixture_dir/leak-gpg.out"
+expect_fail assert_no_secret_paths "$fixture_dir/leak-gpg.out"
+rm -f "$fixture_dir/leak-key.out" "$fixture_dir/leak-gpg.out"
 [[ -z "$(find "$(dirname "$dist")" -maxdepth 1 -name "$(basename "$dist").*")" ]]
 verify v0.1.0 "$dist" >/dev/null
 expect_fail_with 'does not hold exactly the release assets' sign v0.1.0 "$dist"
@@ -280,4 +298,23 @@ GIT_COMMITTER_NAME=fixture git -C "$repo" tag -f -a -m 'moved' v0.1.0 HEAD >/dev
 # check refuses a moved tag.
 expect_fail_with 'published tag differs from the anchor' sign v0.1.0 "$dist"
 expect_fail_with 'local v0.1.0 is not the anchored tag' run v0.1.0 bash -c 'source scripts/release-assets.sh; release_anchor; release_anchor_local'
+
+# release-clean removes staged dist/release and dist/crates while preserving
+# durable attempt journals in dist/crate-outcomes, even when Make staging
+# variables are overridden on the command line.
+clean_repo="$fixture_dir/clean-repo"
+mkdir -p "$clean_repo/dist/release/v0.1.2" "$clean_repo/dist/crates" "$clean_repo/dist/crate-outcomes" "$clean_repo/keep-external"
+cp "$fixture_root/Makefile" "$clean_repo/Makefile"
+printf 'staged\n' >"$clean_repo/dist/release/v0.1.2/asset"
+printf 'staged\n' >"$clean_repo/dist/crates/recordprims.identity.json"
+printf 'keep\n' >"$clean_repo/keep-external/sentinel"
+printf '{"status":"complete"}\n' >"$clean_repo/dist/crate-outcomes/crates-io-recordprims-0.1.2.outcome.json"
+env -u RELEASE_TAG make -s -C "$clean_repo" release-clean \
+	DIST_CRATES="$clean_repo/dist/crate-outcomes" \
+	DIST_RELEASE_ROOT="$clean_repo/keep-external" \
+	RECORDPRIMS_RELEASE_DIR="$clean_repo/keep-external"
+[[ ! -e "$clean_repo/dist/release" && ! -e "$clean_repo/dist/crates" ]]
+[[ -f "$clean_repo/dist/crate-outcomes/crates-io-recordprims-0.1.2.outcome.json" ]]
+[[ -f "$clean_repo/keep-external/sentinel" ]]
+
 echo '[ok] release page: anchor binding, CI archive or one-time backfill, tagged public files and notes, committed-key signatures, tamper refusals, one draft with every asset, publish of verified bytes only, immutable required'

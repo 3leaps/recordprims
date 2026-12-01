@@ -49,11 +49,27 @@ cp -pR "$dir/." "$stage/"
 # The copy is what the signers read: it must pass every unsigned check (no
 # signature yet, no stale manifest, no changed file).
 "$assets_root/scripts/release-verify-assets.sh" --unsigned "$stage" >/dev/null
+echo "Signing release manifests for $anchor_tag..."
+echo ""
+echo "=== Minisign Signatures ==="
+echo "Note: minisign prompts 'Password:' once per manifest (SHA256SUMS, then SHA512SUMS)"
+echo "      to unlock the secret key in RECORDPRIMS_MINISIGN_KEY."
+manifest_index=0
 for sums in SHA256SUMS SHA512SUMS; do
+	manifest_index=$((manifest_index + 1))
+	echo "[$manifest_index/2] Signing $sums with minisign..."
 	minisign -S -s "$key" -m "$stage/$sums" -x "$stage/$sums.minisig" -t "recordprims $anchor_tag $sums"
+	echo "[ok] Created $sums.minisig"
+done
+echo ""
+echo "=== OpenPGP Signatures ==="
+for sums in SHA256SUMS SHA512SUMS; do
+	echo "Signing $sums with OpenPGP subkey ${RECORDPRIMS_PGP_KEY_ID%!}..."
 	gpg --homedir "$home" --batch --yes --local-user "$RECORDPRIMS_PGP_KEY_ID" --armor --detach-sign \
 		--output "$stage/$sums.asc" "$stage/$sums"
+	echo "[ok] Created $sums.asc"
 done
+echo ""
 "$assets_root/scripts/release-verify-assets.sh" "$stage" >/dev/null
 
 # Promote the signed set: two renames on one filesystem, then drop the old set.
