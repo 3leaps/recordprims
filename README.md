@@ -29,13 +29,13 @@ plan is recorded in [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindin
 
 ## Status
 
-0.1.1. What each surface promises:
+0.1.2. What each surface promises:
 
 | Surface | Status |
 | --- | --- |
 | `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned, and later releases keep reading them. The contract itself is proposed and experimental upstream. |
 | Go module | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
-| Local filesystem store format (`recordprims-fs/v2`) | Later 0.x releases open a store written by 0.1.0 or 0.1.1, or a store-format change ships with a documented migration and a changelog entry. |
+| Local filesystem store format (`recordprims-fs/v2`) | Later 0.x releases open a store written by 0.1.x, or a store-format change ships with a documented migration and a changelog entry. |
 | Rust crate | Preview. Plain streams only; crates.io availability follows the verified registry publication step for each release. |
 | Bucket stratum (`internal/stratum/bucketcas`) | Experimental and internal; no public API, not tested against a cloud storage provider. |
 | TypeScript and Python bindings | Planned. |
