@@ -173,6 +173,7 @@ expect_rc "untracked-gitattributes" 2 "untracked .gitattributes present" sh -c "
 # or copy files on 'ln -s').
 R_NL="$TMP/r_nl"
 init_fixture "$R_NL"
+git -C "$R_NL" config core.protectNTFS false
 NL_BLOB=$(printf 'nl\n' | git -C "$R_NL" hash-object -w --stdin)
 printf '100644 blob %s\tfixtures/bad\nname.txt\0' "$NL_BLOB" | git -C "$R_NL" update-index -z --index-info
 git -C "$R_NL" commit -q -m "newline path"
@@ -180,6 +181,7 @@ expect_rc "newline-path" 2 "a selected path contains a newline" sh -c "cd '$R_NL
 
 R_QUOTE="$TMP/r_quote"
 init_fixture "$R_QUOTE"
+git -C "$R_QUOTE" config core.protectNTFS false
 printf '/\"quoted.txt -text -filter -ident -working-tree-encoding\n' >>"$R_QUOTE/.gitattributes"
 git -C "$R_QUOTE" add .gitattributes
 Q_BLOB=$(printf 'q\n' | git -C "$R_QUOTE" hash-object -w --stdin)
