@@ -3,7 +3,6 @@
 package fsroot
 
 import (
-	"os"
 	"syscall"
 )
 
@@ -16,8 +15,8 @@ const (
 	magicOverlay = 0x794C7630
 )
 
-func checkFSType(r *os.Root, opts Options) error {
-	d, err := r.Open(".")
+func checkFSType(r *Root, opts Options) error {
+	d, err := r.r.Open(".")
 	if err != nil {
 		return err
 	}

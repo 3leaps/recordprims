@@ -15,6 +15,10 @@ use std::io;
 pub enum ErrorCode {
     /// Store root or metadata failed structural/permission verification (`store_invalid`).
     StoreInvalid,
+    /// `open_existing` found no initialized store at the directory (`store_not_found`).
+    StoreNotFound,
+    /// `open_existing_stream` found no stream with that identifier (`stream_not_found`).
+    StreamNotFound,
     /// Another handle or process holds the store lock (`locked`).
     Locked,
     /// A caller-supplied argument violates the contract schema or domain (`schema`).
@@ -54,6 +58,8 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StoreInvalid => "store_invalid",
+            Self::StoreNotFound => "store_not_found",
+            Self::StreamNotFound => "stream_not_found",
             Self::Locked => "locked",
             Self::Schema => "schema",
             Self::Unauthorized => "unauthorized",
@@ -159,6 +165,10 @@ pub enum Error {
     /// entry the root refuses, found mid-operation. The outcome is
     /// indeterminate; reconcile or re-observe before retrying.
     StoreInvalidAfterProgress(String),
+    /// `open_existing` found no initialized store at the directory (absent path or empty valid directory).
+    StoreNotFound,
+    /// `open_existing_stream` found no stream with that identifier in the store.
+    StreamNotFound,
     /// Another process or handle holds the store lock.
     Locked,
     /// Caller input failed contract schema or domain validation.
@@ -264,6 +274,8 @@ impl Error {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::StoreInvalid(_) | Self::StoreInvalidAfterProgress(_) => ErrorCode::StoreInvalid,
+            Self::StoreNotFound => ErrorCode::StoreNotFound,
+            Self::StreamNotFound => ErrorCode::StreamNotFound,
             Self::Locked => ErrorCode::Locked,
             Self::Schema(_) => ErrorCode::Schema,
             Self::Unauthorized => ErrorCode::Unauthorized,
@@ -331,6 +343,8 @@ impl fmt::Display for Error {
                     write!(f, "recordprims: invalid store: {detail}")
                 }
             }
+            Self::StoreNotFound => write!(f, "recordprims: store not found"),
+            Self::StreamNotFound => write!(f, "recordprims: stream not found"),
             Self::Locked => write!(f, "recordprims: store is locked"),
             Self::Schema(detail) => {
                 if detail.is_empty() {

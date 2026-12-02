@@ -296,16 +296,26 @@ func TestReleaseSinkRevocationShortReadAndReentry(t *testing.T) {
 	}
 
 	// 3. Same-goroutine reentry inside Frame (even with context.Background()) returns ErrSinkReentered.
-	var reentryErr error
+	var reentryHeadErr, reentryOpenErr, reentryOpenExistingErr, reentryCloseErr error
 	_, _ = st.Release(ctx, UseRequest{Purpose: PurposeServe}, &collectSink{
 		fn: func(_ context.Context, _ FrameHeader, r io.Reader) error {
-			_, _, reentryErr = st.Head("r1")
+			_, _, reentryHeadErr = st.Head("r1")
+			_, reentryOpenErr = s.OpenStream("notes", ModeSingleRevision)
+			_, reentryOpenExistingErr = s.OpenExistingStream("notes", ModeSingleRevision)
+			reentryCloseErr = s.Close()
 			_, _ = io.ReadAll(r)
 			return nil
 		},
 	})
-	if !errors.Is(reentryErr, ErrSinkReentered) {
-		t.Fatalf("same-goroutine reentry: want ErrSinkReentered, got %v", reentryErr)
+	for name, rerr := range map[string]error{
+		"Head":               reentryHeadErr,
+		"OpenStream":         reentryOpenErr,
+		"OpenExistingStream": reentryOpenExistingErr,
+		"Close":              reentryCloseErr,
+	} {
+		if !errors.Is(rerr, ErrSinkReentered) {
+			t.Fatalf("same-goroutine reentry (%s): want ErrSinkReentered, got %v", name, rerr)
+		}
 	}
 
 	// 4. Panic inside Frame still revokes the retained reader and clears the reentry guard.

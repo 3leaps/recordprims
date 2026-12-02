@@ -22,7 +22,7 @@ use crate::journal::{self, pin_node, State};
 use crate::shape;
 use crate::store::{
     create_stream_journal, hex_encode, map_jfile_err, read_file_verified, stream_dir,
-    stream_journal_file, valid_digest, valid_stream_id, Pin, Store,
+    stream_journal_file, valid_digest, valid_stream_id, Pin, Store, StoreInner,
 };
 use crate::wire::{self, Kind, Member, Node, MAX_SAFE_INTEGER};
 
@@ -459,6 +459,33 @@ impl std::fmt::Debug for Stream<'_> {
     }
 }
 
+/// An owned handle to one content stream inside a [`Store`].
+///
+/// Unlike [`Stream`], `OwnedStream` holds a shared reference to the underlying
+/// store (`Arc`) rather than borrowing [`Store`] by lifetime, so a caller can
+/// hold both in one struct or drop [`Store`] while keeping `OwnedStream` open.
+///
+/// Advisory store locks are acquired per operation and released before each
+/// operation returns; the confined root directory handle is released when the
+/// last [`Store`] or `OwnedStream` handle drops. Calling [`Store::close`] marks
+/// the shared store closed so subsequent operations on both [`Store`] and any
+/// `OwnedStream` return [`Error::Closed`].
+#[derive(Clone)]
+pub struct OwnedStream {
+    store: Store,
+    id: String,
+    mode: Mode,
+}
+
+impl std::fmt::Debug for OwnedStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedStream")
+            .field("id", &self.id)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
 pub(crate) struct Replayed {
     pub(crate) st: State,
     jpath: String,
@@ -701,10 +728,62 @@ impl Store {
         mode: Mode,
         continues: Option<Continues>,
     ) -> Result<Stream<'_>, Error> {
+        self.open_stream_inner(id, mode, continues, true)
+    }
+
+    /// Opens or creates the content stream `id` in `mode`, returning an
+    /// [`OwnedStream`] that keeps the store alive without borrowing `self`.
+    pub fn open_stream_owned(
+        &self,
+        id: &str,
+        mode: Mode,
+        continues: Option<Continues>,
+    ) -> Result<OwnedStream, Error> {
+        self.open_stream_inner(id, mode, continues, true)
+            .map(Stream::into_owned)
+    }
+
+    /// Opens an existing content stream `id` in `mode` without creating a
+    /// stream directory, journal, or index files. Returns
+    /// [`Error::StreamNotFound`] when the stream does not exist, serializes
+    /// through the store's advisory lock, and refuses the designated
+    /// body-removal stream with [`Error::Schema`].
+    pub fn open_existing_stream(
+        &self,
+        id: &str,
+        mode: Mode,
+        continues: Option<Continues>,
+    ) -> Result<Stream<'_>, Error> {
+        self.open_stream_inner(id, mode, continues, false)
+    }
+
+    /// Opens an existing content stream `id` in `mode` without creating a
+    /// stream directory, journal, or index files, returning an [`OwnedStream`].
+    pub fn open_existing_stream_owned(
+        &self,
+        id: &str,
+        mode: Mode,
+        continues: Option<Continues>,
+    ) -> Result<OwnedStream, Error> {
+        self.open_stream_inner(id, mode, continues, false)
+            .map(Stream::into_owned)
+    }
+
+    fn open_stream_inner(
+        &self,
+        id: &str,
+        mode: Mode,
+        continues: Option<Continues>,
+        create: bool,
+    ) -> Result<Stream<'_>, Error> {
+        self.inner.check_reentry()?;
         if !valid_stream_id(id) {
             return Err(Error::schema("invalid stream id"));
         }
-        if id == self.profile.runtime.body_removal_stream {
+        if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Closed);
+        }
+        if id == self.inner.profile.runtime.body_removal_stream {
             return Err(Error::schema(format!(
                 "{id} is the designated body-removal stream"
             )));
@@ -712,23 +791,26 @@ impl Store {
         if continues.is_some() {
             return Err(Error::ContinuationUnsupported);
         }
-        self.with_lock(|| {
+        self.inner.with_lock(|| {
             let sdir = stream_dir(id);
-            if !self.dir_exists(&sdir)? {
-                let now = format_instant(self.clock.now());
+            if !self.inner.dir_exists(&sdir)? {
+                if !create {
+                    return Err(Error::StreamNotFound);
+                }
+                let now = format_instant(self.inner.clock.now());
                 return create_stream_journal(
-                    &self.root,
-                    self.fso,
-                    &self.appender,
+                    &self.inner.root,
+                    self.inner.fso,
+                    &self.inner.appender,
                     id,
                     mode.as_str(),
-                    &self.profile.runtime.failure_model,
+                    &self.inner.profile.runtime.failure_model,
                     &now,
                     None,
                     false,
                 );
             }
-            let rep = self.replay_stream(id)?;
+            let rep = self.inner.replay_stream_mode(id, create)?;
             if rep.mode != Some(mode) {
                 return Err(Error::schema("stream mode mismatch"));
             }
@@ -740,9 +822,19 @@ impl Store {
             mode,
         })
     }
+}
 
+impl StoreInner {
     /// Reads and validates a content stream's journal under the store lock.
     pub(crate) fn replay_stream(&self, id: &str) -> Result<Replayed, Error> {
+        self.replay_stream_mode(id, true)
+    }
+
+    pub(crate) fn replay_stream_mode(
+        &self,
+        id: &str,
+        sync_indexes: bool,
+    ) -> Result<Replayed, Error> {
         let sdir = stream_dir(id);
         for marker in ["SEALED", "reclaimed.json", "stream-seal.json"] {
             if self.exists(&format!("{sdir}/{marker}"))? {
@@ -750,7 +842,23 @@ impl Store {
             }
         }
         let jpath = stream_journal_file(id);
-        let raw = read_file_verified(&self.root, &jpath, self.fso, MAX_JOURNAL_BYTES)?;
+        let raw = match read_file_verified(&self.root, &jpath, self.fso, MAX_JOURNAL_BYTES) {
+            Ok(b) => b,
+            Err(Error::Io {
+                class: IoClass::NotFound,
+                ..
+            }) => {
+                if self.dir_exists(&sdir)? {
+                    return Err(Error::store_invalid("stream journal missing"));
+                }
+                return Err(Error::Io {
+                    op: "read",
+                    class: IoClass::NotFound,
+                    indeterminate: false,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let (nodes, damage) = parse_stream_prefix(&raw)?;
         if let Some(d) = damage {
             return Err(d);
@@ -780,7 +888,9 @@ impl Store {
         if st.stream() != id {
             return Err(Error::journal_invalid("stream_mismatch"));
         }
-        self.sync_stream_indexes(&sdir, &st, &raw)?;
+        if sync_indexes {
+            self.sync_stream_indexes(&sdir, &st, &raw)?;
+        }
         Ok(Replayed {
             last_seq: i64::try_from(st.len()).unwrap_or(i64::MAX),
             st,
@@ -824,6 +934,16 @@ impl Store {
 }
 
 impl Stream<'_> {
+    /// Converts this borrowed stream handle into an [`OwnedStream`] by cloning
+    /// the shared store reference.
+    pub fn into_owned(self) -> OwnedStream {
+        OwnedStream {
+            store: self.store.clone(),
+            id: self.id,
+            mode: self.mode,
+        }
+    }
+
     /// The stream's identifier.
     pub fn id(&self) -> &str {
         &self.id
@@ -858,7 +978,7 @@ impl Stream<'_> {
         let rec_digest =
             canon::digest(&wire::encode(&rec)).map_err(|_| Error::schema("record digest"))?;
         let key = w.idempotency_key.as_str();
-        let store = self.store;
+        let store = &*self.store.inner;
         let out = store.with_lock(|| {
             let mut rep = store.replay_stream(&self.id)?;
             if rep.last_seq >= MAX_SAFE_INTEGER {
@@ -1010,7 +1130,7 @@ impl Stream<'_> {
         }
         let att = format_instant(attempted_at);
         parse_instant(&att)?;
-        let store = self.store;
+        let store = &*self.store.inner;
         let node = store.with_lock(|| {
             let rep = store.replay_stream(&self.id)?;
             let now = store.now_micros();
@@ -1059,7 +1179,7 @@ impl Stream<'_> {
                 return Err(Error::schema("idempotency key invalid"));
             }
         }
-        let store = self.store;
+        let store = &*self.store.inner;
         store.with_lock(|| {
             let mut rep = store.replay_stream(&self.id)?;
             if rep.last_seq >= MAX_SAFE_INTEGER {
@@ -1163,7 +1283,7 @@ impl Stream<'_> {
         if str_at(&rn, "stream") != self.id {
             return Err(Error::schema("protection request stream mismatch"));
         }
-        let store = self.store;
+        let store = &*self.store.inner;
         store.with_lock(|| {
             let mut rep = store.replay_stream(&self.id)?;
             if rep.last_seq >= MAX_SAFE_INTEGER {
@@ -1211,7 +1331,7 @@ impl Stream<'_> {
         if !valid_record_id(record_id) {
             return Err(Error::schema("invalid record_id"));
         }
-        let store = self.store;
+        let store = &*self.store.inner;
         store.with_lock(|| {
             let rep = store.replay_stream(&self.id)?;
             Ok(rep.st.head_pin(record_id).map(|hp| HeadInfo {
@@ -1226,7 +1346,7 @@ impl Stream<'_> {
         if !valid_record_id(record_id) {
             return Err(Error::schema("invalid record_id"));
         }
-        let store = self.store;
+        let store = &*self.store.inner;
         store.with_lock(|| {
             let rep = store.replay_stream(&self.id)?;
             let retired = rep.st.is_retired(record_id);
@@ -1287,7 +1407,7 @@ impl Stream<'_> {
         sink: Option<&mut dyn ReleaseSink>,
     ) -> Result<(ReleaseResult, ReleaseMeta), Error> {
         let meta = std::cell::Cell::new(ReleaseMeta::default());
-        let store = self.store;
+        let store = &*self.store.inner;
         let refused = |reason: &str, cut: u64| ReleaseResult {
             outcome: ReleaseOutcome::Refused,
             refusal_reason: Some(reason.to_owned()),
@@ -1616,7 +1736,7 @@ pub(crate) struct ReleaseGuard<'a> {
 }
 
 impl<'a> ReleaseGuard<'a> {
-    fn enter(store: &'a Store) -> Self {
+    fn enter(store: &'a StoreInner) -> Self {
         *store
             .release_thread
             .lock()
@@ -1630,5 +1750,80 @@ impl<'a> ReleaseGuard<'a> {
 impl Drop for ReleaseGuard<'_> {
     fn drop(&mut self) {
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl OwnedStream {
+    /// Borrows this owned handle as a [`Stream`].
+    pub fn as_stream(&self) -> Stream<'_> {
+        Stream {
+            store: &self.store,
+            id: self.id.clone(),
+            mode: self.mode,
+        }
+    }
+
+    /// The stream's identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The stream's revision mode.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Appends or revises one record under `w.idempotency_key`.
+    pub fn append(&self, w: &Write) -> Result<Receipt, Error> {
+        self.as_stream().append(w)
+    }
+
+    /// Looks up `key` in the stream's idempotency window without modifying the journal.
+    pub fn reconcile(&self, key: &str, attempted_at: Instant) -> Result<Reconciliation, Error> {
+        self.as_stream().reconcile(key, attempted_at)
+    }
+
+    /// Retires `record_id` on this stream.
+    pub fn retire(
+        &self,
+        record_id: &str,
+        reason: RetireReason,
+        key: Option<&str>,
+    ) -> Result<RetireResult, Error> {
+        self.as_stream().retire(record_id, reason, key)
+    }
+
+    /// Evaluates and records a tombstoning or restoration request.
+    pub fn protect(&self, req: &ProtectionRequest) -> Result<ProtectionReceipt, Error> {
+        self.as_stream().protect(req)
+    }
+
+    /// Returns the latest revision of `record_id` on this stream, if any.
+    pub fn head(&self, record_id: &str) -> Result<Option<HeadInfo>, Error> {
+        self.as_stream().head(record_id)
+    }
+
+    /// Lists every revision of `record_id` on this stream in revision order.
+    pub fn revisions(&self, record_id: &str) -> Result<Vec<RevisionView>, Error> {
+        self.as_stream().revisions(record_id)
+    }
+
+    /// Evaluates `req` at the stream's current cut and streams eligible frames to `sink`.
+    pub fn release(
+        &self,
+        req: &UseRequest,
+        sink: Option<&mut dyn ReleaseSink>,
+    ) -> Result<ReleaseResult, Error> {
+        self.as_stream().release(req, sink)
+    }
+
+    /// Reads one exact `pin` through the serving path.
+    pub fn read_served(
+        &self,
+        pin: &Pin,
+        closure: UseClosure,
+        sink: Option<&mut dyn ReleaseSink>,
+    ) -> Result<ServedRead, Error> {
+        self.as_stream().read_served(pin, closure, sink)
     }
 }

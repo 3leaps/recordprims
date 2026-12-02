@@ -28,8 +28,9 @@ use crate::lock::FileLock;
 use crate::store::FILE_DIAG_KEY;
 use crate::store::{
     hex_encode, init, open, BodyRef, InitOptions, OpenOptions, Store, DEFAULT_BODY_REMOVAL_STREAM,
-    DEFAULT_IDEMPOTENCY_WINDOW, FILE_ATTEMPT_KEY, FILE_STORE, KEY_LEN,
+    DEFAULT_IDEMPOTENCY_WINDOW, FILE_ATTEMPT_KEY, FILE_LOCK, FILE_STORE, KEY_LEN,
 };
+use crate::stream::{Mode, RetireReason, UseClosure, Write, WriteOutcome};
 use crate::wire::MAX_SAFE_INTEGER;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -142,13 +143,16 @@ fn put(s: &Store, b: &[u8]) -> (BodyRef, PublicationLease) {
 }
 
 fn state_of(s: &Store, b: &[u8]) -> BodyStateKind {
-    s.with_lock(|| {
-        let desig = s.read_designated_state()?;
-        let d = digest_of(b);
-        let st = s.eval_body_state(&desig, digest_hex(&d), b.len() as i64)?;
-        Ok(st.kind)
-    })
-    .expect("state_of")
+    s.inner
+        .with_lock(|| {
+            let desig = s.inner.read_designated_state()?;
+            let d = digest_of(b);
+            let st = s
+                .inner
+                .eval_body_state(&desig, digest_hex(&d), b.len() as i64)?;
+            Ok(st.kind)
+        })
+        .expect("state_of")
 }
 
 fn test_prov() -> Provenance {
@@ -178,9 +182,9 @@ fn expire(clk: &StepClock) {
     clk.advance(DEFAULT_PENDING_BODY_TTL + Duration::from_secs(1));
 }
 
-fn fail_at(s: &mut Store, phase: &'static str) {
+fn fail_at(s: &Store, phase: &'static str) {
     let fired = Arc::new(AtomicBool::new(false));
-    s.hook = Some(Arc::new(move |p| {
+    s.set_hook(Some(Arc::new(move |p| {
         if p == phase && !fired.swap(true, Ordering::SeqCst) {
             return Err(Error::Io {
                 op: "write",
@@ -189,16 +193,17 @@ fn fail_at(s: &mut Store, phase: &'static str) {
             });
         }
         Ok(())
-    }));
+    })));
 }
 
 fn set_incarnation(s: &Store, b: &[u8], n: u64) {
-    s.with_lock(|| {
-        s.ensure_body_dirs()?;
-        let d = digest_of(b);
-        s.write_incarnation(digest_hex(&d), n)
-    })
-    .expect("set_incarnation");
+    s.inner
+        .with_lock(|| {
+            s.inner.ensure_body_dirs()?;
+            let d = digest_of(b);
+            s.inner.write_incarnation(digest_hex(&d), n)
+        })
+        .expect("set_incarnation");
 }
 
 #[test]
@@ -206,8 +211,8 @@ fn test_init_open_round_trip() {
     let (s, _td, _clk) = open_body_store();
     assert_eq!(s.store_id().len(), 32);
     assert_eq!(s.idempotency_window(), DEFAULT_IDEMPOTENCY_WINDOW);
-    assert_eq!(s.attempt_key.len(), KEY_LEN);
-    assert_eq!(s.diag_key.len(), KEY_LEN);
+    assert_eq!(s.inner.attempt_key.len(), KEY_LEN);
+    assert_eq!(s.inner.diag_key.len(), KEY_LEN);
     let prof = s.profile();
     assert_eq!(prof.runtime.stratum, "journal-files");
     assert_eq!(
@@ -234,8 +239,7 @@ fn test_open_refuses_v1_store_format() {
             ..Default::default()
         },
     )
-    .err()
-    .expect("want error");
+    .expect_err("want error");
     assert_eq!(err.code(), ErrorCode::StoreInvalid);
     assert!(
         err.to_string().contains("pre-journal store format"),
@@ -281,7 +285,7 @@ fn test_store_ids_are_unique_and_key_tampering_refused() {
     let (a, td_a, _) = open_body_store();
     let (b, _td_b, _) = open_body_store();
     assert_ne!(a.store_id(), b.store_id());
-    assert_ne!(a.attempt_key, b.attempt_key);
+    assert_ne!(a.inner.attempt_key, b.inner.attempt_key);
     drop(a);
 
     fs::write(td_a.path().join(FILE_ATTEMPT_KEY), b"short").unwrap();
@@ -292,8 +296,7 @@ fn test_store_ids_are_unique_and_key_tampering_refused() {
             ..Default::default()
         },
     )
-    .err()
-    .unwrap();
+    .unwrap_err();
     assert_eq!(err.code(), ErrorCode::StoreInvalid);
 }
 
@@ -312,8 +315,7 @@ fn test_open_refuses_permissive_key_and_hardlinked_file() {
             ..Default::default()
         },
     )
-    .err()
-    .unwrap();
+    .unwrap_err();
     assert_eq!(err.code(), ErrorCode::StoreInvalid);
     fs::set_permissions(&diag_path, fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -327,8 +329,7 @@ fn test_open_refuses_permissive_key_and_hardlinked_file() {
             ..Default::default()
         },
     )
-    .err()
-    .unwrap();
+    .unwrap_err();
     assert_eq!(err.code(), ErrorCode::StoreInvalid);
 }
 
@@ -375,8 +376,7 @@ fn test_errors_carry_no_path() {
             ..Default::default()
         },
     )
-    .err()
-    .unwrap();
+    .unwrap_err();
     let msg = err.to_string();
     let dir_str = td.path().to_string_lossy();
     let base_str = td.path().file_name().unwrap().to_string_lossy();
@@ -400,15 +400,16 @@ fn test_with_lock_is_exclusive_between_handles() {
     let (tx_held, rx_held) = std::sync::mpsc::channel();
     let (tx_done, rx_done) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        a.with_lock(|| {
-            tx_held.send(()).unwrap();
-            rx_done.recv().unwrap();
-            Ok(())
-        })
-        .unwrap();
+        a.inner
+            .with_lock(|| {
+                tx_held.send(()).unwrap();
+                rx_done.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
     });
     rx_held.recv().unwrap();
-    let err = b.with_lock(|| Ok(())).unwrap_err();
+    let err = b.inner.with_lock(|| Ok(())).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Locked);
     tx_done.send(()).unwrap();
     handle.join().unwrap();
@@ -508,7 +509,7 @@ fn test_put_body_twice_keeps_incarnation_and_issues_second_lease() {
     let (_, l2) = put(&s, b);
     assert_ne!(l1.id, l2.id);
     let d = digest_of(b);
-    let (n, _) = s.read_incarnation(digest_hex(&d)).unwrap();
+    let (n, _) = s.inner.read_incarnation(digest_hex(&d)).unwrap();
     assert_eq!(n, 1);
 }
 
@@ -598,11 +599,11 @@ fn test_corrupt_and_missing_body_detection() {
 
 #[test]
 fn test_crash_recovery_and_fault_hooks() {
-    let (mut s, td, clk) = open_body_store();
+    let (s, td, clk) = open_body_store();
     let b = b"half removed";
     put(&s, b);
     expire(&clk);
-    fail_at(&mut s, "remove.tombstone_fsynced");
+    fail_at(&s, "remove.tombstone_fsynced");
     let err = s.remove_body(&remove_req(b)).unwrap_err();
     assert_eq!(err.code(), ErrorCode::BodyIncomplete);
     assert_eq!(err.body_incomplete_state(), Some("removal_pending"));
@@ -613,13 +614,13 @@ fn test_crash_recovery_and_fault_hooks() {
     let b2 = b"resurrected";
     put(&s, b2);
     expire(&clk);
-    fail_at(&mut s, "remove.tombstone_fsynced");
+    fail_at(&s, "remove.tombstone_fsynced");
     let _ = s.remove_body(&remove_req(b2));
-    s.hook = None;
+    s.set_hook(None);
     put(&s, b2);
     let d2 = digest_of(b2);
     let h2 = digest_hex(&d2);
-    assert_eq!(s.read_incarnation(h2).unwrap().0, 2);
+    assert_eq!(s.inner.read_incarnation(h2).unwrap().0, 2);
     assert_eq!(state_of(&s, b2), BodyStateKind::Available);
 
     // Deleted counter uses journal bound + 1
@@ -627,24 +628,24 @@ fn test_crash_recovery_and_fault_hooks() {
     assert_eq!(remove(&s, b2), RemoveBodyOutcome::Removed);
     fs::remove_file(td.path().join("bodies").join("incarnation").join(h2)).unwrap();
     put(&s, b2);
-    assert_eq!(s.read_incarnation(h2).unwrap().0, 3);
+    assert_eq!(s.inner.read_incarnation(h2).unwrap().0, 3);
 
     // Crash between rename and body_published leaves publishing; retry completes
     let b3 = b"half published";
-    fail_at(&mut s, "body.dir_fsynced");
+    fail_at(&s, "body.dir_fsynced");
     let err = s.put_body(Cursor::new(b3), "text/plain").unwrap_err();
     assert_eq!(err.body_incomplete_state(), Some("publishing"));
     assert_eq!(remove(&s, b3), RemoveBodyOutcome::Pending);
     let phases = Arc::new(Mutex::new(Vec::new()));
     let phases_clone = phases.clone();
-    s.hook = Some(Arc::new(move |p| {
+    s.set_hook(Some(Arc::new(move |p| {
         phases_clone.lock().unwrap().push(p.to_owned());
         Ok(())
-    }));
+    })));
     put(&s, b3);
     assert_eq!(state_of(&s, b3), BodyStateKind::Available);
     let d3 = digest_of(b3);
-    assert_eq!(s.read_incarnation(digest_hex(&d3)).unwrap().0, 1);
+    assert_eq!(s.inner.read_incarnation(digest_hex(&d3)).unwrap().0, 1);
     let recorded = phases.lock().unwrap().clone();
     let pub_idx = recorded
         .iter()
@@ -672,7 +673,7 @@ fn test_incarnation_exhaustion_and_ceiling() {
     put(&s, b_last);
     let d_last = digest_of(b_last);
     assert_eq!(
-        s.read_incarnation(digest_hex(&d_last)).unwrap().0,
+        s.inner.read_incarnation(digest_hex(&d_last)).unwrap().0,
         MAX_SAFE_INTEGER as u64
     );
     // Republishing live body at ceiling succeeds without increment
@@ -683,10 +684,12 @@ fn test_incarnation_exhaustion_and_ceiling() {
 #[test]
 fn test_put_body_refuses_length_above_ceiling() {
     let (s, _td, _clk) = open_body_store();
-    s.max_body_length.store(4, Ordering::SeqCst);
+    s.inner.max_body_length.store(4, Ordering::SeqCst);
     let res_ok = s.put_body(Cursor::new(b"1234"), "text/plain");
     let res_err = s.put_body(Cursor::new(b"12345"), "text/plain");
-    s.max_body_length.store(MAX_SAFE_INTEGER, Ordering::SeqCst);
+    s.inner
+        .max_body_length
+        .store(MAX_SAFE_INTEGER, Ordering::SeqCst);
 
     res_ok.expect("at ceiling should succeed");
     let err = res_err.unwrap_err();
@@ -721,15 +724,15 @@ fn test_put_body_panic_removes_staged_file() {
         "body.incarnation_written",
         "body.renamed",
     ] {
-        let (mut s, _td, _clk) = open_body_store();
+        let (s, _td, _clk) = open_body_store();
         if phase != "reader" {
             let target = phase.to_owned();
-            s.hook = Some(Arc::new(move |p| {
+            s.set_hook(Some(Arc::new(move |p| {
                 if p == target {
                     panic!("hook panic");
                 }
                 Ok(())
-            }));
+            })));
         }
         let panicked = catch_unwind(AssertUnwindSafe(|| {
             if phase == "reader" {
@@ -744,8 +747,12 @@ fn test_put_body_panic_removes_staged_file() {
             }
         }));
         assert!(panicked.is_err(), "expected panic at {phase}");
-        s.hook = None;
-        let names = s.root.read_dir_names(DIR_BODY_TMP, s.fso).unwrap();
+        s.set_hook(None);
+        let names = s
+            .inner
+            .root
+            .read_dir_names(DIR_BODY_TMP, s.inner.fso)
+            .unwrap();
         assert!(
             names.is_empty(),
             "staged files left after panic at {phase}: {names:?}"
@@ -764,31 +771,38 @@ fn test_staging_cleanup_failure_reporting() {
     }
 
     // 1. Determinate refusal after staging + failed cleanup -> Schema with unlink IoError
-    let (mut s, td, _) = open_body_store();
+    let (s, td, _) = open_body_store();
     let b = b"orphan";
     set_incarnation(&s, b, MAX_SAFE_INTEGER as u64);
     let tmp_dir = td.path().join("bodies").join("tmp");
     let tmp_dir_clone = tmp_dir.clone();
-    s.hook = Some(Arc::new(move |p| {
+    s.set_hook(Some(Arc::new(move |p| {
         if p == "body.tmp_fsynced" {
             fs::set_permissions(&tmp_dir_clone, fs::Permissions::from_mode(0o500)).unwrap();
         }
         Ok(())
-    }));
+    })));
     let err = s.put_body(Cursor::new(b), "text/plain").unwrap_err();
-    s.hook = None;
+    s.set_hook(None);
     fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(err.code(), ErrorCode::Schema);
     assert!(!is_indeterminate(&err));
     assert_eq!(err.io_error().map(|(op, _)| op), Some("unlink"));
-    assert_eq!(s.root.read_dir_names(DIR_BODY_TMP, s.fso).unwrap().len(), 1);
+    assert_eq!(
+        s.inner
+            .root
+            .read_dir_names(DIR_BODY_TMP, s.inner.fso)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 2. Indeterminate failure after durable step + failed cleanup -> indeterminate BodyIncomplete with unlink IoError
-    let (mut s2, td2, _) = open_body_store();
+    let (s2, td2, _) = open_body_store();
     let b2 = b"mid publication";
     let tmp_dir2 = td2.path().join("bodies").join("tmp");
     let tmp_dir2_clone = tmp_dir2.clone();
-    s2.hook = Some(Arc::new(move |p| {
+    s2.set_hook(Some(Arc::new(move |p| {
         if p == "body.incarnation_fsynced" {
             fs::set_permissions(&tmp_dir2_clone, fs::Permissions::from_mode(0o500)).unwrap();
             return Err(Error::Io {
@@ -798,9 +812,9 @@ fn test_staging_cleanup_failure_reporting() {
             });
         }
         Ok(())
-    }));
+    })));
     let err2 = s2.put_body(Cursor::new(b2), "text/plain").unwrap_err();
-    s2.hook = None;
+    s2.set_hook(None);
     fs::set_permissions(&tmp_dir2, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(err2.code(), ErrorCode::BodyIncomplete);
     assert!(is_indeterminate(&err2));
@@ -1185,17 +1199,23 @@ mod streams {
 
     struct Reenter<'a> {
         store: &'a Store,
-        inner: Option<Error>,
+        open_err: Option<Error>,
+        open_existing_err: Option<Error>,
+        close_err: Option<Error>,
     }
-
     impl ReleaseSink for Reenter<'_> {
         fn frame(&mut self, _: &FrameHeader, r: &mut FrameReader<'_>) -> Result<(), Error> {
             let mut b = Vec::new();
             r.read_to_end(&mut b).unwrap();
-            self.inner = self
+            self.open_err = self
                 .store
                 .open_stream("obs.t", Mode::Revisioned, None)
                 .err();
+            self.open_existing_err = self
+                .store
+                .open_existing_stream("obs.t", Mode::Revisioned, None)
+                .err();
+            self.close_err = self.store.close().err();
             Ok(())
         }
     }
@@ -1206,10 +1226,14 @@ mod streams {
         let st = s.open_stream("obs.t", Mode::Revisioned, None).unwrap();
         let mut sink = Reenter {
             store: &s,
-            inner: None,
+            open_err: None,
+            open_existing_err: None,
+            close_err: None,
         };
         let res = st.release(&serve(), Some(&mut sink)).unwrap();
-        assert_eq!(sink.inner, Some(Error::SinkReentered));
+        assert_eq!(sink.open_err, Some(Error::SinkReentered));
+        assert_eq!(sink.open_existing_err, Some(Error::SinkReentered));
+        assert_eq!(sink.close_err, Some(Error::SinkReentered));
         assert_eq!(res.outcome, ReleaseOutcome::Released);
         // The guard is cleared after release: the store is usable again.
         s.open_stream("obs.t", Mode::Revisioned, None).unwrap();
@@ -1647,10 +1671,10 @@ mod streams {
             // Written through the store root, so the file carries the
             // owner-only permissions (Unix) or DACL (Windows) it verifies.
             crate::store::write_file_durable(
-                &s.root,
+                &s.inner.root,
                 &format!("{}/{marker}", stream_dir("obs.t")),
                 b"{}",
-                s.fso,
+                s.inner.fso,
             )
             .unwrap();
             assert_eq!(st.head("a").unwrap_err(), Error::StreamSealed, "{marker}");
@@ -1918,4 +1942,366 @@ mod producer_instant {
             }
         }
     }
+}
+
+#[test]
+fn test_init_precreates_lock_file_and_fs_options_or() {
+    let td = TempStoreDir::new();
+    init(
+        td.path(),
+        InitOptions {
+            fs: crate::FsOptions {
+                allow_tmpfs: true,
+                allow_overlay: true,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lock_meta = fs::symlink_metadata(td.path().join(FILE_LOCK)).unwrap();
+    assert!(lock_meta.file_type().is_file());
+    assert_eq!(lock_meta.len(), 0);
+
+    // Conflict between deprecated flat allow_overlay (false) and fs.allow_overlay (true) resolves via OR.
+    #[allow(deprecated)]
+    let opts_a = OpenOptions {
+        allow_overlay: false,
+        fs: crate::FsOptions {
+            allow_tmpfs: true,
+            allow_overlay: true,
+        },
+        ..Default::default()
+    };
+    let s_a = crate::open_existing(td.path(), opts_a).unwrap();
+    assert!(s_a.inner.fso.allow_overlay);
+    assert!(s_a.inner.fso.allow_tmpfs);
+    s_a.close().unwrap();
+
+    #[allow(deprecated)]
+    let opts_b = OpenOptions {
+        allow_overlay: true,
+        fs: crate::FsOptions {
+            allow_tmpfs: true,
+            allow_overlay: false,
+        },
+        ..Default::default()
+    };
+    let s_b = crate::open_existing(td.path(), opts_b).unwrap();
+    assert!(s_b.inner.fso.allow_overlay);
+    s_b.close().unwrap();
+}
+
+#[test]
+fn test_open_existing_and_open_existing_stream_semantics() {
+    let base = TempStoreDir::new();
+    let missing = base.path().join("absent-store");
+
+    // Missing path: open returns StoreInvalid, open_existing returns StoreNotFound.
+    let err_open = open(
+        &missing,
+        OpenOptions {
+            fs: test_fs(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_open.code(), ErrorCode::StoreInvalid);
+
+    let err_exist = crate::open_existing(
+        &missing,
+        OpenOptions {
+            fs: test_fs(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_exist, Error::StoreNotFound);
+    assert_eq!(err_exist.code(), ErrorCode::StoreNotFound);
+    assert!(!is_indeterminate(&err_exist));
+    assert!(!err_exist
+        .to_string()
+        .contains(&missing.display().to_string()));
+    assert!(!missing.exists());
+
+    // Valid empty 0700 directory -> StoreNotFound, left untouched.
+    let empty_dir = TempStoreDir::new();
+    let err_empty = crate::open_existing(
+        empty_dir.path(),
+        OpenOptions {
+            fs: test_fs(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_empty, Error::StoreNotFound);
+    assert!(fs::read_dir(empty_dir.path()).unwrap().next().is_none());
+
+    // Non-empty directory without STORE (interrupted Init / stray entry) MUST stay StoreInvalid, never StoreNotFound.
+    let half_dir = TempStoreDir::new();
+    fs::write(half_dir.path().join(FILE_ATTEMPT_KEY), [0u8; KEY_LEN]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            half_dir.path().join(FILE_ATTEMPT_KEY),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let err_half = crate::open_existing(
+        half_dir.path(),
+        OpenOptions {
+            fs: test_fs(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_half.code(), ErrorCode::StoreInvalid);
+    assert_ne!(err_half.code(), ErrorCode::StoreNotFound);
+
+    // Regular file at dir or as ancestor -> StoreInvalid.
+    let file_path = base.path().join("not-a-dir");
+    fs::write(&file_path, b"x").unwrap();
+    for p in [&file_path, &file_path.join("child")] {
+        let err_file = crate::open_existing(
+            p,
+            OpenOptions {
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_file.code(), ErrorCode::StoreInvalid);
+    }
+
+    // Symlink to valid dir, dangling symlink (with/without trailing slash or /.), and dangling ancestor -> StoreInvalid, never StoreNotFound.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let sym = base.path().join("dangling-link");
+        std::os::unix::fs::symlink(base.path().join("nowhere"), &sym).unwrap();
+        let valid_target = TempStoreDir::new();
+        let valid_link = base.path().join("valid-link");
+        std::os::unix::fs::symlink(valid_target.path(), &valid_link).unwrap();
+        let s_sym = sym.to_str().unwrap();
+        let s_val = valid_link.to_str().unwrap();
+        for p in [
+            sym.clone(),
+            PathBuf::from(format!("{s_sym}/")),
+            PathBuf::from(format!("{s_sym}/.")),
+            sym.join("child"),
+            PathBuf::from(format!("{s_sym}/../missing")),
+            valid_link.clone(),
+            PathBuf::from(format!("{s_val}/")),
+            PathBuf::from(format!("{s_val}/.")),
+        ] {
+            let err_sym = crate::open_existing(
+                &p,
+                OpenOptions {
+                    fs: test_fs(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err_sym.code(), ErrorCode::StoreInvalid, "path={p:?}");
+        }
+
+        // Non-UTF-8 byte filename on filesystems that allow raw byte names (e.g., Linux tmpfs/ext4; APFS rejects with EILSEQ).
+        let raw_dir = TempStoreDir::new();
+        let non_utf8 = raw_dir.path().join(OsStr::from_bytes(b"bad-\xff-name"));
+        if fs::write(&non_utf8, b"x").is_ok() {
+            let err_raw = crate::open_existing(
+                raw_dir.path(),
+                OpenOptions {
+                    fs: test_fs(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err_raw.code(), ErrorCode::StoreInvalid);
+        }
+    }
+
+    // Initialize empty_dir cleanly after StoreNotFound, then open_existing succeeds.
+    init(
+        empty_dir.path(),
+        InitOptions {
+            fs: test_fs(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let s = crate::open_existing(
+        empty_dir.path(),
+        OpenOptions {
+            fs: test_fs(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Missing stream -> StreamNotFound, and does not create stream directory on disk.
+    let streams_before: Vec<_> = fs::read_dir(empty_dir.path().join("streams"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let err_s = s
+        .open_existing_stream("obs.absent", Mode::SingleRevision, None)
+        .unwrap_err();
+    assert_eq!(err_s, Error::StreamNotFound);
+    assert_eq!(err_s.code(), ErrorCode::StreamNotFound);
+    assert!(!is_indeterminate(&err_s));
+    let err_s_owned = s
+        .open_existing_stream_owned("obs.absent", Mode::SingleRevision, None)
+        .unwrap_err();
+    assert_eq!(err_s_owned, Error::StreamNotFound);
+    let streams_after: Vec<_> = fs::read_dir(empty_dir.path().join("streams"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(streams_before, streams_after);
+
+    // Designated body-removal stream is refused with Schema, never StreamNotFound.
+    let err_desig = s
+        .open_existing_stream(DEFAULT_BODY_REMOVAL_STREAM, Mode::SingleRevision, None)
+        .unwrap_err();
+    assert_eq!(err_desig.code(), ErrorCode::Schema);
+
+    // Create stream, then open_existing_stream succeeds without creating .idx files, and refuses mismatched mode without creating .idx files.
+    let _created = s
+        .open_stream("obs.present", Mode::SingleRevision, None)
+        .unwrap();
+    let present_dir = empty_dir
+        .path()
+        .join(crate::store::stream_dir("obs.present"));
+    let opened = s
+        .open_existing_stream("obs.present", Mode::SingleRevision, None)
+        .unwrap();
+    assert_eq!(opened.id(), "obs.present");
+    assert_eq!(opened.mode(), Mode::SingleRevision);
+    let err_mode = s
+        .open_existing_stream("obs.present", Mode::Revisioned, None)
+        .unwrap_err();
+    assert_eq!(err_mode.code(), ErrorCode::Schema);
+    for idx in ["heads.idx", "keys.idx", "records.idx"] {
+        assert!(!present_dir.join(idx).exists(), "unexpected {idx}");
+    }
+
+    // Permissive stream directory -> StoreInvalid on open_existing_stream and open_stream.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&present_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            s.open_existing_stream("obs.present", Mode::SingleRevision, None)
+                .unwrap_err()
+                .code(),
+            ErrorCode::StoreInvalid
+        );
+        assert_eq!(
+            s.open_stream("obs.present", Mode::SingleRevision, None)
+                .unwrap_err()
+                .code(),
+            ErrorCode::StoreInvalid
+        );
+        fs::set_permissions(&present_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Existing stream directory missing journal.ndjson -> StoreInvalid.
+    let broken_dir = empty_dir
+        .path()
+        .join(crate::store::stream_dir("obs.broken"));
+    fs::create_dir(&broken_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&broken_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(
+        s.open_existing_stream("obs.broken", Mode::SingleRevision, None)
+            .unwrap_err()
+            .code(),
+        ErrorCode::StoreInvalid
+    );
+    assert_eq!(
+        s.open_stream("obs.broken", Mode::SingleRevision, None)
+            .unwrap_err()
+            .code(),
+        ErrorCode::StoreInvalid
+    );
+
+    // Closed store takes precedence over designated-stream check.
+    s.close().unwrap();
+    assert_eq!(
+        s.open_existing_stream(DEFAULT_BODY_REMOVAL_STREAM, Mode::SingleRevision, None)
+            .unwrap_err(),
+        Error::Closed
+    );
+}
+
+#[test]
+fn test_owned_stream_survives_store_drop_and_respects_close() {
+    let (s, td, clk) = open_body_store();
+    let owned = s
+        .open_stream_owned("obs.owned", Mode::Revisioned, None)
+        .unwrap();
+    assert_eq!(owned.id(), "obs.owned");
+    assert_eq!(owned.mode(), Mode::Revisioned);
+
+    // Drop the originating Store completely while keeping OwnedStream alive.
+    drop(s);
+
+    let rec_json = br#"{"v":1,"stream":"obs.owned","record_id":"r-1","revision":1,"payload_contract":"contract: example/v0","payload":{"n":1},"provenance":{"actor_kind":"process","actor":"test"},"classification":{"retention":"standard","sensitivity":"0-public"}}"#;
+    let rc = owned
+        .append(&Write {
+            record: rec_json.to_vec(),
+            idempotency_key: "k-owned-1".into(),
+            ..Write::default()
+        })
+        .unwrap();
+    assert_eq!(rc.outcome, WriteOutcome::Appended);
+    let pin = rc.pin.clone().unwrap();
+
+    let h = owned.head("r-1").unwrap().expect("head present");
+    assert_eq!(h.pin, pin);
+    assert_eq!(owned.revisions("r-1").unwrap().len(), 1);
+
+    let served = owned
+        .read_served(&pin, UseClosure::MetadataOnly, None)
+        .unwrap();
+    assert_eq!(served.outcome, crate::ServedReadOutcome::Served);
+
+    clk.advance(Duration::from_secs(1));
+    let recon = owned.reconcile("k-owned-1", clk.now()).unwrap();
+    assert_eq!(recon.result, "found");
+
+    // Between operations, the advisory file lock is NOT held by OwnedStream: a second
+    // Store handle on the same directory can open_existing_stream_owned and read cleanly.
+    let s2 = crate::open_existing(
+        td.path(),
+        OpenOptions {
+            clock: Some(clk.clone()),
+            fs: test_fs(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let owned2 = s2
+        .open_existing_stream_owned("obs.owned", Mode::Revisioned, None)
+        .unwrap();
+    assert_eq!(owned2.head("r-1").unwrap().unwrap().pin, pin);
+
+    // Explicit s2.close() marks the shared StoreInner closed so owned2 refuses subsequent ops with Closed.
+    s2.close().unwrap();
+    assert_eq!(owned2.head("r-1").unwrap_err(), Error::Closed);
+
+    // Meanwhile `owned` (from the first Store instance, which was dropped without close()) remains usable
+    // until `owned` itself is dropped.
+    clk.advance(Duration::from_secs(1));
+    let ret = owned
+        .retire("r-1", RetireReason::Operator, Some("k-ret-1"))
+        .unwrap();
+    assert_eq!(ret.outcome, crate::RetireOutcome::Retired);
+    drop(owned);
 }

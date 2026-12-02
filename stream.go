@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"slices"
 	"strconv"
 	"sync"
@@ -338,11 +339,32 @@ func (rep *replayedStream) appendLine(s *Store, line []byte) error {
 // OpenStream opens or creates a content stream on s. It refuses the store's
 // designated body-removal stream (A7).
 func (s *Store) OpenStream(id string, mode Mode, opts ...StreamOption) (*Stream, error) {
+	return s.openStream(id, mode, true, opts...)
+}
+
+// OpenExistingStream opens an existing content stream on s without creating a
+// stream directory, journal, or index files. When no stream with id exists in
+// the store, it returns ErrStreamNotFound. Like other operations on a Store, it
+// serializes through the store's advisory lock (which Init pre-creates in 0.1.3+
+// and withLock creates if absent on older stores). It refuses the store's
+// designated body-removal stream with ErrSchema, and validates mode and
+// continuation settings against the stream's journal.
+func (s *Store) OpenExistingStream(id string, mode Mode, opts ...StreamOption) (*Stream, error) {
+	return s.openStream(id, mode, false, opts...)
+}
+
+func (s *Store) openStream(id string, mode Mode, create bool, opts ...StreamOption) (*Stream, error) {
+	if err := s.checkReentry(); err != nil {
+		return nil, err
+	}
 	if !reStream.MatchString(id) {
 		return nil, fmt.Errorf("%w: invalid stream id", ErrSchema)
 	}
 	if mode != ModeSingleRevision && mode != ModeRevisioned {
 		return nil, fmt.Errorf("%w: invalid stream mode", ErrSchema)
+	}
+	if s.isClosed() {
+		return nil, ErrClosed
 	}
 	if id == s.profile.Runtime.BodyRemovalStream {
 		return nil, fmt.Errorf("%w: %s is the designated body-removal stream", ErrSchema, id)
@@ -379,11 +401,14 @@ func (s *Store) OpenStream(id string, mode Mode, opts ...StreamOption) (*Stream,
 
 	err := s.withLock(func() error {
 		sdir := streamDir(id)
-		exists, err := s.exists(sdir)
+		exists, err := s.dirExists(sdir)
 		if err != nil {
 			return err
 		}
 		if !exists {
+			if !create {
+				return ErrStreamNotFound
+			}
 			if cfg.continues != nil {
 				if err := s.verifyContinuationSource(id, cfg.continues); err != nil {
 					return err
@@ -392,7 +417,7 @@ func (s *Store) OpenStream(id string, mode Mode, opts ...StreamOption) (*Stream,
 			now := FormatInstant(s.opts.Clock.Now())
 			return createStreamJournal(s.root, s.fso, s.appender, id, string(mode), s.profile.Runtime.FailureModel, now, contNode, false)
 		}
-		rep, err := s.replayStream(id)
+		rep, err := s.replayStreamMode(id, create)
 		if err != nil {
 			return err
 		}
@@ -449,6 +474,10 @@ func (s *Store) verifyContinuationSource(dstID string, c *Continues) error {
 // replayStream reads and validates a content stream's journal under the store lock.
 // Torn lines and incomplete final atomic groups are reported as *ErrDamagedTail.
 func (s *Store) replayStream(id string) (*replayedStream, error) {
+	return s.replayStreamMode(id, true)
+}
+
+func (s *Store) replayStreamMode(id string, syncIndexes bool) (*replayedStream, error) {
 	sdir := streamDir(id)
 	if sealed, err := s.exists(sdir + "/SEALED"); err != nil {
 		return nil, err
@@ -466,6 +495,13 @@ func (s *Store) replayStream(id string) (*replayedStream, error) {
 	jpath := streamJournalFile(id)
 	raw, err := readFileVerified(s.root, jpath, s.fso, maxJournalBytes)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			if exists, derr := s.dirExists(sdir); derr != nil {
+				return nil, derr
+			} else if exists {
+				return nil, fmt.Errorf("%w: stream journal missing", ErrStoreInvalid)
+			}
+		}
 		return nil, ioErr("read", err, false)
 	}
 	nodes, cutSeq, cutOff, dmgKind, dmgBytes, err := parseStreamPrefix(raw)
@@ -545,8 +581,10 @@ func (s *Store) replayStream(id string) (*replayedStream, error) {
 		}
 		rep.sealed = true
 	}
-	if err := s.syncStreamIndexes(rep, raw); err != nil {
-		return nil, err
+	if syncIndexes {
+		if err := s.syncStreamIndexes(rep, raw); err != nil {
+			return nil, err
+		}
 	}
 	return rep, nil
 }

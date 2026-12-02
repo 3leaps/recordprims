@@ -658,6 +658,25 @@ pub(crate) fn read_dir_names_in_root(
     Ok(names)
 }
 
+pub(crate) fn is_dir_empty_in_root(
+    root: &WinRoot,
+    parts: &[&str],
+    opts: Options,
+) -> Result<bool, FsRootError> {
+    let (p, _held) = resolve_verified_path(root, parts, opts)?;
+    let _dir = open_handle_no_reparse(&p, true)?;
+    let mut rd = fs::read_dir(&p).map_err(|e| FsRootError::Io("read", e))?;
+    match rd.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(e)) => Err(FsRootError::Io("read", e)),
+    }
+}
+
+pub(crate) fn is_symlink_loop(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(1921) // ERROR_CANT_RESOLVE_FILENAME
+}
+
 pub(crate) fn same_file(a: &File, b: &File) -> bool {
     // SAFETY: Both `a` and `b` are live `File` handles; `GetFileInformationByHandle`
     // populates stack-allocated `BY_HANDLE_FILE_INFORMATION` structs.

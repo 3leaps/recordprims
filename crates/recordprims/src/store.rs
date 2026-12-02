@@ -133,8 +133,9 @@ pub struct InitOptions {
     pub fs: fsroot::Options,
 }
 
-/// Options for [`open`].
+/// Options for [`open`] and [`open_existing`].
 #[derive(Clone, Default)]
+#[allow(deprecated)]
 pub struct OpenOptions {
     /// Maximum time to wait for the store lock (`Duration::ZERO` tries once).
     pub lock_timeout: Duration,
@@ -143,6 +144,7 @@ pub struct OpenOptions {
     /// Unconsumed body publication lease TTL (`Duration::ZERO` selects [`DEFAULT_PENDING_BODY_TTL`]).
     pub pending_body_ttl: Duration,
     /// Admit overlay filesystems (CI containers).
+    #[deprecated(since = "0.1.3", note = "set `fs.allow_overlay` (`FsOptions`) instead")]
     pub allow_overlay: bool,
     /// Filesystem allowlist options.
     pub fs: fsroot::Options,
@@ -188,8 +190,7 @@ pub(crate) struct StoreMeta {
 #[cfg(test)]
 pub(crate) type FaultHook = Arc<dyn Fn(&str) -> Result<(), Error> + Send + Sync>;
 
-/// Open handle to a verified `recordprims-fs/v2` store directory.
-pub struct Store {
+pub(crate) struct StoreInner {
     pub(crate) root: Root,
     pub(crate) fso: fsroot::Options,
     pub(crate) appender: Appender,
@@ -211,40 +212,71 @@ pub struct Store {
     /// Thread currently inside a release sink callback, if any.
     pub(crate) release_thread: Mutex<Option<std::thread::ThreadId>>,
     #[cfg(test)]
-    pub(crate) hook: Option<FaultHook>,
+    pub(crate) hook: Mutex<Option<FaultHook>>,
+}
+
+/// Open handle to a verified `recordprims-fs/v2` store directory.
+///
+/// Cloning a `Store` shares the underlying verified directory handle (`Arc`);
+/// the directory handle is released when the last `Store` or [`crate::OwnedStream`]
+/// handle drops, while advisory store locks are acquired per operation and
+/// released before each operation returns. Calling [`Store::close`] marks the
+/// shared store closed so subsequent operations on any clone or [`crate::OwnedStream`]
+/// return [`Error::Closed`].
+#[derive(Clone)]
+pub struct Store {
+    pub(crate) inner: Arc<StoreInner>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("store_id", &self.inner.meta.store_id)
+            .finish()
+    }
 }
 
 impl Store {
     /// Store's unique 128-bit identifier (32 lowercase hex characters).
     pub fn store_id(&self) -> &str {
-        &self.meta.store_id
+        &self.inner.meta.store_id
     }
 
     /// Store's configured idempotency window.
     pub fn idempotency_window(&self) -> Duration {
-        Duration::from_millis(self.meta.idempotency_window_ms as u64)
-    }
-
-    pub(crate) fn window_node(&self) -> Node {
-        Node::int(self.meta.idempotency_window_ms)
+        Duration::from_millis(self.inner.meta.idempotency_window_ms as u64)
     }
 
     /// Store's verified stratum profile.
     pub fn profile(&self) -> Profile {
-        self.profile.clone()
+        self.inner.profile.clone()
     }
 
-    /// Close the store handle. Subsequent operations return [`Error::Closed`].
+    /// Close the store handle. Subsequent operations on this store and any
+    /// cloned `Store` or [`crate::OwnedStream`] return [`Error::Closed`].
     pub fn close(&self) -> Result<(), Error> {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        self.inner.check_reentry()?;
+        if self.inner.closed.swap(true, Ordering::SeqCst) {
             return Err(Error::Closed);
         }
         Ok(())
     }
 
     #[cfg(test)]
+    pub(crate) fn set_hook(&self, hook: Option<FaultHook>) {
+        *self.inner.hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+}
+
+impl StoreInner {
+    pub(crate) fn window_node(&self) -> Node {
+        Node::int(self.meta.idempotency_window_ms)
+    }
+
+    #[cfg(test)]
     pub(crate) fn fault(&self, phase: &str) -> Result<(), Error> {
-        if let Some(ref h) = self.hook {
+        let h = self.hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = h {
             h(phase)?;
         }
         Ok(())
@@ -256,10 +288,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn with_lock<T, F>(&self, f: F) -> Result<T, Error>
-    where
-        F: FnOnce() -> Result<T, Error>,
-    {
+    pub(crate) fn check_reentry(&self) -> Result<(), Error> {
         if *self
             .release_thread
             .lock()
@@ -268,6 +297,14 @@ impl Store {
         {
             return Err(Error::SinkReentered);
         }
+        Ok(())
+    }
+
+    pub(crate) fn with_lock<T, F>(&self, f: F) -> Result<T, Error>
+    where
+        F: FnOnce() -> Result<T, Error>,
+    {
+        self.check_reentry()?;
         let _guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
@@ -326,10 +363,10 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
     let clock: Arc<dyn Clock> = opts.clock.unwrap_or_else(|| Arc::new(SystemClock));
     let root = Root::open(dir.as_ref(), opts.fs).map_err(FsRootError::into_open_root_error)?;
 
-    let names = root
-        .read_dir_names(".", opts.fs)
-        .map_err(|e| e.into_store_error("init", false))?;
-    if !names.is_empty() {
+    if !root
+        .is_dir_empty(".", opts.fs)
+        .map_err(|e| e.into_store_error("init", false))?
+    {
         return Err(Error::store_invalid("directory is not empty"));
     }
 
@@ -368,6 +405,10 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
         true,
     )?;
 
+    // Pre-create the advisory lock file before STORE commits so stores initialized
+    // on 0.1.3+ always carry a regular lock file even before their first mutation.
+    write_file_durable(&root, FILE_LOCK, b"", opts.fs)?;
+
     let meta_node = Node::object(vec![
         Member {
             name: "format".into(),
@@ -400,7 +441,27 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
 }
 
 /// Open and verify an existing `recordprims-fs/v2` store in `dir`.
+///
+/// Missing or uninitialized directories report [`Error::StoreInvalid`]; use
+/// [`open_existing`] to distinguish an absent or empty directory via
+/// [`Error::StoreNotFound`].
 pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Store, Error> {
+    open_store(dir.as_ref(), opts, false)
+}
+
+/// Open an initialized `recordprims-fs/v2` store in `dir` without creating anything.
+///
+/// When `dir` does not exist (and is not a symlink) or exists as a valid empty
+/// owner-only directory, `open_existing` returns [`Error::StoreNotFound`]. A
+/// non-empty directory without valid store metadata, or any root entry that
+/// fails ownership, permission, symlink, object-type, or filesystem checks,
+/// returns [`Error::StoreInvalid`].
+pub fn open_existing(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Store, Error> {
+    open_store(dir.as_ref(), opts, true)
+}
+
+#[allow(deprecated)]
+fn open_store(dir: &Path, opts: OpenOptions, require_existing: bool) -> Result<Store, Error> {
     let mut fso = opts.fs;
     fso.allow_overlay = fso.allow_overlay || opts.allow_overlay;
     let clock: Arc<dyn Clock> = opts.clock.unwrap_or_else(|| Arc::new(SystemClock));
@@ -410,7 +471,18 @@ pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Store, Error> {
         opts.pending_body_ttl
     };
 
-    let root = Root::open(dir.as_ref(), fso).map_err(FsRootError::into_open_root_error)?;
+    let root = match Root::open(dir, fso) {
+        Ok(r) => r,
+        Err(e) if require_existing && e.is_not_found() => return Err(Error::StoreNotFound),
+        Err(e) => return Err(e.into_open_root_error()),
+    };
+    if require_existing
+        && root
+            .is_dir_empty(".", fso)
+            .map_err(|e| e.into_store_error("open", false))?
+    {
+        return Err(Error::StoreNotFound);
+    }
     let meta = read_and_verify_meta(&root, fso)?;
     let (prof, prof_node) = read_and_verify_profile(&root, fso, &meta)?;
     let ak = read_key(&root, FILE_ATTEMPT_KEY, fso)?;
@@ -421,24 +493,26 @@ pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Store, Error> {
     diag_key.copy_from_slice(&dk);
 
     Ok(Store {
-        root,
-        fso,
-        appender: Appender::new(fso),
-        meta,
-        profile: prof,
-        profile_node: prof_node,
-        attempt_key,
-        diag_key,
-        lock_timeout: opts.lock_timeout,
-        pending_body_ttl,
-        max_body_length: AtomicI64::new(MAX_SAFE_INTEGER),
-        clock,
-        mu: Mutex::new(()),
-        closed: AtomicBool::new(false),
-        body_dirs_ready: AtomicBool::new(false),
-        release_thread: Mutex::new(None),
-        #[cfg(test)]
-        hook: None,
+        inner: Arc::new(StoreInner {
+            root,
+            fso,
+            appender: Appender::new(fso),
+            meta,
+            profile: prof,
+            profile_node: prof_node,
+            attempt_key,
+            diag_key,
+            lock_timeout: opts.lock_timeout,
+            pending_body_ttl,
+            max_body_length: AtomicI64::new(MAX_SAFE_INTEGER),
+            clock,
+            mu: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            body_dirs_ready: AtomicBool::new(false),
+            release_thread: Mutex::new(None),
+            #[cfg(test)]
+            hook: Mutex::new(None),
+        }),
     })
 }
 

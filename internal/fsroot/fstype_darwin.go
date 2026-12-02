@@ -3,15 +3,14 @@
 package fsroot
 
 import (
-	"os"
 	"syscall"
 )
 
 // allowedDarwin is the macOS filesystem allowlist (fstypename).
 var allowedDarwin = map[string]bool{"apfs": true, "hfs": true}
 
-func checkFSType(r *os.Root, opts Options) error {
-	d, err := r.Open(".")
+func checkFSType(r *Root, opts Options) error {
+	d, err := r.r.Open(".")
 	if err != nil {
 		return err
 	}

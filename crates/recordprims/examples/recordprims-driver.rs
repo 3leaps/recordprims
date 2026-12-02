@@ -11,14 +11,14 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use recordprims::fsroot;
 use recordprims::wire::{self, Kind, Member, Node};
 use recordprims::{
-    format_instant, init, is_indeterminate, normalize_producer_instant, open, parse_instant,
-    Authorization, Clock, Error, FileLock, FrameHeader, FrameKind, FrameReader, InitOptions,
-    Instant, Mode, OpenOptions, Pin, ProtectionRequest, Provenance, Receipt, ReleaseOutcome,
-    ReleaseSink, RemoveBodyReason, RemoveBodyRequest, RetireReason, ServedReadOutcome, Store,
-    UseClosure, UsePurpose, UseRequest, Write as RecordWrite,
+    format_instant, init, is_indeterminate, normalize_producer_instant, open, open_existing,
+    parse_instant, Authorization, Clock, Error, FileLock, FrameHeader, FrameKind, FrameReader,
+    FsOptions, InitOptions, Instant, Mode, OpenOptions, OwnedStream, Pin, ProtectionRequest,
+    Provenance, Receipt, ReleaseOutcome, ReleaseSink, RemoveBodyReason, RemoveBodyRequest,
+    RetireReason, ServedReadOutcome, Store, UseClosure, UsePurpose, UseRequest,
+    Write as RecordWrite,
 };
 
 struct StepClock {
@@ -46,7 +46,7 @@ impl Clock for StepClock {
 struct HandleEntry {
     store: Store,
     clock: Arc<StepClock>,
-    streams: HashMap<String, Mode>,
+    streams: HashMap<String, OwnedStream>,
 }
 
 fn opt_str(node: &Node, key: &str) -> Option<String> {
@@ -141,6 +141,8 @@ fn classify_err(op: &str, err: &Error) -> Node {
         Error::StoreInvalid(_) | Error::StoreInvalidAfterProgress(_) => {
             ("store_invalid", None, None)
         }
+        Error::StoreNotFound => ("store_not_found", None, None),
+        Error::StreamNotFound => ("stream_not_found", None, None),
         Error::Locked => ("locked", None, None),
         Error::Schema(_) => ("schema", None, None),
         Error::Unauthorized => ("unauthorized", None, None),
@@ -285,7 +287,7 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
     let mut handles: HashMap<String, HandleEntry> = HashMap::new();
     let mut results: Vec<Node> = Vec::with_capacity(steps.len());
 
-    let fso = fsroot::Options {
+    let fso = FsOptions {
         allow_tmpfs: true,
         allow_overlay: true,
     };
@@ -330,7 +332,7 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                     }
                 }
 
-                "open" => {
+                "open" | "open_existing" => {
                     let t0 = match default_clock_time(opt_str(st, "at").as_deref()) {
                         Ok(t) => t,
                         Err(e) => {
@@ -347,11 +349,16 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                         lock_timeout: opt_i64(st, "lock_timeout_ms")
                             .map(|ms| Duration::from_millis(ms.max(0) as u64))
                             .unwrap_or(Duration::ZERO),
-                        allow_overlay: true,
                         fs: fso,
+                        ..Default::default()
                     };
                     let target_dir = resolve_dir(&store_dir, opt_str(st, "subdir").as_deref());
-                    match open(&target_dir, opts) {
+                    let open_res = if op == "open_existing" {
+                        open_existing(&target_dir, opts)
+                    } else {
+                        open(&target_dir, opts)
+                    };
+                    match open_res {
                         Ok(s) => {
                             if let Some(old) = handles.remove(&hname) {
                                 let _ = old.store.close();
@@ -608,8 +615,16 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                     results.push(classify_err(&op, &err));
                 }
 
-                "open_stream" | "append" | "retire" | "protect" | "head" | "revisions"
-                | "reconcile" | "release" | "read_served" => {
+                "open_stream"
+                | "open_existing_stream"
+                | "append"
+                | "retire"
+                | "protect"
+                | "head"
+                | "revisions"
+                | "reconcile"
+                | "release"
+                | "read_served" => {
                     let he = handles
                         .get_mut(&hname)
                         .ok_or_else(|| format!("unknown handle {hname:?}"))?;
@@ -809,25 +824,29 @@ impl ReleaseSink for CollectSink {
 
 fn run_stream_op(he: &mut HandleEntry, op: &str, st: &Node) -> Result<Node, Error> {
     let stream = opt_str(st, "stream").unwrap_or_default();
-    if op == "open_stream" {
+    if op == "open_stream" || op == "open_existing_stream" {
         let mode = match opt_str(st, "stream_mode").as_deref() {
             Some("single_revision") => Mode::SingleRevision,
             Some("revisioned") => Mode::Revisioned,
             _ => return Err(Error::Schema("invalid stream mode".to_owned())),
         };
-        let s = he.store.open_stream(&stream, mode, None)?;
-        he.streams.insert(stream, mode);
-        return Ok(obj(vec![
+        let s = if op == "open_existing_stream" {
+            he.store.open_existing_stream_owned(&stream, mode, None)?
+        } else {
+            he.store.open_stream_owned(&stream, mode, None)?
+        };
+        let out = obj(vec![
             ("id", Node::string(s.id())),
             ("mode", Node::string(s.mode().as_str())),
-        ]));
+        ]);
+        he.streams.insert(stream, s);
+        return Ok(out);
     }
-    let Some(mode) = he.streams.get(&stream).copied() else {
+    let Some(s) = he.streams.get(&stream) else {
         return Err(Error::Schema(format!(
             "stream {stream:?} not opened in this scenario"
         )));
     };
-    let s = he.store.open_stream(&stream, mode, None)?;
     match op {
         "append" => {
             let record = st.get("record").map(wire::encode).unwrap_or_default();

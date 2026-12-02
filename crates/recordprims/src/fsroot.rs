@@ -4,12 +4,12 @@
 //!
 //! Every relative path is validated to prevent escaping the root (`..`, leading
 //! slashes, backslashes, drive prefixes, and symlinks are refused), and every
-//! directory/file opened through [`Root`] is checked for ownership and
+//! directory/file opened through `Root` is checked for ownership and
 //! owner-only permissions.
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 use crate::sys::imp;
@@ -105,14 +105,21 @@ impl Root {
     /// Open `dir` as a confined store root after verifying ownership, mode/DACL,
     /// and filesystem type.
     pub(crate) fn open(dir: &Path, opts: Options) -> Result<Self, FsRootError> {
-        let meta = std::fs::symlink_metadata(dir).map_err(|e| FsRootError::Io("stat", e))?;
+        let clean = clean_root_target(dir)?;
+        let meta = match std::fs::symlink_metadata(&clean) {
+            Ok(m) => m,
+            Err(e) => return Err(classify_root_stat_err(&clean, e)),
+        };
         if meta.file_type().is_symlink() {
             return Err(FsRootError::Symlink);
         }
         if !meta.is_dir() {
             return Err(FsRootError::NotDir);
         }
-        let inner = imp::open_root_dir(dir, opts)?;
+        let inner = imp::open_root_dir(&clean, opts).map_err(|e| match e {
+            FsRootError::Io(_, ioe) => classify_root_stat_err(&clean, ioe),
+            other => other,
+        })?;
         Ok(Self { inner })
     }
 
@@ -221,6 +228,120 @@ impl Root {
         let parts = clean_parts(rel)?;
         imp::read_dir_names_in_root(&self.inner, &parts, opts)
     }
+
+    /// Check whether a verified directory has zero entries (`"."` for the root
+    /// itself) without requiring entry names to be valid UTF-8.
+    pub(crate) fn is_dir_empty(&self, rel: &str, opts: Options) -> Result<bool, FsRootError> {
+        if rel == "." {
+            return imp::is_dir_empty_in_root(&self.inner, &[], opts);
+        }
+        let parts = clean_parts(rel)?;
+        imp::is_dir_empty_in_root(&self.inner, &parts, opts)
+    }
+}
+
+/// Strips trailing path separators and trailing `/.` segments lexically without
+/// resolving `..` or following symlinks, so `"link/"` and `"link/."` inspect
+/// the symlink itself rather than dereferencing it.
+fn clean_root_target(dir: &Path) -> Result<PathBuf, FsRootError> {
+    if dir.as_os_str().is_empty() {
+        return Err(FsRootError::Path);
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = dir.as_os_str().as_bytes();
+        let floor = usize::from(bytes.first() == Some(&b'/'));
+        let mut end = bytes.len();
+        loop {
+            while end > floor && end > 1 && bytes[end - 1] == b'/' {
+                end -= 1;
+            }
+            if end >= floor + 2 && bytes[end - 1] == b'.' && bytes[end - 2] == b'/' {
+                end -= 1;
+                continue;
+            }
+            break;
+        }
+        Ok(PathBuf::from(OsStr::from_bytes(&bytes[..end])))
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        let is_sep = |c: u16| c == u16::from(b'/') || c == u16::from(b'\\');
+        let mut floor = 0usize;
+        if wide.len() >= 2 && wide[1] == u16::from(b':') {
+            floor = 2;
+            if wide.len() > 2 && is_sep(wide[2]) {
+                floor = 3;
+            }
+        } else if wide.first().copied().is_some_and(is_sep) {
+            floor = 1;
+        }
+        let mut end = wide.len();
+        loop {
+            while end > floor && end > 1 && is_sep(wide[end - 1]) {
+                end -= 1;
+            }
+            if end >= floor + 2 && wide[end - 1] == u16::from(b'.') && is_sep(wide[end - 2]) {
+                end -= 1;
+                continue;
+            }
+            break;
+        }
+        Ok(PathBuf::from(OsString::from_wide(&wide[..end])))
+    }
+}
+
+fn classify_root_stat_err(clean: &Path, err: io::Error) -> FsRootError {
+    if imp::is_symlink_loop(&err) {
+        return FsRootError::Symlink;
+    }
+    if err.kind() == io::ErrorKind::NotADirectory {
+        return FsRootError::NotDir;
+    }
+    if err.kind() == io::ErrorKind::NotFound {
+        for anc in clean.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            match std::fs::symlink_metadata(anc) {
+                Ok(am) => {
+                    if am.file_type().is_symlink() {
+                        match std::fs::metadata(anc) {
+                            Ok(tm) if !tm.is_dir() => return FsRootError::NotDir,
+                            Ok(_) => {}
+                            Err(te)
+                                if te.kind() == io::ErrorKind::NotFound
+                                    || imp::is_symlink_loop(&te) =>
+                            {
+                                return FsRootError::Symlink;
+                            }
+                            Err(te) if te.kind() == io::ErrorKind::NotADirectory => {
+                                return FsRootError::NotDir;
+                            }
+                            Err(te) => return FsRootError::Io("stat", te),
+                        }
+                    } else if !am.is_dir() {
+                        return FsRootError::NotDir;
+                    }
+                    break;
+                }
+                Err(ae) if imp::is_symlink_loop(&ae) => {
+                    return FsRootError::Symlink;
+                }
+                Err(ae) if ae.kind() == io::ErrorKind::NotADirectory => {
+                    return FsRootError::NotDir;
+                }
+                Err(ae) if ae.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    FsRootError::Io("stat", err)
 }
 
 fn clean_parts(rel: &str) -> Result<Vec<&str>, FsRootError> {

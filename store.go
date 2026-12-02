@@ -71,6 +71,21 @@ type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now() }
 
+// FSOptions configure local filesystem admission checks on a store root.
+type FSOptions struct {
+	// AllowOverlay admits overlay filesystems (CI containers).
+	AllowOverlay bool
+	// AllowTmpfs admits tmpfs filesystems (test harnesses).
+	AllowTmpfs bool
+}
+
+func resolveFSOptions(pub FSOptions, allowOverlay, allowTmpfs bool, internal fsroot.Options) fsroot.Options {
+	fso := internal
+	fso.AllowOverlay = fso.AllowOverlay || pub.AllowOverlay || allowOverlay
+	fso.AllowTmpfs = fso.AllowTmpfs || pub.AllowTmpfs || allowTmpfs
+	return fso
+}
+
 // InitOptions configure a new store. They are fixed at creation.
 type InitOptions struct {
 	// IdempotencyWindow is how long an accepted idempotency key stays live. It
@@ -82,9 +97,11 @@ type InitOptions struct {
 	BodyRemovalStream string
 	// Clock stamps created_at; nil uses the system clock.
 	Clock Clock
-	// AllowOverlay admits overlay filesystems (CI containers).
+	// FS configures local filesystem admission checks on the store root.
+	FS FSOptions
+	// Deprecated: set FS.AllowOverlay instead. Combined with FS.AllowOverlay via logical OR until v0.2.0.
 	AllowOverlay bool
-	// AllowTmpfs admits tmpfs filesystems (test harnesses).
+	// Deprecated: set FS.AllowTmpfs instead. Combined with FS.AllowTmpfs via logical OR until v0.2.0.
 	AllowTmpfs bool
 
 	// fs carries filesystem verification overrides for tests.
@@ -101,9 +118,11 @@ type OpenOptions struct {
 	// PendingBodyTTL bounds an unconsumed body publication lease. Zero selects
 	// the default of one hour.
 	PendingBodyTTL time.Duration
-	// AllowOverlay admits overlay filesystems (CI containers).
+	// FS configures local filesystem admission checks on the store root.
+	FS FSOptions
+	// Deprecated: set FS.AllowOverlay instead. Combined with FS.AllowOverlay via logical OR until v0.2.0.
 	AllowOverlay bool
-	// AllowTmpfs admits tmpfs filesystems (test harnesses).
+	// Deprecated: set FS.AllowTmpfs instead. Combined with FS.AllowTmpfs via logical OR until v0.2.0.
 	AllowTmpfs bool
 
 	fs fsroot.Options
@@ -185,6 +204,9 @@ type Store struct {
 	// callback (0 when none), so same-goroutine reentry fails fast with
 	// ErrSinkReentered without touching mu.
 	releaseGID atomic.Uint64
+	// closed mirrors root == nil atomically so pre-lock checks never acquire mu
+	// ahead of releaseGID.
+	closed atomic.Bool
 	// bodyDirsReady records that the body directories exist and are verified.
 	bodyDirsReady bool
 	// hook, when set by tests, can fail an operation at a named phase.
@@ -267,9 +289,7 @@ func Init(dir string, opts InitOptions) error {
 	if clock == nil {
 		clock = systemClock{}
 	}
-	fso := opts.fs
-	fso.AllowOverlay = fso.AllowOverlay || opts.AllowOverlay
-	fso.AllowTmpfs = fso.AllowTmpfs || opts.AllowTmpfs
+	fso := resolveFSOptions(opts.FS, opts.AllowOverlay, opts.AllowTmpfs, opts.fs)
 	root, err := fsroot.Open(dir, fso)
 	if err != nil {
 		return mapOpenErr(err)
@@ -320,6 +340,12 @@ func Init(dir string, opts InitOptions) error {
 	// entry durable before STORE commits.
 	app := jfile.New(root, fso)
 	if err := createStreamJournal(root, fso, app, bodyStream, "single_revision", prof.Runtime.FailureModel, createdAt, nil, true); err != nil {
+		return err
+	}
+
+	// Pre-create the advisory lock file before STORE commits so stores initialized
+	// on 0.1.3+ always carry a regular lock file even before their first mutation.
+	if err := writeFileDurable(root, fileLock, nil); err != nil {
 		return err
 	}
 
@@ -409,14 +435,42 @@ func mapJFileErr(err error) error {
 }
 
 // Open opens an existing store, verifying the root, the metadata, profile.json,
-// and the keys. It never repairs anything.
+// and the keys. It never repairs anything. Missing or uninitialized directories
+// report ErrStoreInvalid; use OpenExisting to distinguish an absent or empty
+// directory via ErrStoreNotFound.
 func Open(dir string, opts OpenOptions) (*Store, error) {
-	fso := opts.fs
-	fso.AllowOverlay = fso.AllowOverlay || opts.AllowOverlay
-	fso.AllowTmpfs = fso.AllowTmpfs || opts.AllowTmpfs
+	return openStoreAt(dir, opts, false)
+}
+
+// OpenExisting opens an initialized store at dir without creating anything.
+// When dir does not exist (and is not a symlink) or exists as a valid empty
+// owner-only directory, OpenExisting returns ErrStoreNotFound. A non-empty
+// directory without valid store metadata, or any root entry that fails
+// ownership, permission, symlink, object-type, or filesystem checks, returns
+// ErrStoreInvalid.
+func OpenExisting(dir string, opts OpenOptions) (*Store, error) {
+	return openStoreAt(dir, opts, true)
+}
+
+func openStoreAt(dir string, opts OpenOptions, requireExisting bool) (*Store, error) {
+	fso := resolveFSOptions(opts.FS, opts.AllowOverlay, opts.AllowTmpfs, opts.fs)
 	root, err := fsroot.Open(dir, fso)
 	if err != nil {
+		if requireExisting && errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrStoreNotFound
+		}
 		return nil, mapOpenErr(err)
+	}
+	if requireExisting {
+		empty, err := root.IsDirEmpty(".", fso)
+		if err != nil {
+			root.Close()
+			return nil, ioErr("open", err, false)
+		}
+		if empty {
+			root.Close()
+			return nil, ErrStoreNotFound
+		}
 	}
 	s := &Store{
 		root:     root,
@@ -497,12 +551,29 @@ func (s *Store) load() error {
 
 // Close releases the store.
 func (s *Store) Close() error {
+	if err := s.checkReentry(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.root == nil {
 		return ErrClosed
 	}
+	s.closed.Store(true)
 	err := s.root.Close()
 	s.root = nil
 	return err
+}
+
+func (s *Store) checkReentry() error {
+	if gid := s.releaseGID.Load(); gid != 0 && gid == currentGoroutineID() {
+		return ErrSinkReentered
+	}
+	return nil
+}
+
+func (s *Store) isClosed() bool {
+	return s.closed.Load()
 }
 
 // StoreID returns the store's random identifier.
@@ -542,8 +613,8 @@ func currentGoroutineID() uint64 {
 // withLock runs fn under the store-wide lock: the handle's in-process mutex,
 // then the cross-process file lock.
 func (s *Store) withLock(fn func() error) error {
-	if gid := s.releaseGID.Load(); gid != 0 && gid == currentGoroutineID() {
-		return ErrSinkReentered
+	if err := s.checkReentry(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

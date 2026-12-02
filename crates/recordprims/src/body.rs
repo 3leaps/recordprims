@@ -16,7 +16,7 @@ use crate::journal::{self, BodyKey, SourceInput};
 use crate::shape::{self, REASON_SHAPE};
 use crate::store::{
     fill_random, hex_encode, map_jfile_err, read_file_verified, stream_hash, stream_journal_file,
-    valid_digest, write_file_durable, BodyRef, Store, DIR_BODIES, DIR_STREAMS,
+    valid_digest, write_file_durable, BodyRef, Store, StoreInner, DIR_BODIES, DIR_STREAMS,
 };
 use crate::wire::{self, Kind, Member, Node, MAX_SAFE_INTEGER};
 
@@ -224,6 +224,21 @@ impl Store {
         r: R,
         media_type: &str,
     ) -> Result<(BodyRef, PublicationLease), Error> {
+        self.inner.put_body_impl(r, media_type)
+    }
+
+    /// Evaluate and execute a body removal under the store lock.
+    pub fn remove_body(&self, req: &RemoveBodyRequest) -> Result<RemoveBodyResult, Error> {
+        self.inner.remove_body_impl(req)
+    }
+}
+
+impl StoreInner {
+    fn put_body_impl<R: Read>(
+        &self,
+        r: R,
+        media_type: &str,
+    ) -> Result<(BodyRef, PublicationLease), Error> {
         if !valid_media_type(media_type) {
             return Err(Error::schema("media type"));
         }
@@ -334,8 +349,7 @@ impl Store {
         }
     }
 
-    /// Evaluate and execute a body removal under the store lock.
-    pub fn remove_body(&self, req: &RemoveBodyRequest) -> Result<RemoveBodyResult, Error> {
+    fn remove_body_impl(&self, req: &RemoveBodyRequest) -> Result<RemoveBodyResult, Error> {
         if !valid_digest(&req.digest) || req.length < 0 || req.length > MAX_SAFE_INTEGER {
             return Err(Error::schema("digest or length"));
         }

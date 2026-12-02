@@ -341,6 +341,17 @@ func (s *Store) exists(name string) (bool, error) {
 	return true, nil
 }
 
+func (s *Store) dirExists(name string) (bool, error) {
+	err := s.root.StatDirVerified(name, s.fso)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ioErr("stat", err, false)
+	}
+	return true, nil
+}
+
 func (s *Store) appendLifecycleEntry(desig *designatedJournal, entryType, h string, length int64, incarnation uint64, req *RemoveBodyRequest) error {
 	if desig.lastSeq >= maxSafeInteger {
 		return fmt.Errorf("%w: designated stream seq exhausted", ErrSchema)
