@@ -20,6 +20,30 @@ DEPENDENCY_TABLES = (
     "build-dependencies",
     "build_dependencies",
 )
+ALLOWED_UNSET_GITATTRS = frozenset(
+    (
+        "-filter",
+        "-ident",
+        "-working-tree-encoding",
+        "-diff",
+        "-merge",
+    )
+)
+ALLOWED_GITATTR_TOKENS = ALLOWED_UNSET_GITATTRS | frozenset(
+    (
+        "text",
+        "-text",
+        "text=auto",
+        "eol=lf",
+        "eol=crlf",
+        "binary",
+        "export-ignore",
+        "-export-ignore",
+    )
+)
+AMBIGUOUS_GITATTR_RE = re.compile(
+    r"^(?:[-!])?(?:text|eol|filter|ident|working-tree-encoding|diff|merge)=(?:unset|set|unspecified)$"
+)
 FORBIDDEN_GITATTR_RE = re.compile(
     r"(?:^|[-!])(?:filter|ident|working-tree-encoding|diff|merge)(?:$|=)"
 )
@@ -164,14 +188,30 @@ def check_manifest(path, data):
             raise ValueError(f"{path}: workspace members must be under crates/")
 
 
-def check_gitattributes(path, text):
-    for raw in text.splitlines():
-        line = raw.strip()
+def check_gitattributes(path, raw_bytes):
+    for b in raw_bytes:
+        if not (b in (0x09, 0x0A) or 0x20 <= b <= 0x7E):
+            raise ValueError(
+                f"{path}: non-ASCII or control byte 0x{b:02X} is not allowed in .gitattributes"
+            )
+    text = raw_bytes.decode("ascii")
+    for raw in text.split("\n"):
+        line = raw.strip(" \t")
         if not line or line.startswith("#"):
             continue
-        tokens = line.split()
+        if line.startswith("[attr]"):
+            raise ValueError(f"{path}: attribute macros are not allowed in the release source")
+        if '"' in line:
+            raise ValueError(f"{path}: quoted gitattributes patterns are not allowed in the release source")
+        tokens = re.split(r"[ \t]+", line)
         for attr in tokens[1:]:
+            if AMBIGUOUS_GITATTR_RE.match(attr):
+                raise ValueError(f"{path}: ambiguous gitattribute {attr!r} is not allowed in the release source")
+            if attr in ALLOWED_UNSET_GITATTRS:
+                continue
             if FORBIDDEN_GITATTR_RE.search(attr):
+                raise ValueError(f"{path}: gitattribute {attr!r} is not allowed in the release source")
+            if attr not in ALLOWED_GITATTR_TOKENS:
                 raise ValueError(f"{path}: gitattribute {attr!r} is not allowed in the release source")
 
 
@@ -207,7 +247,7 @@ def check(repo, commit):
                 raise ValueError(f"{path}: a manifest must be named exactly Cargo.toml")
             manifests.append(path)
     for attr_path in gitattrs:
-        check_gitattributes(attr_path, git(repo, "cat-file", "blob", f"{commit}:{attr_path}").decode("utf-8"))
+        check_gitattributes(attr_path, git(repo, "cat-file", "blob", f"{commit}:{attr_path}"))
     parsed = {}
     for path in manifests:
         data = tomllib.loads(git(repo, "cat-file", "blob", f"{commit}:{path}").decode("utf-8"))

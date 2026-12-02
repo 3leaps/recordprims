@@ -88,6 +88,11 @@ elif args[:2] == ["release", "create"]:
     rel = {"id": rid, "tag_name": tag, "draft": "--draft" in args, "immutable": False,
            "target_commitish": opt("--target"), "body": pathlib.Path(opt("--notes-file")).read_text().rstrip("\n")}
     save(rel)
+    lag = int(os.environ.get("GH_STUB_READBACK_LAG", "0"))
+    if lag > 0:
+        (store / "readback-lag.json").write_text(json.dumps({"id": rid, "remaining": lag}))
+    if "GH_STUB_BAD_POST_CREATE_JSON" in os.environ:
+        (store / "bad-releases-next.txt").write_text(os.environ["GH_STUB_BAD_POST_CREATE_JSON"])
     rdir = store / "releases" / str(rid)
     # GH_STUB_FAIL_AFTER=N: the draft exists, then the upload stops after N
     # assets; with GH_STUB_STARTER set, the next asset is left as a zero-byte
@@ -129,7 +134,24 @@ elif args and args[0] == "api":
     if rest == "immutable-releases":
         print(json.dumps({"enabled": not os.environ.get("GH_STUB_IMMUTABLE_OFF")}))
     elif rest.startswith("releases?"):
-        print(json.dumps(releases()))
+        bad_file = store / "bad-releases-next.txt"
+        if bad_file.exists():
+            raw = bad_file.read_text()
+            bad_file.unlink()
+            sys.stdout.write(raw)
+            sys.exit(0)
+        lag_file = store / "readback-lag.json"
+        rels = releases()
+        if lag_file.exists():
+            lag_state = json.loads(lag_file.read_text())
+            if lag_state["remaining"] > 0:
+                rels = [r for r in rels if r["id"] != lag_state["id"]]
+                lag_state["remaining"] -= 1
+                if lag_state["remaining"] > 0:
+                    lag_file.write_text(json.dumps(lag_state))
+                else:
+                    lag_file.unlink()
+        print(json.dumps(rels))
     elif rest.startswith("releases/tags/"):
         tag = rest.split("/", 2)[2]
         rel = [r for r in releases() if r["tag_name"] == tag and not r["draft"]]

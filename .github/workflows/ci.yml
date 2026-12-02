@@ -82,7 +82,9 @@ jobs:
           python3 --version
           python3 -B -E -c 'import yaml'
       - name: make check
-        run: make check PYTHON=python3
+        run: |
+          make check PYTHON=python3
+          make byte-exact
       - name: cargo publish dry-run
         run: |
           set -euo pipefail
@@ -109,6 +111,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Exercise checkout conversion (PDR-0013)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf true
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -161,7 +166,9 @@ jobs:
           python3 --version
           python3 -B -E -c 'import yaml'
       - name: make check
-        run: make check PYTHON=python3
+        run: |
+          make check PYTHON=python3
+          make byte-exact
       - name: cargo publish dry-run
         run: |
           set -euo pipefail
@@ -188,6 +195,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Exercise checkout conversion (PDR-0013)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf true
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

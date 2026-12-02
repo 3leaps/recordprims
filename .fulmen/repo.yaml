@@ -9,10 +9,10 @@ leaf: false  # depends on sibling prims (allow-listed in scripts/deps-check.sh)
 category: library
 env_prefix: RECORDPRIMS_
 umbrella_prefix: null
-surfaces: [library, cli]
+surfaces: [library]
 bindings:
-  go: planned  # the first implementation (0.0.x)
-  rust: planned  # the twin; operating by 0.1.x
+  go: shipped  # supported pure-Go implementation (0.1.x+)
+  rust: planned  # preview crate on crates.io; operating once full parity lands
   typescript: planned  # from the Rust tree (napi-rs); docs/decisions/ADR-0001
   python: planned  # from the Rust tree (PyO3/maturin); docs/decisions/ADR-0001
 target_registries: [go_proxy, crates_io, npm, pypi]

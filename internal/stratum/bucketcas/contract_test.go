@@ -322,3 +322,185 @@ func (p *prefixNilErrStore) PutIfAbsent(ctx context.Context, key string, body []
 	}
 	return p.nilErrStore.PutIfAbsent(ctx, key, body)
 }
+
+type unknownAlreadyExistsMode int
+
+const (
+	unknownExistsNotLanded unknownAlreadyExistsMode = iota
+	unknownExistsLandedSame
+	unknownExistsLandedDifferent
+)
+
+type prefixUnknownExistsStore struct {
+	*bucketcas.MemStore
+	prefix  string
+	mode    unknownAlreadyExistsMode
+	tripped int
+}
+
+func (p *prefixUnknownExistsStore) PutIfAbsent(ctx context.Context, key string, body []byte) (string, stratum.CommitKnowledge, stratum.ConflictKind, error) {
+	if strings.HasPrefix(key, p.prefix) {
+		p.tripped++
+		switch p.mode {
+		case unknownExistsLandedSame:
+			_, _, _, _ = p.MemStore.PutIfAbsent(ctx, key, body)
+		case unknownExistsLandedDifferent:
+			corrupt := append([]byte(nil), body...)
+			corrupt[0] ^= 0xff
+			_, _, _, _ = p.MemStore.PutIfAbsent(ctx, key, corrupt)
+		}
+		return "", stratum.CommitUnknown, stratum.ConflictAlreadyExists, errors.New("simulated timeout with stale already_exists")
+	}
+	return p.MemStore.PutIfAbsent(ctx, key, body)
+}
+
+// When PutIfAbsent reports (CommitUnknown, ConflictAlreadyExists, err != nil)
+// on a content-addressed segment or compacted segment, bucketcas must read back
+// via GetCoherent and verify byte equality before advancing head.json.
+func TestUnknownAlreadyExistsSegmentByteCheck(t *testing.T) {
+	t.Run("append-not-landed", func(t *testing.T) {
+		w := newNilErrWorld(t)
+		if err := w.bs.OpenStream(w.ctx, "s", "single_revision"); err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
+		w.appendRecord(t, "s", "r-1")
+		headKey := w.key("s", "head.json")
+		headBefore := w.raw(t, headKey)
+
+		fault := &prefixUnknownExistsStore{
+			MemStore: w.store.MemStore,
+			prefix:   w.key("s", "segments/"),
+			mode:     unknownExistsNotLanded,
+		}
+		bs, err := bucketcas.Open(w.ctx, fault, bucketcas.Options{Prefix: "nilerr"})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		_, err = bs.Append(w.ctx, bucketcas.AppendInput{
+			Stream:         "s",
+			Record:         makeRecordJSON("s", "r-2", 1, `{"v":2}`),
+			IdempotencyKey: "k-s-r-2",
+		})
+		var ind *stratum.IndeterminateError
+		if !errors.As(err, &ind) {
+			t.Fatalf("Append (not-landed): got %v, want *stratum.IndeterminateError", err)
+		}
+		if !errors.Is(err, stratum.ErrNotFound) {
+			t.Fatalf("Append (not-landed): got %v, want errors.Is(err, stratum.ErrNotFound)", err)
+		}
+		if fault.tripped == 0 || !bytes.Equal(headBefore, w.raw(t, headKey)) {
+			t.Fatal("head.json advanced despite missing segment under CommitUnknown+ConflictAlreadyExists")
+		}
+		w.readable(t, "s")
+	})
+
+	t.Run("append-landed-same", func(t *testing.T) {
+		w := newNilErrWorld(t)
+		if err := w.bs.OpenStream(w.ctx, "s", "single_revision"); err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
+		w.appendRecord(t, "s", "r-1")
+
+		fault := &prefixUnknownExistsStore{
+			MemStore: w.store.MemStore,
+			prefix:   w.key("s", "segments/"),
+			mode:     unknownExistsLandedSame,
+		}
+		bs, err := bucketcas.Open(w.ctx, fault, bucketcas.Options{Prefix: "nilerr"})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := bs.Append(w.ctx, bucketcas.AppendInput{
+			Stream:         "s",
+			Record:         makeRecordJSON("s", "r-2", 1, `{"v":2}`),
+			IdempotencyKey: "k-s-r-2",
+		}); err != nil {
+			t.Fatalf("Append (landed-same): unexpected error: %v", err)
+		}
+		if fault.tripped == 0 {
+			t.Fatal("segment publication was not intercepted")
+		}
+		w.readable(t, "s")
+	})
+
+	t.Run("append-landed-different", func(t *testing.T) {
+		w := newNilErrWorld(t)
+		if err := w.bs.OpenStream(w.ctx, "s", "single_revision"); err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
+		w.appendRecord(t, "s", "r-1")
+		headKey := w.key("s", "head.json")
+		headBefore := w.raw(t, headKey)
+
+		fault := &prefixUnknownExistsStore{
+			MemStore: w.store.MemStore,
+			prefix:   w.key("s", "segments/"),
+			mode:     unknownExistsLandedDifferent,
+		}
+		bs, err := bucketcas.Open(w.ctx, fault, bucketcas.Options{Prefix: "nilerr"})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		_, err = bs.Append(w.ctx, bucketcas.AppendInput{
+			Stream:         "s",
+			Record:         makeRecordJSON("s", "r-2", 1, `{"v":2}`),
+			IdempotencyKey: "k-s-r-2",
+		})
+		if !errors.Is(err, bucketcas.ErrInvalidStore) {
+			t.Fatalf("Append (landed-different): got %v, want ErrInvalidStore", err)
+		}
+		if !bytes.Equal(headBefore, w.raw(t, headKey)) {
+			t.Fatal("head.json advanced despite mismatched segment bytes")
+		}
+		w.readable(t, "s")
+	})
+
+	t.Run("compacted-segment-different-vs-same", func(t *testing.T) {
+		for _, mode := range []unknownAlreadyExistsMode{unknownExistsLandedDifferent, unknownExistsLandedSame} {
+			w := newNilErrWorld(t)
+			if err := w.bs.OpenStream(w.ctx, "src", "single_revision"); err != nil {
+				t.Fatalf("OpenStream: %v", err)
+			}
+			w.appendRecord(t, "src", "r-1")
+
+			fault := &prefixUnknownExistsStore{
+				MemStore: w.store.MemStore,
+				prefix:   w.key("dst", "segments/"),
+				mode:     mode,
+			}
+			bs, err := bucketcas.Open(w.ctx, fault, bucketcas.Options{
+				Prefix: "nilerr",
+				Now:    fixedClock(time.Date(2026, 3, 29, 12, 5, 0, 0, time.UTC)),
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			_, err = bs.SealAndCompactStream(w.ctx, bucketcas.CompactionInput{
+				SourceStream:       "src",
+				DestinationStream:  "dst",
+				Mode:               "single_revision",
+				AllowDropUnretired: true,
+				ActorKind:          "human",
+				Actor:              "alice@example.com",
+				AuthRef:            "auth:nilerr",
+				AuthDigest:         "sha256:" + strings.Repeat("a", 64),
+			})
+			if fault.tripped == 0 {
+				t.Fatal("compacted segment publication was not intercepted")
+			}
+			if mode == unknownExistsLandedDifferent {
+				if !errors.Is(err, bucketcas.ErrInvalidStore) {
+					t.Fatalf("compacted-different: got %v, want ErrInvalidStore", err)
+				}
+				if _, _, _, herr := w.store.MemStore.GetCoherent(w.ctx, w.key("dst", "head.json")); !errors.Is(herr, stratum.ErrNotFound) {
+					t.Fatalf("compacted-different: dst head.json written despite mismatched segment: %v", herr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("compacted-same: unexpected error: %v", err)
+				}
+				w.readable(t, "src", "dst")
+			}
+		}
+	})
+}

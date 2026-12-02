@@ -54,3 +54,17 @@ Makefile text eol=lf
 *.go text eol=lf
 *.in -text
 *.out -text
+
+# Byte-exact repository data (PDR-0013): placed last so they override the
+# extension-based text rules above and preserve committed bytes verbatim on
+# every platform, including Windows checkouts with core.autocrlf=true.
+/contract/** -text -filter -ident -working-tree-encoding
+/conformance/** -text -filter -ident -working-tree-encoding
+/crates/recordprims/schemas/** -text -filter -ident -working-tree-encoding
+/internal/shape/schemas/** -text -filter -ident -working-tree-encoding
+/examples/project-record-writer/registry/** -text -filter -ident -working-tree-encoding
+/config/** -text -filter -ident -working-tree-encoding
+/keys/** -text -filter -ident -working-tree-encoding
+/docs/security/release-signing-keys.asc -text -filter -ident -working-tree-encoding
+/docs/security/recordprims-minisign.pub -text -filter -ident -working-tree-encoding
+/testdata/** -text -filter -ident -working-tree-encoding

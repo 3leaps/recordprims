@@ -13,8 +13,8 @@ authors = ["3leaps Architecture Council"]
 publish = true
 
 [workspace.dependencies]
-canonprims-core = "=0.1.4"
-canonprims-json = "=0.1.4"
+canonprims-core = "=0.1.5"
+canonprims-json = "=0.1.5"
 getrandom = "0.3"
 rustix = { version = "1.0", default-features = false, features = ["std", "fs", "process"] }
 sha2 = "0.10"
