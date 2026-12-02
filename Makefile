@@ -23,7 +23,7 @@ endif
         release-github-preflight release-preflight release-prepare-tag-message release-tag release-push-tag release-verify-tag \
         release-verify-remote-tag release-record-anchor release-download release-notes release-checksums \
         release-sign release-verify release-create-draft release-publish release-recover-draft release-verify-published \
-        release-crates-clean release-crates-fetch release-crate-dry-run release-crate-publish release-crate-verify-published \
+        release-clean release-crates-clean release-crates-fetch release-crate-dry-run release-crate-publish release-crate-verify-published \
         license-check license-check-test version version-check version-sync version-set version-patch \
         version-minor version-major build clean
 
@@ -220,10 +220,16 @@ release-verify-published: ## Download the published release and verify it
 
 DIST_CRATES := dist/crates
 
-# Note: release-crates-clean removes only staged CI artifacts in dist/crates;
+# Note: release-crates-clean and release-clean remove only fixed staged paths in
+# dist/release and dist/crates (ignoring variable overrides and refusing symlinks);
 # durable publication attempt journals in dist/crate-outcomes are preserved.
 release-crates-clean: ## Remove staged crate verification records from dist/crates (preserves dist/crate-outcomes)
-	rm -rf "$(DIST_CRATES)"
+	@test ! -L dist && test ! -L dist/crates || { echo "error: dist/crates may not be a symlink" >&2; exit 1; }
+	rm -rf dist/crates
+
+release-clean: release-crates-clean ## Remove staged release and crate artifacts in dist/release and dist/crates (preserves dist/crate-outcomes)
+	@test ! -L dist && test ! -L dist/release || { echo "error: dist/release may not be a symlink" >&2; exit 1; }
+	rm -rf dist/release
 
 release-crates-fetch: ## Fetch the CI-verified crate archive and identity record for the anchored tag
 	$(REQUIRE_RELEASE_TAG)

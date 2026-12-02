@@ -22,18 +22,21 @@ tag_checkout
 	tag_die 'committed fingerprint anchors are required before tagging'
 tag_load_set
 tags=("${tag_names[@]}")
+tag_bodies=()
 for tag in "${tags[@]}"; do
 	[[ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ]] || tag_die "remote tag $tag already exists"
 	[[ -z "$(git show-ref --tags "refs/tags/$tag" || true)" ]] || tag_die "local tag $tag already exists"
-	tag_message_file "$tag" >/dev/null
+	tag_bodies+=("$(tag_validated_message "$tag")")
 done
 export GIT_COMMITTER_NAME="$RECORDPRIMS_TAGGER_NAME" GIT_COMMITTER_EMAIL="$RECORDPRIMS_TAGGER_EMAIL"
-for tag in "${tags[@]}"; do
+for i in "${!tags[@]}"; do
+	tag="${tags[$i]}"
+	body="${tag_bodies[$i]}"
 	git \
 		-c gpg.format=openpgp \
 		-c gpg.program=gpg \
 		-c gpg.openpgp.program=gpg \
-		tag -s -a --cleanup=verbatim -u "$RECORDPRIMS_PGP_KEY_ID" -F "$(tag_message_file "$tag")" "$tag" HEAD
+		tag -s -a --cleanup=verbatim -u "$RECORDPRIMS_PGP_KEY_ID" -m "${body}"$'\n' "$tag" HEAD
 done
 "$tag_root/scripts/release-verify-tag.sh"
 echo "[ok] ${#tags[@]} signed tag(s) created locally; nothing was pushed"

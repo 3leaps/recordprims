@@ -120,6 +120,17 @@ tag_message_file() {
 	printf '%s\n' "$file"
 }
 
+tag_validated_message() {
+	local tag="$1" dir file
+	dir="$(tag_message_dir)" || return 1
+	file="$dir/${tag//\//__}.txt"
+	[[ -f "$file" && ! -L "$file" && -s "$file" ]] || {
+		tag_die "tag message for $tag is missing"
+		return 1
+	}
+	"$tag_root/scripts/release-prepare-tag-message.py" --read-validated-message "$file" "${RECORDPRIMS_RELEASE_TAG#v}"
+}
+
 tag_origin() {
 	local url host
 	url="$(git config --get remote.origin.url)"
