@@ -7,6 +7,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- Contract pin moved to `3leaps/crucible` `v0.2.16` (`919f673`). Every vendored
+  `durable-record/v1` and `record-collection/v0` schema, vector, ADR and
+  reference script is byte-identical to `v0.2.14`; `durable-record-v1-contract.md`
+  adds the non-normative known implementations and promotion status section
+
 ## [0.1.2] - 2026-11-30
 
 - Release tooling: replace `TarFile.extractall(..., filter="data")` in

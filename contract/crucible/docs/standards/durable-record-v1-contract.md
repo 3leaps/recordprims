@@ -1257,3 +1257,24 @@ requires independent interoperability, authorization, current-cut race tests,
 crash/restart and key-retention tests, and restriction propagation into actual
 exports and derived consumers. No store or analytics backend is qualified by
 this bundle.
+
+## Known implementations (non-normative)
+
+The table below tracks public implementations of `contract: durable-record/v1`
+against pinned corpus tree `64dd038bcc1aa596fdf0c9faed32c6ed6f0f8504`
+(`schemas/durable-record/v1`, unchanged from `v0.2.10` through `v0.2.14`).
+Entries are informative and do not by themselves qualify a store for production
+durability.
+
+| Repository / implementation | Role | Pin / version | Conformance & scope |
+| --- | --- | --- | --- |
+| [`3leaps/recordprims`](https://github.com/3leaps/recordprims) — Go (`github.com/3leaps/recordprims`) | Store implementation (`recordprims-fs/v2` local filesystem stratum) | `v0.1.0` (`3f30d7c7ed7a3b74d76e9b0e253ca833b0a8bcd6`; independent-reader verification at `99a738aaaf9db39988838389bfbc14f87d524474`) | **400/400** `durable-record/v1` vectors passing against its pinned `3leaps/crucible` `v0.2.10` (`24c8920dfafdd8a977c8873597562e4ed20e3204`) vendored corpus (identical `schemas/durable-record/v1` tree `64dd038bcc1aa596fdf0c9faed32c6ed6f0f8504` through `v0.2.14`; `go test -count=1 -tags recordprims_conformance -run '^TestV1Vectors$' -v ./internal/conformance`); covers store root, lock, content-addressed bodies, plain streams, continuations, detached stream seals, and sealed-continuation compaction. |
+| [`3leaps/recordprims`](https://github.com/3leaps/recordprims) — Rust (`crates/recordprims`) | Store implementation (preview, not yet published) | `v0.1.0` (`3f30d7c7ed7a3b74d76e9b0e253ca833b0a8bcd6`) | Preview covering verified store root, store lock, content-addressed bodies, and plain streams (`open`, `append`, `retire`, `protect`, `head`, `revisions`, `reconcile`, `release`) with its own `durable-record/v1` vector ledger and byte-identical differential checks against Go; continuations and compaction planned. |
+
+**Promotion status:** Under
+[ADR-0019](../decisions/ADR-0019-durable-record-tombstoning.md), the
+independent logical-reader gate is satisfied by the separately authored Go
+conformance reader in `3leaps/recordprims` (`400/400` vectors passing on tree
+`64dd038bcc1aa596fdf0c9faed32c6ed6f0f8504`). Adopter qualification of an actual
+store across crash/restart, torn-tail, and lost-acknowledgment boundaries
+remains open, so `contract: durable-record/v1` stays `proposed, experimental`.

@@ -7,14 +7,16 @@ pinned by immutable identity, never by branch.
 | Field | Value |
 | --- | --- |
 | Repository | `3leaps/crucible` (public) |
-| Commit | `38e40aa02bbf4954662142adfb02d0420f0c4caf` (tag `v0.2.14`) |
+| Commit | `919f6734a445e14fc1f205c8f93f382a79b158b8` (tag `v0.2.16`) |
 | Family tree `schemas/durable-record/v1` | `64dd038bcc1aa596fdf0c9faed32c6ed6f0f8504` |
 | Family tree `schemas/durable-record/v0` | `5c4c03d3502fa500436f551d2d2d2018989be19f` (v1 reuses the v0 record envelope and helpers) |
 | Family tree `schemas/record-collection/v0` | `47bd13abbc630616ba105e7b927e5b1cb0002c3c` |
 | Status | proposed / experimental (crucible ADR-0019); `record-collection/v0` proposed / experimental |
 
-Every durable-record path below has the same Git object id at `v0.2.14` as at
-the previous pin, `v0.2.10` (`24c8920`).
+Every vendored schema tree, ADR and reference script below has the same Git
+object id at `v0.2.16` as at the previous pin, `v0.2.14` (`38e40aa`);
+`docs/standards/durable-record-v1-contract.md` adds the non-normative known
+implementations and promotion status section.
 
 ## Vendored set: durable-record/v1
 
@@ -25,7 +27,7 @@ crucible's own relative layout, so the reference interpreter runs unmodified:
 | --- | --- |
 | `schemas/durable-record/v1/` | tree `64dd038bcc1aa596fdf0c9faed32c6ed6f0f8504` |
 | `schemas/durable-record/v0/` | tree `5c4c03d3502fa500436f551d2d2d2018989be19f` |
-| `docs/standards/durable-record-v1-contract.md` | `f17fc378ea1d907297cac233c63ac072a75f0ba9` |
+| `docs/standards/durable-record-v1-contract.md` | `731eae058e358d406efd40876d7fc2758bc91687` |
 | `docs/standards/durable-record-contract.md` | `aac6b12939d6abba93c1c0bbbf159102473160b2` |
 | `docs/decisions/ADR-0019-durable-record-tombstoning.md` | `284445edac42519cff7b4909808edc7a1e4cb62e` |
 | `scripts/test-durable-record-v1-controls.py` | `e4fb1cc07970b17a515ebfd23256dcb3d23a6880` |
@@ -34,10 +36,10 @@ crucible's own relative layout, so the reference interpreter runs unmodified:
 | `scripts/rfc3339-instant.py` | `1fbb9f09a9ed505c958888f91bc67cafad827a94` |
 
 Archive identity, produced by
-`git archive 38e40aa <the paths above, in table order> | shasum -a 256`:
+`git archive 919f673 <the paths above, in table order> | shasum -a 256`:
 
 ```text
-b3059cd1537b81f6aadfe2316e48d32bc3c39258759386d98d3153b2ac717d2e
+ef29f9b80647257e906282eafb4b925842403dbf6d17540fdfc72002bd87904e
 ```
 
 ## Vendored set: record-collection/v0
@@ -51,10 +53,10 @@ and `scripts/rfc8785-canonicalize.py` from the set above.
 | `scripts/test-record-collection-controls.py` | `d3b56849c459cb6f8062de56d958aa55941068b5` |
 
 Archive identity, produced by
-`git archive 38e40aa <the paths above, in table order> | shasum -a 256`:
+`git archive 919f673 <the paths above, in table order> | shasum -a 256`:
 
 ```text
-9411528632beed8c718bf5b5eb8d6294e0f767c2d5c94a67a82ab43a527ddc43
+adc01db0ecaad5da29128f7a39532ff51375f3507af1c96f33b70fdf45325d76
 ```
 
 `INVENTORY.sha256` lists the SHA-256 of every vendored file.
