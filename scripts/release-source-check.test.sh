@@ -20,7 +20,7 @@ git -C "$repo" config commit.gpgsign false
 printf '[workspace]\nmembers = ["crates/recordprims"]\n' >"$repo/Cargo.toml"
 printf '[package]\nname = "recordprims"\nreadme = "README.md"\ninclude = ["/Cargo.toml", "/src/**", "!/src/ignored.rs"]\n\n[lib]\npath = "src/lib.rs"\n' \
 	>"$repo/crates/recordprims/Cargo.toml"
-printf '* text=auto eol=lf\n' >"$repo/.gitattributes"
+printf '* text=auto eol=lf\n/config/** -text -filter -ident -working-tree-encoding -diff -merge\n' >"$repo/.gitattributes"
 printf '// synthetic\n' >"$repo/crates/recordprims/src/lib.rs"
 printf 'synthetic\n' >"$repo/crates/recordprims/README.md"
 printf 'recordprims\n' >"$repo/config/release/publishable-crates.txt"
@@ -46,9 +46,77 @@ printf '*.rs filter=custom\n' >"$repo/.gitattributes"
 fixture_commit "$repo" gitattr-filter
 refuse 'gitattribute .*filter=custom'
 
+printf '*.rs !filter\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-bang-filter
+refuse 'gitattribute .*!filter'
+
+printf '*.rs filter=unset\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-filter-unset
+refuse 'gitattribute .*filter=unset'
+
+printf '*.rs -filter=custom\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-minus-filter-val
+refuse 'gitattribute .*-filter=custom'
+
 printf '*.md ident\n' >"$repo/.gitattributes"
 fixture_commit "$repo" gitattr-ident
 refuse 'gitattribute .*ident'
+
+printf '*.json working-tree-encoding=UTF-16\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-wte
+refuse 'gitattribute .*working-tree-encoding=UTF-16'
+
+printf '*.rs \rfilter=custom\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-cr-filter
+refuse 'non-ASCII or control byte'
+
+printf '*.rs \rident\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-cr-ident
+refuse 'non-ASCII or control byte'
+
+printf '*.json \rworking-tree-encoding=UTF-16\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-cr-wte
+refuse 'non-ASCII or control byte'
+
+printf '*.rs ident\0suffix\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-nul
+refuse 'non-ASCII or control byte'
+
+printf '*.rs\vfilter=custom\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-vtab
+refuse 'non-ASCII or control byte'
+
+printf '\357\273\277[attr]m -text\n*.rs m\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-bom-macro
+refuse 'non-ASCII or control byte'
+
+printf '\357\273\277"*"filter=custom\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-bom-quoted-filter
+refuse 'non-ASCII or control byte'
+
+printf '\357\273\277"*"ident\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-bom-quoted-ident
+refuse 'non-ASCII or control byte'
+
+printf '[attr]m -text\n*.rs m\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-macro
+refuse 'attribute macros are not allowed'
+
+printf '"*.rs" -text\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-quoted
+refuse 'quoted gitattributes patterns are not allowed'
+
+printf '"*"filter=unset\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-quoted-adjoining
+refuse 'quoted gitattributes patterns are not allowed'
+
+printf '*.rs custom-attr=1\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-unknown-token
+refuse 'gitattribute .*custom-attr=1.* is not allowed'
+
+printf '*.rs text=unset\n' >"$repo/.gitattributes"
+fixture_commit "$repo" gitattr-ambig-text
+refuse 'ambiguous gitattribute'
 
 mkdir -p "$repo/crates/recordprims/.CARGO"
 printf '[net]\nretry = 1\n' >"$repo/crates/recordprims/.CARGO/config.toml"

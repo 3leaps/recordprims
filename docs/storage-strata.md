@@ -77,11 +77,14 @@ State advances only through a `committed` write of a stream's `head.json`.
 Other writes are handled by kind:
 
 - **Segments and checkpoints** are content-addressed: the key embeds the
-  SHA-256 of the bytes. A create-only write that reports `already_exists` is
-  accepted as the same content without reading it back, whatever commit
-  outcome accompanies it, and the operation continues to the head write. Any
-  other failure, including `unknown` without `already_exists`, stops the
-  operation before the head is written.
+  SHA-256 of the bytes. A determinate create-only write (`not_committed`) that
+  reports `already_exists` is accepted as the same content without reading it
+  back, and the operation continues to the head write. When `already_exists` is
+  accompanied by an `unknown` commit outcome, the stored object is read back
+  and accepted only when its bytes are identical; if the read fails, an
+  indeterminate error is returned before the head is written. Any other
+  failure, including `unknown` without `already_exists`, stops the operation
+  before the head is written.
 - **Bodies** are compared byte for byte. A create-only write that reports
   `already_exists` is accepted only when the stored bytes are identical;
   otherwise the operation is refused.
@@ -96,7 +99,8 @@ Other writes are handled by kind:
   head, as for the summary, before any segment is deleted. Once the head write
   has committed, segment deletes run in turn; if one fails or its outcome is
   unknown, earlier segments may already be gone and that delete may itself have
-  landed. Retrying with the same successor re-issues the remaining deletes.
+  landed. Retrying with the same successor re-issues the deletes for every
+  segment in the summary, including any already removed.
 
 ### Compaction and reclamation
 

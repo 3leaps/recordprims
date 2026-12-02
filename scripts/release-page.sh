@@ -43,9 +43,16 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 
 # releases_for_tag: every release (drafts included) whose tag is the anchored tag.
+# Fails closed if any page is not an array of objects with non-empty string tag_name.
 releases_for_tag() {
 	release_gh api --paginate "repos/$assets_repo/releases?per_page=100" |
-		jq -s --arg tag "$anchor_tag" '[add // [] | .[] | select(.tag_name == $tag)]'
+		jq -e -s --arg tag "$anchor_tag" '
+			if length >= 1 and all(.[]; type == "array" and all(.[]; type == "object" and (.tag_name | type == "string" and length > 0))) then
+				[add // [] | .[] | select(.tag_name == $tag)]
+			else
+				error("malformed release list response")
+			end
+		'
 }
 
 # normalized FILE: LF line endings and a final newline, the only changes
@@ -94,13 +101,29 @@ remote_matches() {
 case "$mode" in
 draft)
 	"$assets_root/scripts/release-verify-assets.sh" "$dir" >/dev/null
-	[[ "$(releases_for_tag | jq length)" == 0 ]] || assets_die "a release for $anchor_tag already exists"
+	existing="$(releases_for_tag)" || assets_die "could not list releases for $anchor_tag"
+	[[ "$(jq length <<<"$existing")" == 0 ]] || assets_die "a release for $anchor_tag already exists"
+	attempts="${RECORDPRIMS_RELEASE_READBACK_ATTEMPTS:-6}"
+	backoff_ms="${RECORDPRIMS_RELEASE_READBACK_BACKOFF_MS:-1000}"
+	[[ "$attempts" =~ ^[1-9][0-9]*$ ]] || assets_die 'RECORDPRIMS_RELEASE_READBACK_ATTEMPTS must be a positive integer'
+	[[ "$backoff_ms" =~ ^[0-9]+$ ]] || assets_die 'RECORDPRIMS_RELEASE_READBACK_BACKOFF_MS must be a non-negative integer'
 	assets=()
 	while read -r name; do assets+=("$dir/$name"); done < <(release_uploaded)
 	release_gh release create "$anchor_tag" --repo "$assets_repo" --verify-tag --draft --target "$anchor_commit" \
 		--title "recordprims $anchor_version" --notes-file "$dir/$(release_notes_name)" "${assets[@]}" >/dev/null ||
 		assets_die 'creating the draft failed; if a partial draft exists, run make release-recover-draft'
-	drafts="$(releases_for_tag)"
+	drafts='[]'
+	for ((attempt = 1; attempt <= attempts; attempt++)); do
+		drafts="$(releases_for_tag)" || assets_die "could not read back releases for $anchor_tag after creating the draft"
+		if [[ "$(jq length <<<"$drafts")" -gt 0 ]]; then
+			break
+		fi
+		if [[ "$attempt" -lt "$attempts" && "$backoff_ms" -gt 0 ]]; then
+			shift=$((attempt - 1 <= 3 ? attempt - 1 : 3))
+			delay_ms=$((backoff_ms * (1 << shift)))
+			"${PYTHON:-python3}" -I -B -c 'import sys, time; time.sleep(int(sys.argv[1]) / 1000.0)' "$delay_ms"
+		fi
+	done
 	[[ "$(jq '[.[] | select(.draft == true)] | length' <<<"$drafts")" == 1 && "$(jq length <<<"$drafts")" == 1 ]] ||
 		assets_die "expected exactly one draft for $anchor_tag"
 	remote_matches "$(jq -r '.[0].id' <<<"$drafts")" "$dir"
@@ -108,7 +131,7 @@ draft)
 	;;
 publish)
 	"$assets_root/scripts/release-verify-assets.sh" "$dir" >/dev/null
-	drafts="$(releases_for_tag)"
+	drafts="$(releases_for_tag)" || assets_die "could not list releases for $anchor_tag"
 	[[ "$(jq length <<<"$drafts")" == 1 && "$(jq -r '.[0].draft' <<<"$drafts")" == true ]] ||
 		assets_die "expected exactly one draft release for $anchor_tag"
 	id="$(jq -r '.[0].id' <<<"$drafts")"
@@ -130,7 +153,7 @@ recover-draft)
 	action="${RECORDPRIMS_RELEASE_DRAFT_ACTION:-}"
 	[[ "$id" =~ ^[0-9]+$ ]] || assets_die 'RECORDPRIMS_RELEASE_DRAFT_ID must name the draft release id'
 	[[ "$action" == delete || "$action" == upload ]] || assets_die 'RECORDPRIMS_RELEASE_DRAFT_ACTION must be delete or upload'
-	drafts="$(releases_for_tag)"
+	drafts="$(releases_for_tag)" || assets_die "could not list releases for $anchor_tag"
 	jq -e --arg id "$id" --arg commit "$anchor_commit" \
 		'length == 1 and (.[0].id | tostring) == $id and .[0].draft == true and .[0].target_commitish == $commit' \
 		<<<"$drafts" >/dev/null ||
@@ -138,7 +161,8 @@ recover-draft)
 	remote_subset "$id" "$dir"
 	if [[ "$action" == delete ]]; then
 		release_gh api -X DELETE "repos/$assets_repo/releases/$id" >/dev/null || assets_die "deleting draft $id failed"
-		[[ "$(releases_for_tag | jq length)" == 0 ]] || assets_die "a release for $anchor_tag still exists"
+		remaining="$(releases_for_tag)" || assets_die "could not list releases for $anchor_tag"
+		[[ "$(jq length <<<"$remaining")" == 0 ]] || assets_die "a release for $anchor_tag still exists"
 		echo "[ok] partial draft $id deleted; run make release-create-draft again"
 	else
 		# A starter asset on this confirmed draft is removed by its exact id,

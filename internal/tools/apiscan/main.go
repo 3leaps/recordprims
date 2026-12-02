@@ -36,6 +36,9 @@ type listed struct {
 	ImportPath string
 	Dir        string
 	GoFiles    []string
+	Module     *struct {
+		GoVersion string
+	}
 }
 
 func main() {
@@ -58,6 +61,11 @@ func main() {
 		if strings.Contains(lp.ImportPath+"/", "/internal/") {
 			continue
 		}
+		if lp.Module == nil || lp.Module.GoVersion == "" {
+			fmt.Fprintf(os.Stderr, "apiscan: package %s has no module GoVersion\n", lp.ImportPath)
+			os.Exit(2)
+		}
+		goVer := "go" + strings.TrimPrefix(lp.Module.GoVersion, "go")
 		var files []*ast.File
 		for _, name := range lp.GoFiles {
 			f, err := parser.ParseFile(fset, filepath.Join(lp.Dir, name), nil, 0)
@@ -67,7 +75,7 @@ func main() {
 			}
 			files = append(files, f)
 		}
-		pkg, err := (&types.Config{Importer: imp}).Check(lp.ImportPath, fset, files, nil)
+		pkg, err := (&types.Config{GoVersion: goVer, Importer: imp}).Check(lp.ImportPath, fset, files, nil)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "apiscan:", err)
 			os.Exit(2)
@@ -149,6 +157,7 @@ func (w *walker) typ(t types.Type) {
 		for i := 0; i < a.TypeArgs().Len(); i++ {
 			w.typ(a.TypeArgs().At(i))
 		}
+		w.constraints(a.TypeParams())
 		w.constraints(a.Origin().TypeParams())
 		if w.hit != "" {
 			return

@@ -19,9 +19,9 @@ dependencies = [
 
 [[package]]
 name = "canonprims-core"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c1d08a41819b76c755be62c778cc9a6da161ae36b9b9a75a9001b8a1e6a47c"
+checksum = "1a85bd869f6796b212a2e424d22cd1bf105d8e95f375ea6d2860e22807f46278"
 dependencies = [
  "sha2",
  "thiserror",
@@ -29,9 +29,9 @@ dependencies = [
 
 [[package]]
 name = "canonprims-json"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45b26e3eabd4aa540a4ea41dab8b09f70667ba7b88970dd86b14ac852b7f25dc"
+checksum = "551ca0ddad91059baf1fcb6593547cf27844eced15e6951447c4c5fd7de9206d"
 dependencies = [
  "canonprims-core",
  "ryu-js",

@@ -15,7 +15,7 @@ export PYTHON
 endif
 
 .DEFAULT_GOAL := help
-.PHONY: all help check check-platform precommit fmt fmt-check lint test test-go test-rust \
+.PHONY: all help check check-platform byte-exact byte-exact-test precommit fmt fmt-check lint test test-go test-rust \
         example-check example-schemas lint-yaml fmt-yaml \
         test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test release-crates-check release-source-check contract-oracle conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test deny go-standalone surface-scan content-check \
         surface-tests prepush pr-final workflow-pin release-tooling-test checklist-targets doctor doctor-test \
@@ -32,19 +32,37 @@ all: check
 help: ## Show available targets
 	@awk 'BEGIN{FS=":.*## "} /^[a-z][a-z0-9-]*:.*## /{printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-check-platform: fmt-check lint test example-check test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test release-crates-check release-source-check conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test content-check surface-tests checklist-targets version-check license-check license-check-test ## Platform-native subset of check (no goneat, cargo-deny, or PyYAML required)
+check-platform: fmt-check lint test example-check test-faultpoints faultpoint-exclusion contract-check contract-check-test byte-exact-test crate-package crate-copies-check-test release-crates-check release-source-check conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test content-check surface-tests checklist-targets version-check license-check license-check-test ## Platform-native subset of check (no goneat, cargo-deny, or PyYAML required)
 
 check: check-platform contract-oracle workflow-pin release-tooling-test deny lint-yaml ## Everything CI runs on one host
 
+BYTE_EXACT_PATHS = \
+	':(glob)contract/**' \
+	':(glob)conformance/**' \
+	':(glob)crates/recordprims/schemas/**' \
+	':(glob)internal/shape/schemas/**' \
+	':(glob)examples/project-record-writer/registry/**' \
+	':(glob)config/**' \
+	':(glob)keys/**' \
+	docs/security/release-signing-keys.asc \
+	docs/security/recordprims-minisign.pub \
+	':(glob)testdata/**'
+
+byte-exact: ## Byte-exact repository data matches committed blobs and attributes (PDR-0013)
+	@sh scripts/check-byte-exact.sh $(BYTE_EXACT_PATHS)
+
+byte-exact-test: ## Offline positive and negative controls for check-byte-exact.sh
+	@sh scripts/test-byte-exact.sh
+
 precommit: fmt-check lint ## Fast pre-commit gate
 
-prepush: check doctor-test surface-scan ## Pre-push gate (the surface scan is skipped without a catalog)
+prepush: check byte-exact doctor-test surface-scan ## Pre-push gate (the surface scan is skipped without a catalog)
 	@echo "[ok] prepush"
 
 # Before opening or updating a PR: everything CI runs, plus the maintainer's
 # public-surface scan, which is required here, including the PR title and body
 # in the file named by RECORDPRIMS_SURFACE_PR_TEXT.
-pr-final: check ## Before opening or updating a PR: check plus the required surface scan
+pr-final: check byte-exact ## Before opening or updating a PR: check plus the required surface scan
 	@RECORDPRIMS_SURFACE_SCAN_REQUIRED=1 PYTHON=$(PYTHON) scripts/surface-scan.sh
 	@echo "[ok] pr-final"
 
@@ -145,7 +163,7 @@ release-preflight: ## Pre-tag gate on a clean main synced with origin
 	@test "$$(git rev-parse HEAD)" = "$$(git rev-parse origin/main)" || { echo "error: HEAD differs from origin/main"; exit 1; }
 	@$(PYTHON) -I -B scripts/release-source-check.py HEAD
 	$(MAKE) release-github-preflight
-	$(MAKE) check doctor-test release-ceremony-test
+	$(MAKE) check byte-exact doctor-test release-ceremony-test
 	RECORDPRIMS_SURFACE_SCAN_REQUIRED=1 RECORDPRIMS_SURFACE_SCOPE=release PYTHON=$(PYTHON) scripts/surface-scan.sh
 	@v="$$(cat VERSION)"; grep -q "^## \[$$v\]" CHANGELOG.md || { echo "error: CHANGELOG.md has no [$$v] section"; exit 1; }; \
 	  grep -q "^\[$$v\]: " CHANGELOG.md || { echo "error: CHANGELOG.md has no [$$v] compare link"; exit 1; } ; \

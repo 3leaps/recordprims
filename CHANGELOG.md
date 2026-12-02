@@ -11,6 +11,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `durable-record/v1` and `record-collection/v0` schema, vector, ADR and
   reference script is byte-identical to `v0.2.14`; `durable-record-v1-contract.md`
   adds the non-normative known implementations and promotion status section
+- Dependency: `canonprims` updated to `0.1.5` in Go and Rust
+- Byte-exact repository data (`PDR-0013`): `.gitattributes` disables Git text
+  and encoding conversions for vendored contracts, conformance vectors, schemas,
+  release configuration, public keys and test fixtures, verified by
+  `make byte-exact` and `make byte-exact-test` across Linux, macOS and Windows
+  (`core.autocrlf=true`)
+- Release tooling: `scripts/release-page.sh` retries empty post-create release
+  list readbacks with bounded exponential backoff and fails closed immediately
+  on malformed release-list payloads
+- Bucket stratum (`internal/stratum/bucketcas`): content-addressed segment and
+  checkpoint writes that report `already_exists` with an `unknown` commit
+  outcome now read back the stored object and require byte equality before
+  advancing the stream head; [docs/storage-strata.md](docs/storage-strata.md)
+  documents the readback rule and reclamation delete-retry behavior
+- Build and CI hygiene: `internal/tools/apiscan` pins `types.Config.GoVersion`
+  from the module's `go.mod` and checks alias type parameters explicitly;
+  `.fulmen/repo.yaml` marks `surfaces: [library]` and `bindings.go: shipped`
 
 ## [0.1.2] - 2026-11-30
 

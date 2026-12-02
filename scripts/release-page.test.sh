@@ -286,8 +286,63 @@ recover2 upload >/dev/null
 grep -q 'releases/assets/' "$store/calls.log"
 [[ "$(cat "$store/releases/$(partial_id)/starter.json")" == '[]' ]]
 # The completed draft is still the one to publish; start again from a clean
-# draft for the immutability control below.
+# draft for the readback-retry and immutability controls below.
 recover2 delete >/dev/null
+# Bounded post-create readback retry: eventual-consistency lag (0 results on
+# initial readback) retries within budget, fails closed when budget is
+# exhausted, and fails closed immediately (no retries) on malformed payloads.
+printf '{}' >"$store/bad-releases-next.txt"
+expect_fail_with 'could not list releases' page v0.2.0 ./scripts/release-page.sh draft "$dist2"
+# Zero-byte and whitespace-only preflight responses fail closed without creating a draft.
+: >"$store/bad-releases-next.txt"
+calls_before="$(grep -c 'release create' "$store/calls.log" || true)"
+expect_fail_with 'could not list releases' page v0.2.0 ./scripts/release-page.sh draft "$dist2"
+[[ "$(grep -c 'release create' "$store/calls.log" || true)" -eq "$calls_before" ]]
+printf '   \n\t\n' >"$store/bad-releases-next.txt"
+expect_fail_with 'could not list releases' page v0.2.0 ./scripts/release-page.sh draft "$dist2"
+[[ "$(grep -c 'release create' "$store/calls.log" || true)" -eq "$calls_before" ]]
+expect_fail_with 'expected exactly one draft' page v0.2.0 env GH_STUB_READBACK_LAG=3 \
+	RECORDPRIMS_RELEASE_READBACK_ATTEMPTS=2 RECORDPRIMS_RELEASE_READBACK_BACKOFF_MS=0 \
+	./scripts/release-page.sh draft "$dist2"
+rm -f "$store/readback-lag.json"
+recover2 delete >/dev/null
+# Default 6-attempt schedule sleeps 1000, 2000, 4000, 8000, 8000 ms (capped at 8x backoff).
+sleep_spy="$fixture_dir/python-sleep-spy"
+sleep_log="$fixture_dir/sleep.log"
+cat >"$sleep_spy" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"time.sleep"* ]]; then
+	printf '%s\n' "\${!#}" >>"$sleep_log"
+	exit 0
+fi
+exec "${PYTHON:-python3}" "\$@"
+EOF
+chmod +x "$sleep_spy"
+: >"$sleep_log"
+expect_fail_with 'expected exactly one draft' page v0.2.0 env PYTHON="$sleep_spy" GH_STUB_READBACK_LAG=9 \
+	./scripts/release-page.sh draft "$dist2"
+[[ "$(tr '\n' ',' <"$sleep_log")" == '1000,2000,4000,8000,8000,' ]]
+rm -f "$store/readback-lag.json"
+recover2 delete >/dev/null
+calls_before="$(grep -c 'releases?per_page=100' "$store/calls.log")"
+page v0.2.0 env GH_STUB_READBACK_LAG=2 \
+	RECORDPRIMS_RELEASE_READBACK_ATTEMPTS=3 RECORDPRIMS_RELEASE_READBACK_BACKOFF_MS=0 \
+	./scripts/release-page.sh draft "$dist2" >/dev/null
+calls_after="$(grep -c 'releases?per_page=100' "$store/calls.log")"
+# 1 preflight list + 2 empty readbacks + 1 populated readback = 4 list calls.
+[[ "$((calls_after - calls_before))" -eq 4 ]]
+recover2 delete >/dev/null
+# Malformed, zero-byte, and whitespace-only post-create readback payloads fail closed on attempt 1 with zero retries.
+for bad_payload in '[[null]]' '' $'  \n'; do
+	calls_before="$(grep -c 'releases?per_page=100' "$store/calls.log")"
+	expect_fail_with 'could not read back releases' page v0.2.0 env GH_STUB_BAD_POST_CREATE_JSON="$bad_payload" \
+		RECORDPRIMS_RELEASE_READBACK_ATTEMPTS=4 RECORDPRIMS_RELEASE_READBACK_BACKOFF_MS=0 \
+		./scripts/release-page.sh draft "$dist2"
+	calls_after="$(grep -c 'releases?per_page=100' "$store/calls.log")"
+	# 1 preflight list + 1 malformed post-create readback (zero retries) = 2 list calls.
+	[[ "$((calls_after - calls_before))" -eq 2 ]]
+	recover2 delete >/dev/null
+done
 page v0.2.0 ./scripts/release-page.sh draft "$dist2" >/dev/null
 expect_fail_with 'not reported immutable' page v0.2.0 env GH_STUB_MUTABLE=1 ./scripts/release-page.sh publish "$dist2"
 expect_fail_with 'not published and immutable' page v0.2.0 ./scripts/release-page.sh verify-published

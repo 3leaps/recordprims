@@ -36,7 +36,14 @@ refused 'aliased import' 'func F() cp.Limits { return cp.DefaultLimits() }'
 refused 'internal re-export' 'func F() canon.L { return canon.L{} }' 'type L = cp.Limits'
 refused 'unused type param' 'type Box[T cp.Scheme] struct{}'
 refused 'private field param' 'type Box[T cp.Scheme] struct{ value T }'
-refused 'alias type param' 'type A[T cp.Scheme] = []int'
+alias_loops="${RECORDPRIMS_APISCAN_ALIAS_LOOPS:-20}"
+plant 'type A[T cp.Scheme] = []int' ''
+for _ in $(seq 1 "$alias_loops"); do
+	if scan; then echo "error: accepted: alias type param" >&2; exit 1; fi
+	grep -q 'exposes sibling type github.com/3leaps/canonprims' "$scratch/out" || {
+		echo "error: alias type param: refused for another reason" >&2; cat "$scratch/out" >&2; exit 1
+	}
+done
 refused 'generic func constraint' 'func F[T cp.Scheme]() {}'
 refused 'exported field' 'type S struct{ R cp.Refusal }'
 accepted 'internal use' 'func F() (string, error) { return canon.Digest([]byte("{}")) }'

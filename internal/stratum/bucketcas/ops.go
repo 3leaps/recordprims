@@ -1277,10 +1277,7 @@ func (s *BucketStore) SealAndCompactStream(ctx context.Context, in CompactionInp
 	segBytes := segBuf.Bytes()
 	segHex := sha256Hex(segBytes)
 	segKey := s.segmentKey(in.DestinationStream, 1, seq, segHex)
-	if _, commit, conflict, err := s.obj.PutIfAbsent(ctx, segKey, segBytes); err != nil && conflict != stratum.ConflictAlreadyExists {
-		if commit == stratum.CommitUnknown {
-			return CompactionOutput{}, &stratum.IndeterminateError{Op: "put_compacted_segment", Key: segKey, Err: err}
-		}
+	if _, _, err := s.putContentAddressedIfAbsent(ctx, "put_compacted_segment", segKey, segBytes); err != nil {
 		return CompactionOutput{}, err
 	}
 	dstCutDig, err := dstSt.CutDigest(seq)

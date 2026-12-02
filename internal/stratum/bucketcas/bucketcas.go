@@ -637,13 +637,8 @@ func (s *BucketStore) stageSegmentAndAdvanceHead(ctx context.Context, ls *loaded
 	segDig := "sha256:" + segHex
 	segKey := s.segmentKey(ls.head.Stream, firstSeq, lastSeq, segHex)
 
-	if _, commit, conflict, err := s.obj.PutIfAbsent(ctx, segKey, segBytes); err != nil {
-		if conflict != stratum.ConflictAlreadyExists {
-			if commit == stratum.CommitUnknown {
-				return "", stratum.CommitUnknown, stratum.ConflictNone, err
-			}
-			return "", stratum.CommitNotCommitted, conflict, err
-		}
+	if commit, conflict, err := s.putContentAddressedIfAbsent(ctx, "put_segment", segKey, segBytes); err != nil {
+		return "", commit, conflict, err
 	}
 
 	newTail := append(slices.Clone(ls.head.SegmentsTail), SegmentRef{
@@ -670,6 +665,10 @@ func (s *BucketStore) stageSegmentAndAdvanceHead(ctx context.Context, ls *loaded
 	if int(tailEntries) >= s.opts.CheckpointIntervalEntries || tailBytes >= s.opts.CheckpointIntervalBytes {
 		cpRef, err := s.writeCheckpoint(ctx, ls.head.Stream, ls.head.Mode, lastSeq, cutDig, ls.st)
 		if err != nil {
+			var ind *stratum.IndeterminateError
+			if errors.As(err, &ind) {
+				return "", stratum.CommitUnknown, stratum.ConflictNone, err
+			}
 			return "", stratum.CommitNotCommitted, stratum.ConflictNone, err
 		}
 		latestCP = cpRef
@@ -688,10 +687,17 @@ func (s *BucketStore) stageSegmentAndAdvanceHead(ctx context.Context, ls *loaded
 	}
 	headBytes, err := encodeHead(nextHead)
 	if err != nil {
+		if len(nextHead.SegmentsTail) == 0 {
+			return "", stratum.CommitNotCommitted, stratum.ConflictNone, err
+		}
 		// If head.json would exceed 16 KiB because of tail segments, force a checkpoint now.
 		cpRef, cpErr := s.writeCheckpoint(ctx, ls.head.Stream, ls.head.Mode, lastSeq, cutDig, ls.st)
 		if cpErr != nil {
-			return "", stratum.CommitNotCommitted, stratum.ConflictNone, err
+			var ind *stratum.IndeterminateError
+			if errors.As(cpErr, &ind) {
+				return "", stratum.CommitUnknown, stratum.ConflictNone, cpErr
+			}
+			return "", stratum.CommitNotCommitted, stratum.ConflictNone, cpErr
 		}
 		nextHead.LatestCheckpoint = cpRef
 		nextHead.SegmentsTail = nil
@@ -702,6 +708,35 @@ func (s *BucketStore) stageSegmentAndAdvanceHead(ctx context.Context, ls *loaded
 	}
 
 	return s.obj.PutIfMatch(ctx, s.headKey(ls.head.Stream), ls.headValidator, headBytes)
+}
+
+// putContentAddressedIfAbsent writes a content-addressed object via PutIfAbsent.
+// A determinate ConflictAlreadyExists (commit != CommitUnknown) is accepted
+// without readback because the key embeds the SHA-256 of body; when
+// ConflictAlreadyExists accompanies CommitUnknown, the stored bytes are read
+// back via GetCoherent and accepted only if byte-identical.
+func (s *BucketStore) putContentAddressedIfAbsent(ctx context.Context, op, key string, body []byte) (stratum.CommitKnowledge, stratum.ConflictKind, error) {
+	_, commit, conflict, err := s.obj.PutIfAbsent(ctx, key, body)
+	if err == nil {
+		return stratum.CommitCommitted, stratum.ConflictNone, nil
+	}
+	if conflict == stratum.ConflictAlreadyExists {
+		if commit != stratum.CommitUnknown {
+			return stratum.CommitCommitted, stratum.ConflictNone, nil
+		}
+		got, _, _, gerr := s.obj.GetCoherent(ctx, key)
+		if gerr != nil {
+			return stratum.CommitUnknown, stratum.ConflictNone, &stratum.IndeterminateError{Op: op, Key: key, Err: errors.Join(err, gerr)}
+		}
+		if !bytes.Equal(got, body) {
+			return stratum.CommitNotCommitted, stratum.ConflictAlreadyExists, fmt.Errorf("%w: existing object %s differs from expected content", ErrInvalidStore, key)
+		}
+		return stratum.CommitCommitted, stratum.ConflictNone, nil
+	}
+	if commit == stratum.CommitUnknown {
+		return stratum.CommitUnknown, stratum.ConflictNone, &stratum.IndeterminateError{Op: op, Key: key, Err: err}
+	}
+	return stratum.CommitNotCommitted, conflict, err
 }
 
 func (s *BucketStore) writeCheckpoint(ctx context.Context, stream, mode string, cutSeq int64, cutDigest string, st *journal.State) (*CheckpointRef, error) {
@@ -768,13 +803,8 @@ func (s *BucketStore) writeCheckpoint(ctx context.Context, stream, mode string, 
 	cpDig := "sha256:" + cpHex
 	cpKey := s.checkpointKey(stream, cutSeq, cpHex)
 
-	if _, commit, conflict, err := s.obj.PutIfAbsent(ctx, cpKey, cpBytes); err != nil {
-		if conflict != stratum.ConflictAlreadyExists {
-			if commit == stratum.CommitUnknown {
-				return nil, &stratum.IndeterminateError{Op: "put_checkpoint", Key: cpKey, Err: err}
-			}
-			return nil, err
-		}
+	if _, _, err := s.putContentAddressedIfAbsent(ctx, "put_checkpoint", cpKey, cpBytes); err != nil {
+		return nil, err
 	}
 	return &CheckpointRef{
 		CutSeq:    cutSeq,
@@ -843,13 +873,8 @@ func (s *BucketStore) OpenStream(ctx context.Context, stream, mode string) error
 	segDig := "sha256:" + segHex
 	segKey := s.segmentKey(stream, 1, 1, segHex)
 
-	if _, commit, conflict, err := s.obj.PutIfAbsent(ctx, segKey, segBytes); err != nil {
-		if conflict != stratum.ConflictAlreadyExists {
-			if commit == stratum.CommitUnknown {
-				return &stratum.IndeterminateError{Op: "put_segment", Key: segKey, Err: err}
-			}
-			return err
-		}
+	if _, _, err := s.putContentAddressedIfAbsent(ctx, "put_segment", segKey, segBytes); err != nil {
+		return err
 	}
 
 	head := HeadDoc{
