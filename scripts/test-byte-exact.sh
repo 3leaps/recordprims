@@ -168,42 +168,61 @@ printf '* text=auto\n' >"$R_UNTRACKED_ATTR/fixtures/sub/.gitattributes"
 expect_rc "untracked-gitattributes" 2 "untracked .gitattributes present" sh -c "cd '$R_UNTRACKED_ATTR' && '$CHECK' ':(glob)fixtures/**'"
 
 # 6. Refused inputs: newline in filename, leading double quote, tracked symlink, leaf symlink substitution, symlink parent dir.
+# Stage newline, leading-quote, and mode-120000 entries directly in the Git index
+# so controls run identically on Windows (where NTFS/MSYS2 otherwise remap '\n' and '"'
+# or copy files on 'ln -s').
 R_NL="$TMP/r_nl"
 init_fixture "$R_NL"
-NL_NAME=$(printf 'bad\nname.txt')
-if printf 'nl\n' >"$R_NL/fixtures/$NL_NAME" 2>/dev/null; then
-    git -C "$R_NL" add .
-    git -C "$R_NL" commit -q -m "newline path"
-    expect_rc "newline-path" 2 "a selected path contains a newline" sh -c "cd '$R_NL' && '$CHECK' ':(glob)fixtures/**'"
-fi
+NL_BLOB=$(printf 'nl\n' | git -C "$R_NL" hash-object -w --stdin)
+printf '100644 blob %s\tfixtures/bad\nname.txt\0' "$NL_BLOB" | git -C "$R_NL" update-index -z --index-info
+git -C "$R_NL" commit -q -m "newline path"
+expect_rc "newline-path" 2 "a selected path contains a newline" sh -c "cd '$R_NL' && '$CHECK' ':(glob)fixtures/**'"
 
 R_QUOTE="$TMP/r_quote"
 init_fixture "$R_QUOTE"
-printf 'q\n' >"$R_QUOTE/\"quoted.txt"
 printf '/\"quoted.txt -text -filter -ident -working-tree-encoding\n' >>"$R_QUOTE/.gitattributes"
-git -C "$R_QUOTE" add .
+git -C "$R_QUOTE" add .gitattributes
+Q_BLOB=$(printf 'q\n' | git -C "$R_QUOTE" hash-object -w --stdin)
+printf '100644 blob %s\t"quoted.txt\0' "$Q_BLOB" | git -C "$R_QUOTE" update-index -z --index-info
 git -C "$R_QUOTE" commit -q -m "quoted"
 expect_rc "leading-quote-path" 2 "path starts with a double quote" sh -c "cd '$R_QUOTE' && '$CHECK' '\"quoted.txt'"
 
 R_TSYM="$TMP/r_tsym"
 init_fixture "$R_TSYM"
-ln -s lf.txt "$R_TSYM/fixtures/sym.txt"
-git -C "$R_TSYM" add fixtures/sym.txt
+SYM_BLOB=$(printf 'lf.txt' | git -C "$R_TSYM" hash-object -w --stdin)
+git -C "$R_TSYM" update-index --add --cacheinfo "120000,$SYM_BLOB,fixtures/sym.txt"
 git -C "$R_TSYM" commit -q -m "tracked symlink"
 expect_rc "tracked-symlink" 2 "not a regular file (mode 120000)" sh -c "cd '$R_TSYM' && '$CHECK' ':(glob)fixtures/**'"
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) IS_WIN=1 ;;
+    *) IS_WIN=0 ;;
+esac
 
 R_LSYM="$TMP/r_lsym"
 init_fixture "$R_LSYM"
 cp "$R_LSYM/fixtures/lf.txt" "$R_LSYM/copy.txt"
 rm "$R_LSYM/fixtures/lf.txt"
-ln -s ../copy.txt "$R_LSYM/fixtures/lf.txt"
-expect_rc "working-tree-leaf-symlink" 2 "working-tree symlink not allowed" sh -c "cd '$R_LSYM' && '$CHECK' ':(glob)fixtures/**'"
+if [ "$IS_WIN" -eq 1 ]; then
+    MSYS=winsymlinks:nativestrict ln -s ../copy.txt "$R_LSYM/fixtures/lf.txt" 2>/dev/null || true
+else
+    ln -s ../copy.txt "$R_LSYM/fixtures/lf.txt"
+fi
+if [ "$IS_WIN" -eq 0 ] || [ -L "$R_LSYM/fixtures/lf.txt" ]; then
+    expect_rc "working-tree-leaf-symlink" 2 "working-tree symlink not allowed" sh -c "cd '$R_LSYM' && '$CHECK' ':(glob)fixtures/**'"
+fi
 
 R_DSYM="$TMP/r_dsym"
 init_fixture "$R_DSYM"
 mv "$R_DSYM/fixtures/sub" "$R_DSYM/real_sub"
-ln -s ../real_sub "$R_DSYM/fixtures/sub"
-expect_rc "working-tree-parent-symlink" 2 "working-tree symlink not allowed" sh -c "cd '$R_DSYM' && '$CHECK' ':(glob)fixtures/**'"
+if [ "$IS_WIN" -eq 1 ]; then
+    MSYS=winsymlinks:nativestrict ln -s ../real_sub "$R_DSYM/fixtures/sub" 2>/dev/null || true
+else
+    ln -s ../real_sub "$R_DSYM/fixtures/sub"
+fi
+if [ "$IS_WIN" -eq 0 ] || [ -L "$R_DSYM/fixtures/sub" ]; then
+    expect_rc "working-tree-parent-symlink" 2 "working-tree symlink not allowed" sh -c "cd '$R_DSYM' && '$CHECK' ':(glob)fixtures/**'"
+fi
 
 # 7. Git tool failures via shim.
 REAL_GIT=$(command -v git)

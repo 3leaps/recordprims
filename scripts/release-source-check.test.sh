@@ -74,7 +74,7 @@ printf '*.rs \rident\n' >"$repo/.gitattributes"
 fixture_commit "$repo" gitattr-cr-ident
 refuse 'non-ASCII or control byte'
 
-printf '*.rs \rworking-tree-encoding=UTF-16\n' >"$repo/.gitattributes"
+printf '*.json \rworking-tree-encoding=UTF-16\n' >"$repo/.gitattributes"
 fixture_commit "$repo" gitattr-cr-wte
 refuse 'non-ASCII or control byte'
 
