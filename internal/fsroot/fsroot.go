@@ -168,7 +168,10 @@ func classifyRootStatErr(clean string, err error) error {
 				} else if !afi.IsDir() {
 					return ErrSpecialFile
 				}
-				break
+				if !hasDotDotSegment(cur) {
+					break
+				}
+				continue
 			}
 			if isSymlinkLoopErr(aerr) {
 				return ErrSymlink
@@ -218,6 +221,24 @@ func rawParentDir(s string) (string, bool) {
 		i--
 	}
 	return s[:i], true
+}
+
+func hasDotDotSegment(s string) bool {
+	for i := 0; i < len(s); {
+		if isPathSep(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && !isPathSep(s[j]) {
+			j++
+		}
+		if s[i:j] == ".." {
+			return true
+		}
+		i = j
+	}
+	return false
 }
 
 // Options controls verification.

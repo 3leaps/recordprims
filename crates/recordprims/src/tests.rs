@@ -2062,7 +2062,8 @@ fn test_open_existing_and_open_existing_stream_semantics() {
     // Regular file at dir or as ancestor -> StoreInvalid.
     let file_path = base.path().join("not-a-dir");
     fs::write(&file_path, b"x").unwrap();
-    for p in [&file_path, &file_path.join("child")] {
+    let file_dotdot_missing = PathBuf::from(format!("{}/../missing", file_path.display()));
+    for p in [&file_path, &file_path.join("child"), &file_dotdot_missing] {
         let err_file = crate::open_existing(
             p,
             OpenOptions {

@@ -328,7 +328,12 @@ fn classify_root_stat_err(clean: &Path, err: io::Error) -> FsRootError {
                     } else if !am.is_dir() {
                         return FsRootError::NotDir;
                     }
-                    break;
+                    if !anc
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        break;
+                    }
                 }
                 Err(ae) if imp::is_symlink_loop(&ae) => {
                     return FsRootError::Symlink;

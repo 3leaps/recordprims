@@ -332,7 +332,7 @@ func TestOpenExistingAndOpenExistingStreamSemantics(t *testing.T) {
 	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{filePath, filepath.Join(filePath, "child")} {
+	for _, p := range []string{filePath, filepath.Join(filePath, "child"), filePath + "/../missing"} {
 		if _, err := OpenExisting(p, OpenOptions{fs: testFS}); !errors.Is(err, ErrStoreInvalid) || errors.Is(err, ErrStoreNotFound) {
 			t.Fatalf("OpenExisting(%q) = %v, want ErrStoreInvalid", p, err)
 		}
