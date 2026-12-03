@@ -7,6 +7,40 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ---
 
+## v0.1.3 - 2026-12-02
+
+Patch release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), adding
+non-creating store and stream openers (`OpenExisting` / `open_existing` and
+`OpenExistingStream` / `open_existing_stream`), shared filesystem verification
+options (`FSOptions` / `FsOptions`), durable lock-file pre-creation on `Init`,
+Rust `OwnedStream` handles, `canonprims` `0.1.5`, and `PDR-0013` byte-exact
+repository data checks.
+
+- `OpenExisting` / `recordprims::open_existing` and `Store.OpenExistingStream` /
+  `Store::open_existing_stream` open an initialized store or stream without
+  creating directories, journals or index files on disk, returning
+  `ErrStoreNotFound` / `Error::StoreNotFound` (`store_not_found`) and
+  `ErrStreamNotFound` / `Error::StreamNotFound` (`stream_not_found`).
+- `Init` / `recordprims::init` durably pre-creates the empty regular `lock` file
+  (`0600` on Unix) before `STORE` commits; root and subdirectory confinement is
+  hardened on Unix and Windows.
+- Shared `FSOptions` (Go) and re-exported `FsOptions` (Rust) unify filesystem
+  admission flags across `InitOptions` and `OpenOptions` (retaining deprecated
+  flat fields until `0.2.0`).
+- Rust `Store` shares its verified root through `Arc` (`Store: Clone`) and adds
+  `OwnedStream` (`open_stream_owned`, `open_existing_stream_owned`,
+  `Stream::into_owned`) so stream handles can outlive a borrowed `Store`.
+- Contract pin moved to `3leaps/crucible` `v0.2.16` (`919f673`), `canonprims`
+  updated to `0.1.5`, and `.gitattributes` + `make byte-exact` enforce
+  `PDR-0013` byte-exact repository data across Linux, macOS and Windows
+  (`core.autocrlf=true`).
+- One signed tag, `v0.1.3`, is the common source for the Go module and the
+  `recordprims` `0.1.3` Rust crate.
+
+Details: [docs/releases/v0.1.3.md](docs/releases/v0.1.3.md).
+
+---
+
 ## v0.1.2 - 2026-11-30
 
 Patch release pinned to `3leaps/crucible` `v0.2.14` (`38e40aa`), with library
@@ -46,29 +80,3 @@ for `0.1.1`. Superseded by `v0.1.2` with identical library code.
   packaging, and the digest-gated crates.io release tooling.
 
 Details: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
-
----
-
-## v0.1.0 - 2026-11-23
-
-The first minor release: the pure-Go `durable-record/v1` store
-(`recordprims-fs/v2`) for use in applications, passing all 400 vectors of the
-pinned `3leaps/crucible` `v0.2.10` contract.
-
-- The Go module is supported; any breaking API change before 1.0 comes in a
-  new minor release. Later 0.x releases open a `recordprims-fs/v2` store
-  written by 0.1.0, or a store-format change ships with a documented
-  migration and a changelog entry.
-- Records conform to `durable-record/v1` as pinned; the contract itself is
-  proposed and experimental upstream.
-- `UseRequest.Selection` releases exact revisions for serve, export and reuse.
-- Producer-instant helpers in Go and Rust.
-- The Rust crate is a preview in the repository and is not published. The
-  internal bucket stratum is experimental and has not been tested against a
-  cloud storage provider.
-- Not claimed: one store used from more than one host, network or cloud
-  storage, or survival of power loss.
-- One signed tag, `v0.1.0`. No registry package is published beyond the Go
-  module tag.
-
-Details: [docs/releases/v0.1.0.md](docs/releases/v0.1.0.md).
