@@ -29,7 +29,7 @@ plan is recorded in [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindin
 
 ## Status
 
-0.1.2. What each surface promises:
+0.1.3. What each surface promises:
 
 | Surface | Status |
 | --- | --- |

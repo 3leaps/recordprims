@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-02
+
 - Non-creating store and stream opens: `OpenExisting` / `open_existing` and
   `Store.OpenExistingStream` / `Store::open_existing_stream` open an
   initialized store or stream without creating anything on disk, returning
@@ -45,11 +47,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Bucket stratum (`internal/stratum/bucketcas`): content-addressed segment and
   checkpoint writes that report `already_exists` with an `unknown` commit
   outcome now read back the stored object and require byte equality before
-  advancing the stream head; [docs/storage-strata.md](docs/storage-strata.md)
-  documents the readback rule and reclamation delete-retry behavior
+  advancing the stream head, and determinate size-forced head compactions
+  preserve the backend checkpoint error;
+  [docs/storage-strata.md](docs/storage-strata.md) documents the readback rule
+  and reclamation delete-retry behavior
 - Build and CI hygiene: `internal/tools/apiscan` pins `types.Config.GoVersion`
-  from the module's `go.mod` and checks alias type parameters explicitly;
-  `.fulmen/repo.yaml` marks `surfaces: [library]` and `bindings.go: shipped`
+  from the module's `go.mod`, checks alias type parameters across both package
+  scope and AST declarations, runs the Rust sibling-crate scan in the same
+  fail-closed pass, and requires a positive completion marker in
+  `scripts/api-scan.sh`; `.fulmen/repo.yaml` marks `surfaces: [library]` and
+  `bindings.go: shipped`
 
 ## [0.1.2] - 2026-11-30
 
@@ -210,7 +217,8 @@ The first tag. Pre-release; the API will change before 0.1.0.
   oracle, sibling-prim allow-list, exported-API scan, workflow digest pins, a
   vocabulary-free content check, and a maintainer public-surface scan
 
-[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/3leaps/recordprims/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/3leaps/recordprims/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/3leaps/recordprims/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/3leaps/recordprims/compare/v0.0.2...v0.1.0

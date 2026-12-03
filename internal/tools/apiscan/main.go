@@ -1,18 +1,23 @@
 // Command apiscan fails when a sibling prim's type is reachable from
-// recordprims' exported Go API (repository-classes P7, rule 2).
+// recordprims' exported Go or Rust API (repository-classes P7, rule 2).
 //
-// It type-checks every non-internal package from source and walks the types
-// reachable from each exported object: signatures, exported and embedded
-// struct fields, interface methods, exported methods, type arguments, and
-// the declared constraints of generic types, aliases and functions.
-// Alias chains are walked one step at a time, so an alias declared in a
-// sibling is reported and an import alias or a re-export through an internal
-// package is still seen. Standard library only.
+// For Go, it type-checks every non-internal package from source and walks the
+// types reachable from each exported object: signatures, exported and embedded
+// struct fields, interface methods, exported methods, type arguments, and the
+// declared constraints of generic types, aliases and functions. Alias chains
+// are walked one step at a time, so an alias declared in a sibling is reported
+// and an import alias or a re-export through an internal package is still seen.
+//
+// When -crates <dir> is given, it also walks Rust sources under <dir> (skipping
+// target/ directories), failing closed on any traversal/read error or empty
+// file set and refusing any public re-export or public item signature naming a
+// sibling *prims crate. Standard library only.
 package main
 
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/importer"
@@ -20,6 +25,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,7 +35,13 @@ import (
 
 const module = "github.com/3leaps/recordprims"
 
-var sibling = regexp.MustCompile(`^github\.com/3leaps/[a-z0-9-]*prims(/|$)`)
+var (
+	sibling           = regexp.MustCompile(`^github\.com/3leaps/[a-z0-9-]*prims(/|$)`)
+	rustReexportLine  = regexp.MustCompile(`^\s*pub(\([a-z]+\))?\s+(use|extern\s+crate)\s+`)
+	rustItemSigLine   = regexp.MustCompile(`^\s*pub(\([a-z]+\))?\s+(fn|struct|enum|trait|type|const|static)\b`)
+	rustSiblingPath   = regexp.MustCompile(`\b([a-z0-9_]*prims(?:_[a-z0-9_]+)?)::`)
+	rustExternSibling = regexp.MustCompile(`\bextern\s+crate\s+([a-z0-9_]*prims(?:_[a-z0-9_]+)?)\b`)
+)
 
 // listed is one package from `go list -json`.
 type listed struct {
@@ -41,8 +53,22 @@ type listed struct {
 	}
 }
 
+type rustHit struct {
+	path string
+	line int
+	text string
+}
+
 func main() {
-	cmd := exec.Command("go", "list", "-json", "./...")
+	cratesDir := flag.String("crates", "", "optional Rust crates directory to scan")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "apiscan: unexpected arguments: %v\n", flag.Args())
+		os.Exit(2)
+	}
+
+	cmd := exec.Command("go", "list", "-mod=readonly", "-json", "./...")
+	cmd.Env = append(os.Environ(), "GOENV=off", "GOWORK=off", "GOFLAGS=", "GODEBUG=gotypesalias=1")
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -57,6 +83,7 @@ func main() {
 	fset := token.NewFileSet()
 	imp := importer.ForCompiler(fset, "source", nil)
 	failed := false
+	checked := 0
 	for _, lp := range pkgs {
 		if strings.Contains(lp.ImportPath+"/", "/internal/") {
 			continue
@@ -75,19 +102,132 @@ func main() {
 			}
 			files = append(files, f)
 		}
-		pkg, err := (&types.Config{GoVersion: goVer, Importer: imp}).Check(lp.ImportPath, fset, files, nil)
+		info := &types.Info{
+			Types: make(map[ast.Expr]types.TypeAndValue),
+			Defs:  make(map[*ast.Ident]types.Object),
+		}
+		pkg, err := (&types.Config{GoVersion: goVer, Importer: imp}).Check(lp.ImportPath, fset, files, info)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "apiscan:", err)
 			os.Exit(2)
 		}
-		for _, hit := range scan(pkg) {
+		checked++
+		for _, hit := range scan(pkg, files, info) {
 			fmt.Fprintf(os.Stderr, "api-scan: Go package %s exposes %s\n", lp.ImportPath, hit)
 			failed = true
 		}
 	}
+	if checked == 0 {
+		fmt.Fprintln(os.Stderr, "apiscan: no non-internal Go packages found")
+		os.Exit(2)
+	}
+
+	rsChecked := 0
+	if *cratesDir != "" {
+		n, rsHits, err := scanRust(*cratesDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "apiscan: rust scan:", err)
+			os.Exit(2)
+		}
+		rsChecked = n
+		for _, h := range rsHits {
+			fmt.Fprintf(os.Stderr, "api-scan: Rust public API names a sibling crate in %s:\n  %d:%s\n", h.path, h.line, h.text)
+			failed = true
+		}
+	}
+
 	if failed {
 		os.Exit(1)
 	}
+	if *cratesDir != "" {
+		fmt.Printf("[ok] apiscan (%d go packages, %d rust files)\n", checked, rsChecked)
+	} else {
+		fmt.Printf("[ok] apiscan (%d go packages)\n", checked)
+	}
+}
+
+func scanRust(cratesDir string) (int, []rustHit, error) {
+	st, err := os.Stat(cratesDir)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !st.IsDir() {
+		return 0, nil, fmt.Errorf("%s: not a directory", cratesDir)
+	}
+	var (
+		rsCount int
+		hits    []rustHit
+	)
+	err = filepath.WalkDir(cratesDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == "target" {
+				return filepath.SkipDir
+			}
+			if strings.HasSuffix(d.Name(), ".rs") {
+				return fmt.Errorf("%s: expected regular Rust source file, got directory", path)
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".rs") {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%s: expected regular Rust source file, got %s", path, d.Type())
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rsCount++
+		hits = append(hits, scanRustSource(filepath.ToSlash(path), string(data))...)
+		return nil
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	if rsCount == 0 {
+		return 0, nil, fmt.Errorf("%s: no Rust source files found", cratesDir)
+	}
+	return rsCount, hits, nil
+}
+
+func scanRustSource(path, src string) []rustHit {
+	var hits []rustHit
+	lines := strings.Split(src, "\n")
+	for i, raw := range lines {
+		line := strings.TrimSuffix(raw, "\r")
+		if rustReexportLine.MatchString(line) && namesSiblingRustCrate(line, true) {
+			hits = append(hits, rustHit{path: path, line: i + 1, text: line})
+			continue
+		}
+		if rustItemSigLine.MatchString(line) && namesSiblingRustCrate(line, false) {
+			hits = append(hits, rustHit{path: path, line: i + 1, text: line})
+		}
+	}
+	return hits
+}
+
+func namesSiblingRustCrate(line string, includeExtern bool) bool {
+	for _, m := range rustSiblingPath.FindAllStringSubmatch(line, -1) {
+		if isSiblingRustCrate(m[1]) {
+			return true
+		}
+	}
+	if includeExtern {
+		for _, m := range rustExternSibling.FindAllStringSubmatch(line, -1) {
+			if isSiblingRustCrate(m[1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSiblingRustCrate(ident string) bool {
+	return ident != "recordprims" && !strings.HasPrefix(ident, "recordprims_")
 }
 
 // decodeList reads the concatenated JSON objects `go list -json` prints. It
@@ -117,8 +257,9 @@ func decodeList(r io.Reader) ([]listed, error) {
 }
 
 // scan returns one line per exported object that reaches a sibling type.
-func scan(pkg *types.Package) []string {
+func scan(pkg *types.Package, files []*ast.File, info *types.Info) []string {
 	var hits []string
+	reported := map[string]bool{}
 	scope := pkg.Scope()
 	for _, name := range scope.Names() {
 		obj := scope.Lookup(name)
@@ -128,10 +269,68 @@ func scan(pkg *types.Package) []string {
 		w := walker{seen: map[types.Type]bool{}}
 		w.typ(obj.Type())
 		if w.hit != "" {
+			reported[name] = true
 			hits = append(hits, fmt.Sprintf("sibling type %s via %s", w.hit, name))
 		}
 	}
+	if info == nil {
+		return hits
+	}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok != token.TYPE {
+					continue
+				}
+				for _, s := range d.Specs {
+					ts, ok := s.(*ast.TypeSpec)
+					if !ok || !ts.Name.IsExported() || reported[ts.Name.Name] {
+						continue
+					}
+					w := walker{seen: map[types.Type]bool{}}
+					if obj := info.Defs[ts.Name]; obj != nil {
+						w.typ(obj.Type())
+					}
+					w.typeParamsAST(ts.TypeParams, info)
+					if w.hit != "" {
+						reported[ts.Name.Name] = true
+						hits = append(hits, fmt.Sprintf("sibling type %s via %s", w.hit, ts.Name.Name))
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv != nil || !d.Name.IsExported() || reported[d.Name.Name] {
+					continue
+				}
+				w := walker{seen: map[types.Type]bool{}}
+				w.typeParamsAST(d.Type.TypeParams, info)
+				if w.hit != "" {
+					reported[d.Name.Name] = true
+					hits = append(hits, fmt.Sprintf("sibling type %s via %s", w.hit, d.Name.Name))
+				}
+			}
+		}
+	}
 	return hits
+}
+
+func (w *walker) typeParamsAST(fl *ast.FieldList, info *types.Info) {
+	if fl == nil || w.hit != "" {
+		return
+	}
+	for _, field := range fl.List {
+		for _, ident := range field.Names {
+			if obj := info.Defs[ident]; obj != nil {
+				w.typ(obj.Type())
+			}
+		}
+		if tv, ok := info.Types[field.Type]; ok && tv.Type != nil {
+			w.typ(tv.Type)
+		}
+		if w.hit != "" {
+			return
+		}
+	}
 }
 
 type walker struct {
