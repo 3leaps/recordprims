@@ -20,9 +20,11 @@ package fsroot
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -46,18 +48,24 @@ var (
 
 // Root is a verified, confined store root.
 type Root struct {
-	r *os.Root
+	r   *os.Root
+	pin rootPin
 }
 
 // Open opens dir as the store root and verifies it: a real directory (not a
 // symlink), owned by the current principal, with no group or other permission
 // bits, on an allowed filesystem type.
 func Open(dir string, opts Options) (*Root, error) {
-	// Refuse a symlinked root path itself: os.OpenRoot follows symlinks in the
-	// directory name, so check the final component first.
-	li, err := os.Lstat(dir)
+	clean, err := cleanRootTarget(dir)
 	if err != nil {
 		return nil, err
+	}
+	// Refuse a symlinked root path itself: os.OpenRoot follows symlinks in the
+	// directory name, so check the cleaned final component first and verify the
+	// opened handle matches without following symlinks.
+	li, err := os.Lstat(clean)
+	if err != nil {
+		return nil, classifyRootStatErr(clean, err)
 	}
 	if li.Mode()&fs.ModeSymlink != 0 {
 		return nil, ErrSymlink
@@ -65,30 +73,172 @@ func Open(dir string, opts Options) (*Root, error) {
 	if !li.IsDir() {
 		return nil, ErrSpecialFile
 	}
-	r, err := os.OpenRoot(dir)
+	r, pin, err := openRootVerified(clean, li)
 	if err != nil {
-		return nil, err
+		return nil, classifyRootStatErr(clean, err)
 	}
-	root := &Root{r: r}
+	root := &Root{r: r, pin: pin}
 	// Verify the OPENED directory: stat through the handle, not the path.
 	fi, err := r.Stat(".")
 	if err != nil {
-		r.Close()
+		root.Close()
 		return nil, err
 	}
 	if err := checkObject(fi, true, opts); err != nil {
-		r.Close()
+		root.Close()
 		return nil, err
 	}
 	if err := root.checkDirHandle(".", opts); err != nil {
-		r.Close()
+		root.Close()
 		return nil, err
 	}
-	if err := checkFSType(r, opts); err != nil {
-		r.Close()
+	if err := checkFSType(root, opts); err != nil {
+		root.Close()
 		return nil, err
 	}
 	return root, nil
+}
+
+// cleanRootTarget strips trailing path separators and trailing "/." segments
+// lexically without resolving ".." or following symlinks, so paths like
+// "link/" or "link/." inspect the symlink itself rather than dereferencing it.
+func cleanRootTarget(dir string) (string, error) {
+	if dir == "" {
+		return "", ErrBadName
+	}
+	floor := 0
+	if vol := filepath.VolumeName(dir); vol != "" {
+		floor = len(vol)
+		if len(dir) > floor && isPathSep(dir[floor]) {
+			floor++
+		}
+	} else if isPathSep(dir[0]) {
+		floor = 1
+	}
+	s := dir
+	for {
+		for len(s) > floor && len(s) > 1 && isPathSep(s[len(s)-1]) {
+			s = s[:len(s)-1]
+		}
+		if len(s) >= floor+2 && s[len(s)-1] == '.' && isPathSep(s[len(s)-2]) {
+			s = s[:len(s)-1]
+			continue
+		}
+		break
+	}
+	return s, nil
+}
+
+func classifyRootStatErr(clean string, err error) error {
+	if errors.Is(err, ErrSymlink) || errors.Is(err, ErrSpecialFile) {
+		return err
+	}
+	if isSymlinkLoopErr(err) {
+		return ErrSymlink
+	}
+	if isNotDirErr(err) || strings.HasSuffix(err.Error(), "not a directory") {
+		return ErrSpecialFile
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		cur := clean
+		for first := true; ; first = false {
+			if !first {
+				parent, ok := rawParentDir(cur)
+				if !ok {
+					break
+				}
+				cur = parent
+			}
+			afi, aerr := os.Lstat(cur)
+			if aerr == nil {
+				if afi.Mode()&fs.ModeSymlink != 0 {
+					tfi, terr := os.Stat(cur)
+					if terr != nil {
+						if errors.Is(terr, fs.ErrNotExist) || isSymlinkLoopErr(terr) {
+							return ErrSymlink
+						}
+						if isNotDirErr(terr) {
+							return ErrSpecialFile
+						}
+						return terr
+					}
+					if !tfi.IsDir() {
+						return ErrSpecialFile
+					}
+				} else if !afi.IsDir() {
+					return ErrSpecialFile
+				}
+				if !hasDotDotSegment(cur) {
+					break
+				}
+				continue
+			}
+			if isSymlinkLoopErr(aerr) {
+				return ErrSymlink
+			}
+			if isNotDirErr(aerr) {
+				return ErrSpecialFile
+			}
+			if !errors.Is(aerr, fs.ErrNotExist) {
+				break
+			}
+		}
+	}
+	return err
+}
+
+// rawParentDir strips the final path component without calling filepath.Clean,
+// so unresolved ".." segments after a broken symlink (e.g. "base/dangling/../x")
+// still inspect "base/dangling" rather than collapsing lexically to "base".
+func rawParentDir(s string) (string, bool) {
+	floor := 0
+	if vol := filepath.VolumeName(s); vol != "" {
+		floor = len(vol)
+		if len(s) > floor && isPathSep(s[floor]) {
+			floor++
+		}
+	} else if len(s) > 0 && isPathSep(s[0]) {
+		floor = 1
+	}
+	end := len(s)
+	for end > floor && isPathSep(s[end-1]) {
+		end--
+	}
+	if end <= floor {
+		return "", false
+	}
+	i := end - 1
+	for i >= floor && !isPathSep(s[i]) {
+		i--
+	}
+	if i < floor {
+		if floor > 0 {
+			return s[:floor], true
+		}
+		return "", false
+	}
+	for i > floor && isPathSep(s[i-1]) {
+		i--
+	}
+	return s[:i], true
+}
+
+func hasDotDotSegment(s string) bool {
+	for i := 0; i < len(s); {
+		if isPathSep(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && !isPathSep(s[j]) {
+			j++
+		}
+		if s[i:j] == ".." {
+			return true
+		}
+		i = j
+	}
+	return false
 }
 
 // Options controls verification.
@@ -102,8 +252,10 @@ type Options struct {
 	SkipOwnerCheck bool
 }
 
-// Close releases the root handle.
-func (r *Root) Close() error { return r.r.Close() }
+// Close releases the root handle and any platform directory pin.
+func (r *Root) Close() error {
+	return errors.Join(r.r.Close(), r.pin.close())
+}
 
 // validName refuses absolute names, empty components, "." and "..", and
 // backslashes, so every name is a clean, root-relative, slash-separated path.
@@ -144,6 +296,59 @@ func (r *Root) checkComponents(name string) error {
 	return nil
 }
 
+// checkComponentsVerified verifies every ancestor directory of name: not a
+// symlink, a real directory, owned by the current principal, and free of
+// group/other permissions.
+func (r *Root) checkComponentsVerified(name string, opts Options) error {
+	dir := path.Dir(name)
+	if dir == "." {
+		return nil
+	}
+	parts := strings.Split(dir, "/")
+	for i := range parts {
+		p := strings.Join(parts[:i+1], "/")
+		fi, err := r.r.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return ErrSymlink
+		}
+		if !fi.IsDir() {
+			return ErrSpecialFile
+		}
+		if err := checkObject(fi, true, opts); err != nil {
+			return err
+		}
+		if err := r.checkDirHandle(p, opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StatDirVerified verifies that name is an existing directory within the root
+// whose ancestors and handle pass symlink, type, owner, and permission checks.
+func (r *Root) StatDirVerified(name string, opts Options) error {
+	if err := validName(name); err != nil {
+		return err
+	}
+	if err := r.checkComponentsVerified(name, opts); err != nil {
+		return err
+	}
+	fi, err := r.checkFinal(name)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return ErrSpecialFile
+	}
+	if err := checkObject(fi, true, opts); err != nil {
+		return err
+	}
+	return r.checkDirHandle(name, opts)
+}
+
 // checkFinal Lstats the final component and refuses a symlink or special file.
 func (r *Root) checkFinal(name string) (fs.FileInfo, error) {
 	fi, err := r.r.Lstat(name)
@@ -165,7 +370,7 @@ func (r *Root) OpenRead(name string, opts Options) (*os.File, error) {
 	if err := validName(name); err != nil {
 		return nil, err
 	}
-	if err := r.checkComponents(name); err != nil {
+	if err := r.checkComponentsVerified(name, opts); err != nil {
 		return nil, err
 	}
 	if _, err := r.checkFinal(name); err != nil {
@@ -219,7 +424,7 @@ func (r *Root) openExistingWrite(name string, flag int, opts Options) (*os.File,
 	if err := validName(name); err != nil {
 		return nil, err
 	}
-	if err := r.checkComponents(name); err != nil {
+	if err := r.checkComponentsVerified(name, opts); err != nil {
 		return nil, err
 	}
 	if _, err := r.checkFinal(name); err != nil {
@@ -251,7 +456,7 @@ func (r *Root) Mkdir(name string, opts Options) error {
 	if err := validName(name); err != nil {
 		return err
 	}
-	if err := r.checkComponents(name); err != nil {
+	if err := r.checkComponentsVerified(name, opts); err != nil {
 		return err
 	}
 	err := r.r.Mkdir(name, DirMode)
@@ -271,14 +476,37 @@ func (r *Root) Mkdir(name string, opts Options) error {
 	return r.checkDirHandle(name, opts)
 }
 
+// openDirVerified opens a directory through the root without blocking on
+// special files or following symlinks, and verifies the opened handle's type,
+// owner, and permissions (including every traversed ancestor handle).
+func (r *Root) openDirVerified(name string, opts Options) (*os.File, error) {
+	d, err := openDirRaw(r, name, &opts)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := d.Stat()
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	if err := checkObject(fi, true, opts); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if err := checkHandle(d, true, opts); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
 // checkDirHandle opens a directory through the root and verifies it by handle.
 func (r *Root) checkDirHandle(name string, opts Options) error {
-	d, err := r.r.Open(name)
+	d, err := r.openDirVerified(name, opts)
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return checkHandle(d, true, opts)
+	return d.Close()
 }
 
 // Rename atomically renames oldname to newname within the root. Both names
@@ -331,7 +559,7 @@ func (r *Root) SyncDir(name string) error {
 			return err
 		}
 	}
-	return syncDir(r.r, name)
+	return syncDir(r, name)
 }
 
 // OpenLockFile opens (creating if needed) the store's lock file through the
@@ -340,7 +568,7 @@ func (r *Root) OpenLockFile(name string, opts Options) (*os.File, error) {
 	if err := validName(name); err != nil {
 		return nil, err
 	}
-	if err := r.checkComponents(name); err != nil {
+	if err := r.checkComponentsVerified(name, opts); err != nil {
 		return nil, err
 	}
 	if fi, err := r.r.Lstat(name); err == nil {
@@ -372,39 +600,65 @@ func (r *Root) OpenLockFile(name string, opts Options) (*os.File, error) {
 }
 
 // ReadDirNames lists, sorted, the entries of a verified directory within the
-// root.
+// root (or the root itself for ".").
 func (r *Root) ReadDirNames(name string, opts Options) ([]string, error) {
-	if err := validName(name); err != nil {
-		return nil, err
+	if name != "." {
+		if err := validName(name); err != nil {
+			return nil, err
+		}
+		if err := r.checkComponentsVerified(name, opts); err != nil {
+			return nil, err
+		}
+		fi, err := r.checkFinal(name)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.IsDir() {
+			return nil, ErrSpecialFile
+		}
 	}
-	if err := r.checkComponents(name); err != nil {
-		return nil, err
-	}
-	fi, err := r.checkFinal(name)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.IsDir() {
-		return nil, ErrSpecialFile
-	}
-	d, err := r.r.Open(name)
+	d, err := r.openDirVerified(name, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
-	if fi, err = d.Stat(); err != nil {
-		return nil, err
-	}
-	if err := checkObject(fi, true, opts); err != nil {
-		return nil, err
-	}
-	if err := checkHandle(d, true, opts); err != nil {
-		return nil, err
-	}
 	names, err := d.Readdirnames(-1)
 	if err != nil {
 		return nil, err
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// IsDirEmpty reports whether a verified directory within the root (or the root
+// itself for ".") contains zero entries, reading at most one entry name.
+func (r *Root) IsDirEmpty(name string, opts Options) (bool, error) {
+	if name != "." {
+		if err := validName(name); err != nil {
+			return false, err
+		}
+		if err := r.checkComponentsVerified(name, opts); err != nil {
+			return false, err
+		}
+		fi, err := r.checkFinal(name)
+		if err != nil {
+			return false, err
+		}
+		if !fi.IsDir() {
+			return false, ErrSpecialFile
+		}
+	}
+	d, err := r.openDirVerified(name, opts)
+	if err != nil {
+		return false, err
+	}
+	defer d.Close()
+	names, err := d.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(names) == 0, nil
 }

@@ -30,7 +30,7 @@ pub(crate) fn open_root_dir(path: &Path, opts: Options) -> Result<OwnedFd, FsRoo
     }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = openat(CWD, path, flags, Mode::empty()).map_err(|e| {
-        if e == Errno::LOOP {
+        if e == Errno::LOOP || e == Errno::MLINK {
             FsRootError::Symlink
         } else if e == Errno::NOTDIR {
             FsRootError::NotDir
@@ -38,6 +38,10 @@ pub(crate) fn open_root_dir(path: &Path, opts: Options) -> Result<OwnedFd, FsRoo
             FsRootError::Io("open", e.into())
         }
     })?;
+    let opened_st = fstat(&fd).map_err(|e| FsRootError::Io("stat", e.into()))?;
+    if opened_st.st_dev != st.st_dev || opened_st.st_ino != st.st_ino {
+        return Err(FsRootError::Symlink);
+    }
     verify_fd(&fd, true, opts)?;
     check_fs_type(&fd, opts)?;
     Ok(fd)
@@ -461,6 +465,24 @@ pub(crate) fn read_dir_names_in_root(
     Ok(names)
 }
 
+pub(crate) fn is_dir_empty_in_root(
+    root_fd: &OwnedFd,
+    parts: &[&str],
+    opts: Options,
+) -> Result<bool, FsRootError> {
+    let dir_fd = resolve_dir(root_fd, parts, opts)?;
+    let dir = Dir::read_from(&dir_fd).map_err(|e| FsRootError::Io("read", e.into()))?;
+    for entry in dir {
+        let entry = entry.map_err(|e| FsRootError::Io("read", e.into()))?;
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub(crate) fn same_file(a: &File, b: &File) -> bool {
     let Ok(sa) = fstat(a) else {
         return false;
@@ -484,4 +506,8 @@ pub(crate) fn try_lock_file(file: &File) -> Result<(), Option<io::Error>> {
 /// Release an `flock` on `file`.
 pub(crate) fn unlock_file(file: &File) -> io::Result<()> {
     flock(file, FlockOperation::Unlock).map_err(Into::into)
+}
+
+pub(crate) fn is_symlink_loop(err: &io::Error) -> bool {
+    Errno::from_io_error(err).is_some_and(|e| e == Errno::LOOP || e == Errno::MLINK)
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -244,5 +245,202 @@ func TestParseInstantCanonicalSpelling(t *testing.T) {
 		if !errors.Is(err, ErrSchema) {
 			t.Errorf("%s: ParseInstant(%q) = %v, want ErrSchema", c.why, c.in, err)
 		}
+	}
+}
+
+func TestInitPrecreatesLockFileAndFSOptionsOR(t *testing.T) {
+	dir := newStoreDir(t)
+	if err := Init(dir, InitOptions{
+		FS:           FSOptions{AllowOverlay: true, AllowTmpfs: true},
+		AllowOverlay: false,
+		AllowTmpfs:   false,
+	}); err != nil {
+		t.Fatalf("Init with FSOptions: %v", err)
+	}
+	fi, err := os.Lstat(filepath.Join(dir, fileLock))
+	if err != nil {
+		t.Fatalf("expected pre-created lock file: %v", err)
+	}
+	if !fi.Mode().IsRegular() || fi.Size() != 0 {
+		t.Fatalf("unexpected lock file metadata: mode=%v size=%d", fi.Mode(), fi.Size())
+	}
+
+	// Verify conflict between deprecated flat booleans and FSOptions resolves via logical OR.
+	gotA := resolveFSOptions(FSOptions{AllowOverlay: true, AllowTmpfs: true}, false, false, fsroot.Options{})
+	if !gotA.AllowOverlay || !gotA.AllowTmpfs {
+		t.Fatalf("resolveFSOptions(FS=true, flat=false) = %+v, want both true", gotA)
+	}
+	gotB := resolveFSOptions(FSOptions{AllowOverlay: false, AllowTmpfs: false}, true, true, fsroot.Options{})
+	if !gotB.AllowOverlay || !gotB.AllowTmpfs {
+		t.Fatalf("resolveFSOptions(FS=false, flat=true) = %+v, want both true", gotB)
+	}
+
+	s, err := OpenExisting(dir, OpenOptions{
+		FS:           FSOptions{AllowOverlay: true, AllowTmpfs: true},
+		AllowOverlay: false,
+		AllowTmpfs:   false,
+	})
+	if err != nil {
+		t.Fatalf("OpenExisting with FSOptions conflict: %v", err)
+	}
+	if !s.fso.AllowOverlay || !s.fso.AllowTmpfs {
+		t.Fatalf("Store.fso = %+v, want both true", s.fso)
+	}
+	_ = s.Close()
+}
+
+func TestOpenExistingAndOpenExistingStreamSemantics(t *testing.T) {
+	base := newStoreDir(t)
+	missing := filepath.Join(base, "absent-store")
+
+	// Missing directory: Open returns ErrStoreInvalid, OpenExisting returns ErrStoreNotFound.
+	if _, err := Open(missing, OpenOptions{fs: testFS}); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("Open(missing) = %v, want ErrStoreInvalid", err)
+	}
+	if _, err := OpenExisting(missing, OpenOptions{fs: testFS}); !errors.Is(err, ErrStoreNotFound) || IsIndeterminate(err) {
+		t.Fatalf("OpenExisting(missing) = %v (indeterminate=%v), want determinate ErrStoreNotFound", err, IsIndeterminate(err))
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("OpenExisting created %s: %v", missing, err)
+	}
+
+	// Empty valid 0700 directory: OpenExisting returns ErrStoreNotFound and writes nothing.
+	emptyDir := newStoreDir(t)
+	if _, err := OpenExisting(emptyDir, OpenOptions{fs: testFS}); !errors.Is(err, ErrStoreNotFound) {
+		t.Fatalf("OpenExisting(emptyDir) = %v, want ErrStoreNotFound", err)
+	}
+	entries, err := os.ReadDir(emptyDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("emptyDir modified by OpenExisting: entries=%v err=%v", entries, err)
+	}
+
+	// Non-empty directory missing STORE (e.g., interrupted Init leaving attempt.key) MUST stay ErrStoreInvalid, never ErrStoreNotFound.
+	halfDir := newStoreDir(t)
+	if err := os.WriteFile(filepath.Join(halfDir, fileAttemptKey), make([]byte, keyLen), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	halfErr := func() error {
+		_, err := OpenExisting(halfDir, OpenOptions{fs: testFS})
+		return err
+	}()
+	if !errors.Is(halfErr, ErrStoreInvalid) || errors.Is(halfErr, ErrStoreNotFound) {
+		t.Fatalf("OpenExisting(halfDir) = %v, want ErrStoreInvalid and not ErrStoreNotFound", halfErr)
+	}
+
+	// Regular file at path or as ancestor -> ErrStoreInvalid.
+	filePath := filepath.Join(base, "regular-file")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filePath, filepath.Join(filePath, "child"), filePath + "/../missing"} {
+		if _, err := OpenExisting(p, OpenOptions{fs: testFS}); !errors.Is(err, ErrStoreInvalid) || errors.Is(err, ErrStoreNotFound) {
+			t.Fatalf("OpenExisting(%q) = %v, want ErrStoreInvalid", p, err)
+		}
+	}
+
+	// Symlink to valid dir, dangling symlink (with/without trailing slash or /.), and dangling ancestor -> ErrStoreInvalid, never ErrStoreNotFound.
+	symPath := filepath.Join(base, "dangling-symlink")
+	if err := os.Symlink(filepath.Join(base, "nowhere"), symPath); err == nil {
+		validTarget := newStoreDir(t)
+		validLink := filepath.Join(base, "valid-symlink")
+		if err := os.Symlink(validTarget, validLink); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{
+			symPath,
+			symPath + "/",
+			symPath + "/.",
+			filepath.Join(symPath, "child"),
+			symPath + "/../missing",
+			validLink,
+			validLink + "/",
+			validLink + "/.",
+		} {
+			if _, err := OpenExisting(p, OpenOptions{fs: testFS}); !errors.Is(err, ErrStoreInvalid) || errors.Is(err, ErrStoreNotFound) {
+				t.Fatalf("OpenExisting(symlink %q) = %v, want ErrStoreInvalid", p, err)
+			}
+		}
+	}
+
+	// Initialize emptyDir after ErrStoreNotFound, then OpenExisting succeeds.
+	if err := Init(emptyDir, InitOptions{fs: testFS}); err != nil {
+		t.Fatalf("Init(emptyDir): %v", err)
+	}
+	s, err := OpenExisting(emptyDir, OpenOptions{fs: testFS})
+	if err != nil {
+		t.Fatalf("OpenExisting(initialized): %v", err)
+	}
+	defer s.Close()
+
+	// Missing stream -> ErrStreamNotFound, without creating stream dir on disk.
+	streamsBefore, err := os.ReadDir(filepath.Join(emptyDir, dirStreams))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.OpenExistingStream("obs.absent", ModeSingleRevision); !errors.Is(err, ErrStreamNotFound) || IsIndeterminate(err) {
+		t.Fatalf("OpenExistingStream(absent) = %v, want determinate ErrStreamNotFound", err)
+	}
+	streamsAfter, err := os.ReadDir(filepath.Join(emptyDir, dirStreams))
+	if err != nil || len(streamsBefore) != len(streamsAfter) {
+		t.Fatalf("OpenExistingStream created directory: before=%d after=%d err=%v", len(streamsBefore), len(streamsAfter), err)
+	}
+
+	// Designated body_removal_stream -> ErrSchema, never ErrStreamNotFound.
+	if _, err := s.OpenExistingStream(DefaultBodyRemovalStream, ModeSingleRevision); !errors.Is(err, ErrSchema) {
+		t.Fatalf("OpenExistingStream(designated) = %v, want ErrSchema", err)
+	}
+
+	// Create stream, then OpenExistingStream succeeds without creating .idx files, and refuses mismatched mode without creating .idx files.
+	if _, err := s.OpenStream("obs.present", ModeSingleRevision); err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	presentDir := filepath.Join(emptyDir, streamDir("obs.present"))
+	st, err := s.OpenExistingStream("obs.present", ModeSingleRevision)
+	if err != nil || st.ID() != "obs.present" || st.Mode() != ModeSingleRevision {
+		t.Fatalf("OpenExistingStream(present) = %v, %v", st, err)
+	}
+	if _, err := s.OpenExistingStream("obs.present", ModeRevisioned); !errors.Is(err, ErrSchema) {
+		t.Fatalf("OpenExistingStream(mode mismatch) = %v, want ErrSchema", err)
+	}
+	for _, idx := range []string{"heads.idx", "keys.idx", "records.idx"} {
+		if _, err := os.Lstat(filepath.Join(presentDir, idx)); !os.IsNotExist(err) {
+			t.Fatalf("OpenExistingStream created %s: %v", idx, err)
+		}
+	}
+
+	// Permissive stream directory (Unix) -> ErrStoreInvalid on OpenExistingStream and OpenStream.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(presentDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.OpenExistingStream("obs.present", ModeSingleRevision); !errors.Is(err, ErrStoreInvalid) {
+			t.Fatalf("OpenExistingStream(0755 stream dir) = %v, want ErrStoreInvalid", err)
+		}
+		if _, err := s.OpenStream("obs.present", ModeSingleRevision); !errors.Is(err, ErrStoreInvalid) {
+			t.Fatalf("OpenStream(0755 stream dir) = %v, want ErrStoreInvalid", err)
+		}
+		if err := os.Chmod(presentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Existing stream directory missing journal.ndjson -> ErrStoreInvalid, not IOError/ErrStreamNotFound.
+	brokenDir := filepath.Join(emptyDir, streamDir("obs.broken"))
+	if err := os.Mkdir(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.OpenExistingStream("obs.broken", ModeSingleRevision); !errors.Is(err, ErrStoreInvalid) || errors.Is(err, ErrStreamNotFound) {
+		t.Fatalf("OpenExistingStream(missing journal) = %v, want ErrStoreInvalid", err)
+	}
+	if _, err := s.OpenStream("obs.broken", ModeSingleRevision); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("OpenStream(missing journal) = %v, want ErrStoreInvalid", err)
+	}
+
+	// Closed store takes precedence over designated-stream check.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := s.OpenExistingStream(DefaultBodyRemovalStream, ModeSingleRevision); !errors.Is(err, ErrClosed) {
+		t.Fatalf("OpenExistingStream(closed, designated) = %v, want ErrClosed", err)
 	}
 }

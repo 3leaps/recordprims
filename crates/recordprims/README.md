@@ -9,10 +9,12 @@ writes, typed receipts, and use restrictions (holds) that block serving,
 export and reuse while keeping records readable for authorized audit.
 
 The crate is a preview. It implements the verified store root, the store
-lock, content-addressed bodies and plain streams: open, append, retire,
-protect, head, revisions, reconcile, release and read by pin. Continuations
-and compaction are implemented in the Go module and come to this crate in
-later releases. Stores written by either implementation open in the other.
+lock, content-addressed bodies and plain streams: `open` and `open_existing`,
+`open_stream` and `open_existing_stream` (borrowed `Stream` and `Arc`-backed
+`OwnedStream`), `append`, `retire`, `protect`, `head`, `revisions`,
+`reconcile`, `release` and `read_served`. Continuations and compaction are
+implemented in the Go module and come to this crate in later releases. Stores
+written by either implementation open in the other.
 
 The project home, the Go module, the changelog and the design records are at
 <https://github.com/3leaps/recordprims>.

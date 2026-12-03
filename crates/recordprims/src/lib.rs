@@ -33,6 +33,7 @@ pub use body::{
     RemoveBodyRequest, RemoveBodyResult, DEFAULT_PENDING_BODY_TTL,
 };
 pub use error::{is_indeterminate, DamagedTailKind, Error, ErrorCode, IoClass};
+pub use fsroot::Options as FsOptions;
 pub use instant::{
     format_instant, normalize_producer_instant, parse_instant, producer_instant, Clock, Instant,
     SystemClock,
@@ -40,11 +41,12 @@ pub use instant::{
 #[doc(hidden)]
 pub use lock::FileLock;
 pub use store::{
-    init, open, BodyRef, InitOptions, OpenOptions, Pin, Profile, ProfileBuild, ProfileDeletion,
-    ProfileRuntime, Store, DEFAULT_BODY_REMOVAL_STREAM, DEFAULT_IDEMPOTENCY_WINDOW,
+    init, open, open_existing, BodyRef, InitOptions, OpenOptions, Pin, Profile, ProfileBuild,
+    ProfileDeletion, ProfileRuntime, Store, DEFAULT_BODY_REMOVAL_STREAM,
+    DEFAULT_IDEMPOTENCY_WINDOW,
 };
 pub use stream::{
-    Continues, FrameHeader, FrameKind, FrameReader, HeadInfo, Mode, ProtectionReceipt,
+    Continues, FrameHeader, FrameKind, FrameReader, HeadInfo, Mode, OwnedStream, ProtectionReceipt,
     ProtectionRequest, Receipt, Reconciliation, ReleaseOutcome, ReleaseResult, ReleaseSink,
     RetireOutcome, RetireReason, RetireResult, RevisionView, ServedRead, ServedReadOutcome,
     SourcePin, Stream, UseClosure, UsePurpose, UseRequest, Write, WriteOutcome,

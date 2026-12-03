@@ -136,6 +136,10 @@ func classifyErr(op string, err error) stepOutput {
 	switch {
 	case errors.Is(err, recordprims.ErrStoreInvalid):
 		out.ErrorCode = "store_invalid"
+	case errors.Is(err, recordprims.ErrStoreNotFound):
+		out.ErrorCode = "store_not_found"
+	case errors.Is(err, recordprims.ErrStreamNotFound):
+		out.ErrorCode = "stream_not_found"
 	case errors.Is(err, recordprims.ErrLocked):
 		out.ErrorCode = "locked"
 	case errors.Is(err, recordprims.ErrSchema):
@@ -259,7 +263,7 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			}
 			results = append(results, stepOutput{Op: st.Op, OK: true})
 
-		case "open":
+		case "open", "open_existing":
 			t0, err := defaultClockTime(st.At)
 			if err != nil {
 				results = append(results, classifyErr(st.Op, err))
@@ -267,9 +271,11 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			}
 			clk := &stepClock{now: t0}
 			opts := recordprims.OpenOptions{
-				Clock:        clk,
-				AllowTmpfs:   true,
-				AllowOverlay: true,
+				Clock: clk,
+				FS: recordprims.FSOptions{
+					AllowTmpfs:   true,
+					AllowOverlay: true,
+				},
 			}
 			if st.PendingBodyTTLMS != nil {
 				opts.PendingBodyTTL = time.Duration(*st.PendingBodyTTLMS) * time.Millisecond
@@ -278,7 +284,12 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 				opts.LockTimeout = time.Duration(*st.LockTimeoutMS) * time.Millisecond
 			}
 			targetDir := resolveDir(storeDir, st.Subdir)
-			s, err := recordprims.Open(targetDir, opts)
+			var s *recordprims.Store
+			if st.Op == "open_existing" {
+				s, err = recordprims.OpenExisting(targetDir, opts)
+			} else {
+				s, err = recordprims.Open(targetDir, opts)
+			}
 			if err != nil {
 				results = append(results, classifyErr(st.Op, err))
 				continue
@@ -481,7 +492,7 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			cleanErr := fmt.Errorf("recordprims: discarding staged body after %w: %w", recordprims.ErrSchema, &recordprims.IOError{Op: "unlink", Class: "permission"})
 			results = append(results, classifyErr(st.Op, cleanErr))
 
-		case "open_stream", "append", "retire", "protect", "head", "revisions", "reconcile", "release", "read_served":
+		case "open_stream", "open_existing_stream", "append", "retire", "protect", "head", "revisions", "reconcile", "release", "read_served":
 			he, ok := handles[hname]
 			if !ok {
 				return scenarioOutput{}, fmt.Errorf("unknown handle %q", hname)
@@ -569,8 +580,16 @@ func (c *collectSink) Frame(_ context.Context, h recordprims.FrameHeader, r io.R
 }
 
 func runStreamOp(ctx context.Context, he *handleEntry, st stepInput) (any, error) {
-	if st.Op == "open_stream" {
-		s, err := he.store.OpenStream(st.Stream, recordprims.Mode(st.StreamMode))
+	if st.Op == "open_stream" || st.Op == "open_existing_stream" {
+		var (
+			s   *recordprims.Stream
+			err error
+		)
+		if st.Op == "open_existing_stream" {
+			s, err = he.store.OpenExistingStream(st.Stream, recordprims.Mode(st.StreamMode))
+		} else {
+			s, err = he.store.OpenStream(st.Stream, recordprims.Mode(st.StreamMode))
+		}
 		if err != nil {
 			return nil, err
 		}

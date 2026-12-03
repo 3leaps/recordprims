@@ -60,6 +60,16 @@ var (
 	// durable step before the refusal.
 	ErrStoreInvalid = errors.New("recordprims: invalid store")
 
+	// ErrStoreNotFound: OpenExisting found no initialized store at dir (the
+	// directory does not exist, or exists as a valid empty directory). A
+	// non-empty directory without valid store metadata is ErrStoreInvalid,
+	// never ErrStoreNotFound.
+	ErrStoreNotFound = errors.New("recordprims: store not found")
+
+	// ErrStreamNotFound: OpenExistingStream found no stream with that id in
+	// the store.
+	ErrStreamNotFound = errors.New("recordprims: stream not found")
+
 	// ErrContinuationUnsupported: the continuation source uses an unsupported
 	// capability or store (same-store durable-record/v1 sources only).
 	ErrContinuationUnsupported = errors.New("recordprims: continuation source unsupported")

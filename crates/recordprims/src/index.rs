@@ -16,7 +16,7 @@ use crate::canon;
 use crate::error::Error;
 use crate::journal::State;
 use crate::store::{
-    hex_encode, read_file_verified, write_file_durable, Store, FILE_DIAG_KEY, KEY_LEN,
+    hex_encode, read_file_verified, write_file_durable, StoreInner, FILE_DIAG_KEY, KEY_LEN,
 };
 use crate::wire::{self, Member, Node};
 
@@ -268,7 +268,7 @@ pub(crate) fn expected_indexes(
     ])
 }
 
-impl Store {
+impl StoreInner {
     fn clean_stale_index_temps(&self, sdir: &str) {
         let Ok(names) = self.root.read_dir_names(sdir, self.fso) else {
             return;

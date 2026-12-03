@@ -7,6 +7,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- Non-creating store and stream opens: `OpenExisting` / `open_existing` and
+  `Store.OpenExistingStream` / `Store::open_existing_stream` open an
+  initialized store or stream without creating anything on disk, returning
+  `ErrStoreNotFound` / `Error::StoreNotFound` (`store_not_found`) on an absent
+  path or an empty valid directory and `ErrStreamNotFound` /
+  `Error::StreamNotFound` (`stream_not_found`) on an absent stream. A non-empty
+  directory without valid store metadata stays `ErrStoreInvalid` /
+  `Error::StoreInvalid`, and the designated body-removal stream stays
+  `ErrSchema` / `Error::Schema`. Existing `Open` / `open` and `OpenStream` /
+  `open_stream` keep their behavior
+- Shared filesystem admission options: Go adds `FSOptions` (`InitOptions.FS`
+  and `OpenOptions.FS`, combined via logical OR with the deprecated flat
+  `AllowOverlay` and `AllowTmpfs` fields until `0.2.0`); Rust re-exports
+  `fsroot::Options` at the crate root as `FsOptions` and deprecates
+  `OpenOptions::allow_overlay` in favor of `OpenOptions::fs`
+- Rust owned stream handles: `Store` shares its verified root handle through an
+  `Arc` (`Store: Clone`), and `OwnedStream` (`Store::open_stream_owned`,
+  `Store::open_existing_stream_owned`, `Stream::into_owned`) operates without
+  borrowing `Store` by lifetime, remaining usable after the originating `Store`
+  drops and releasing the root handle when the last handle drops
+- Store initialization: `Init` / `init` pre-creates the empty `lock` file
+  durably before `STORE` commits
 - Contract pin moved to `3leaps/crucible` `v0.2.16` (`919f673`). Every vendored
   `durable-record/v1` and `record-collection/v0` schema, vector, ADR and
   reference script is byte-identical to `v0.2.14`; `durable-record-v1-contract.md`

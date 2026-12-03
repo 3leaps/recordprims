@@ -44,6 +44,11 @@ func TestOpenRefusesSymlinkedRoot(t *testing.T) {
 	if _, err := Open(link, testOpts); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("want ErrSymlink, got %v", err)
 	}
+	for _, suffix := range []string{"/", "///", "/.", "/./."} {
+		if _, err := Open(link+suffix, testOpts); !errors.Is(err, ErrSymlink) {
+			t.Fatalf("Open(%q): want ErrSymlink, got %v", link+suffix, err)
+		}
+	}
 }
 
 func TestOpenRefusesGroupWritableRoot(t *testing.T) {
@@ -228,5 +233,72 @@ func TestMkdirAndSync(t *testing.T) {
 	}
 	if err := r.SyncDir("."); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadDirNamesRootAndSubdir(t *testing.T) {
+	_, r := newRoot(t)
+	names, err := r.ReadDirNames(".", testOpts)
+	if err != nil {
+		t.Fatalf("ReadDirNames(.): %v", err)
+	}
+	if len(names) != 0 {
+		t.Fatalf("empty root names = %v, want empty", names)
+	}
+	if err := r.Mkdir("streams", testOpts); err != nil {
+		t.Fatal(err)
+	}
+	f, err := r.CreateExclusive("lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	names, err = r.ReadDirNames(".", testOpts)
+	if err != nil {
+		t.Fatalf("ReadDirNames(.) populated: %v", err)
+	}
+	if len(names) != 2 || names[0] != "lock" || names[1] != "streams" {
+		t.Fatalf("populated root names = %v, want [lock streams]", names)
+	}
+	sub, err := r.ReadDirNames("streams", testOpts)
+	if err != nil {
+		t.Fatalf("ReadDirNames(streams): %v", err)
+	}
+	if len(sub) != 0 {
+		t.Fatalf("streams names = %v, want empty", sub)
+	}
+}
+
+func TestIsDirEmptyRootAndSubdir(t *testing.T) {
+	_, r := newRoot(t)
+	empty, err := r.IsDirEmpty(".", testOpts)
+	if err != nil || !empty {
+		t.Fatalf("IsDirEmpty(.) on empty root = (%v, %v), want (true, nil)", empty, err)
+	}
+	if _, err := r.IsDirEmpty("missing", testOpts); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("IsDirEmpty(missing) = %v, want ErrNotExist", err)
+	}
+	if err := r.Mkdir("streams", testOpts); err != nil {
+		t.Fatal(err)
+	}
+	empty, err = r.IsDirEmpty(".", testOpts)
+	if err != nil || empty {
+		t.Fatalf("IsDirEmpty(.) on populated root = (%v, %v), want (false, nil)", empty, err)
+	}
+	empty, err = r.IsDirEmpty("streams", testOpts)
+	if err != nil || !empty {
+		t.Fatalf("IsDirEmpty(streams) on empty subdir = (%v, %v), want (true, nil)", empty, err)
+	}
+	f, err := r.CreateExclusive("streams/entry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	empty, err = r.IsDirEmpty("streams", testOpts)
+	if err != nil || empty {
+		t.Fatalf("IsDirEmpty(streams) on populated subdir = (%v, %v), want (false, nil)", empty, err)
+	}
+	if _, err := r.IsDirEmpty("streams/entry", testOpts); !errors.Is(err, ErrSpecialFile) {
+		t.Fatalf("IsDirEmpty(file) = %v, want ErrSpecialFile", err)
 	}
 }

@@ -20,7 +20,7 @@ filesystem.
 | Language | Package | Status |
 | --- | --- | --- |
 | Go | `github.com/3leaps/recordprims` | supported; the first implementation |
-| Rust | `recordprims` (crates.io) | preview; packaged for crates.io publication from the release tag: store root, lock, bodies and plain streams (open, append, retire, protect, head, revisions, reconcile, release, read_served); continuations and compaction to follow |
+| Rust | `recordprims` (crates.io) | preview; packaged for crates.io publication from the release tag: store root, lock, bodies and plain streams (open, open_existing, open_stream, open_existing_stream, owned stream handles, append, retire, protect, head, revisions, reconcile, release, read_served); continuations and compaction to follow |
 | TypeScript | `@3leaps/recordprims` (npm), from the Rust implementation | planned |
 | Python | `recordprims` (PyPI), from the Rust implementation | planned |
 
@@ -46,15 +46,16 @@ storage, or survival of power loss.
 The Go module implements the `durable-record/v1` store (`recordprims-fs/v2`),
 passing all 400 vectors of the pinned `3leaps/crucible` `v0.2.16` contract: a
 verified, confined store root, the store lock, content-addressed bodies with
-designated-stream lifecycle and removal eligibility, streams (`OpenStream`,
-`Append`, `Retire`, `Protect`, `Reconcile`, `Head`, `Revisions`, `Release`,
-`ReadServed`),
+designated-stream lifecycle and removal eligibility, streams (`OpenExisting`,
+`OpenStream`, `OpenExistingStream`, `Append`, `Retire`, `Protect`, `Reconcile`,
+`Head`, `Revisions`, `Release`, `ReadServed`),
 continuations, detached stream seals, sealed-continuation compaction with
 predecessor reclamation, and watermarked local stream indexes.
 
 The Rust crate implements the verified store root, the store lock,
-content-addressed bodies and plain streams: open, append, retire, protect,
-head, revisions, reconcile, release and read by pin (`read_served`). It runs
+content-addressed bodies and plain streams (`open`, `open_existing`,
+`open_stream`, `open_existing_stream`, `OwnedStream`, `append`, `retire`,
+`protect`, `head`, `revisions`, `reconcile`, `release`, `read_served`). It runs
 the `durable-record/v1`
 vectors with its own ledger. A differential check runs the same operations
 through both implementations and requires identical bytes, and each opens

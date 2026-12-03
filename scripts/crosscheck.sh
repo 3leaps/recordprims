@@ -188,6 +188,8 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
 
     if read_bytes(go_dir, "profile.json") != read_bytes(rs_dir, "profile.json"):
         raise SystemExit("crosscheck: profile.json differs between Go and Rust")
+    if read_bytes(go_dir, "lock") != b"" or read_bytes(rs_dir, "lock") != b"":
+        raise SystemExit("crosscheck: pre-created lock file differs or is non-empty")
 
     go_store = json.loads(read_bytes(go_dir, "STORE").decode("utf-8"))
     rs_store = json.loads(read_bytes(rs_dir, "STORE").decode("utf-8"))
@@ -523,6 +525,56 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
             raise SystemExit(f"crosscheck: {label} streams diverged:\n  writer: {want[0]}\n  reader: {got[0]}")
         if collect_tree(writer_dir, "streams") != before:
             raise SystemExit(f"crosscheck: {label} rewrote stream files on a read")
+
+    # 4b. OpenExisting / OpenExistingStream differential parity across missing,
+    # empty, half-initialized (non-empty without STORE), and populated stores.
+    for lang, drv in (("Go", go_driver), ("Rust", rust_driver)):
+        ex_root = os.path.join(work_dir, f"open-existing-{lang}")
+        os.mkdir(ex_root, 0o700)
+        os.chmod(ex_root, 0o700)
+        empty_sub = os.path.join(ex_root, "empty")
+        os.mkdir(empty_sub, 0o700)
+        os.chmod(empty_sub, 0o700)
+        half_sub = os.path.join(ex_root, "half")
+        os.mkdir(half_sub, 0o700)
+        os.chmod(half_sub, 0o700)
+        with open(os.path.join(half_sub, "attempt.key"), "wb") as hf:
+            hf.write(b"\x00" * 32)
+        os.chmod(os.path.join(half_sub, "attempt.key"), 0o600)
+        live_sub = os.path.join(ex_root, "live")
+        os.mkdir(live_sub, 0o700)
+        os.chmod(live_sub, 0o700)
+
+    def make_open_existing_scenario(ex_root):
+        return {
+            "id": "open-existing-differential",
+            "store_dir": ex_root,
+            "steps": [
+                {"op": "open_existing", "subdir": "missing"},
+                {"op": "open_existing", "subdir": "empty"},
+                {"op": "open_existing", "subdir": "half"},
+                {"op": "init", "subdir": "live", "at": "2026-10-25T12:00:00.000000Z"},
+                {"op": "open_existing", "subdir": "live", "at": "2026-10-25T12:00:01.000000Z"},
+                {"op": "open_existing_stream", "stream": "obs.absent", "stream_mode": "single_revision"},
+                {"op": "open_existing_stream", "stream": "bodies", "stream_mode": "single_revision"},
+                {"op": "open_stream", "stream": "obs.present", "stream_mode": "single_revision"},
+                {"op": "open_existing_stream", "stream": "obs.present", "stream_mode": "single_revision"},
+                {"op": "open_existing_stream", "stream": "obs.present", "stream_mode": "revisioned"},
+                {"op": "close"},
+            ],
+        }
+
+    go_ex = run_driver(go_driver, [make_open_existing_scenario(os.path.join(work_dir, "open-existing-Go"))])
+    rs_ex = run_driver(rust_driver, [make_open_existing_scenario(os.path.join(work_dir, "open-existing-Rust"))])
+    if go_ex != rs_ex:
+        raise SystemExit(
+            f"crosscheck: OpenExisting differential outputs diverged:\n  Go:   {go_ex[0]}\n  Rust: {rs_ex[0]}"
+        )
+    ex_res = json.loads(go_ex[0])["results"]
+    want_codes = ["store_not_found", "store_not_found", "store_invalid", None, None, "stream_not_found", "schema", None, None, "schema", None]
+    got_codes = [None if r["ok"] else r.get("error_code") for r in ex_res]
+    if got_codes != want_codes:
+        raise SystemExit(f"crosscheck: unexpected OpenExisting codes: got={got_codes} want={want_codes}")
 
     # 5. Producer instants: the shared vectors plus single-character edits of
     # each accepted spelling give the same verdict and the same bytes from both
