@@ -52,8 +52,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   [docs/storage-strata.md](docs/storage-strata.md) documents the readback rule
   and reclamation delete-retry behavior
 - Build and CI hygiene: `internal/tools/apiscan` pins `types.Config.GoVersion`
-  from the module's `go.mod` and checks alias type parameters explicitly;
-  `.fulmen/repo.yaml` marks `surfaces: [library]` and `bindings.go: shipped`
+  from the module's `go.mod`, checks alias type parameters across both package
+  scope and AST declarations, runs the Rust sibling-crate scan in the same
+  fail-closed pass, and requires a positive completion marker in
+  `scripts/api-scan.sh`; `.fulmen/repo.yaml` marks `surfaces: [library]` and
+  `bindings.go: shipped`
 
 ## [0.1.2] - 2026-11-30
 
