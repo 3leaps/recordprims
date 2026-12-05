@@ -235,209 +235,51 @@ fn ident_class(
     !b.is_empty() && b.len() <= max_len && first(&b[0]) && b[1..].iter().copied().all(rest)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BigInt {
-    neg: bool,
-    // Little-endian base-10 digits (0..=9), trimmed of trailing zeros.
-    digits: Vec<u8>,
+/// Caps the significant digits of a number token's exponent (after its leading
+/// zeros). A token whose exponent is longer is refused as a local limit, never
+/// compared: every exponent at or under the cap is exact in an `i64`, so the
+/// comparisons below are exact for every token they accept. Every numeric
+/// bound, const and enum value in an admitted schema must fit under the cap
+/// too (checked at compile time). The Go implementation uses the same value.
+const MAX_EXP_DIGITS: usize = 18;
+
+/// Why a number token was not parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumError {
+    /// Not a JSON number token.
+    Invalid,
+    /// Exponent longer than `MAX_EXP_DIGITS`: a local limit.
+    TooLong,
 }
 
-impl BigInt {
-    fn zero() -> Self {
-        Self {
-            neg: false,
-            digits: Vec::new(),
-        }
-    }
-
-    fn from_i64(v: i64) -> Self {
-        if v == 0 {
-            return Self::zero();
-        }
-        let neg = v < 0;
-        let mut mag = v.unsigned_abs();
-        let mut digits = Vec::new();
-        while mag > 0 {
-            digits.push((mag % 10) as u8);
-            mag /= 10;
-        }
-        Self { neg, digits }
-    }
-
-    fn parse_str(s: &str) -> Option<Self> {
-        if s.is_empty() {
-            return None;
-        }
-        let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
-            (true, r)
-        } else if let Some(r) = s.strip_prefix('+') {
-            (false, r)
-        } else {
-            (false, s)
-        };
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let trimmed = rest.trim_start_matches('0');
-        if trimmed.is_empty() {
-            return Some(Self::zero());
-        }
-        let digits = trimmed.bytes().rev().map(|b| b - b'0').collect();
-        Some(Self { neg, digits })
-    }
-
-    fn add_i64(&self, delta: i64) -> Self {
-        let other = Self::from_i64(delta);
-        self.add(&other)
-    }
-
-    fn add(&self, other: &Self) -> Self {
-        if self.digits.is_empty() {
-            return other.clone();
-        }
-        if other.digits.is_empty() {
-            return self.clone();
-        }
-        if self.neg == other.neg {
-            Self {
-                neg: self.neg,
-                digits: Self::add_mag(&self.digits, &other.digits),
-            }
-        } else {
-            match Self::cmp_mag(&self.digits, &other.digits) {
-                std::cmp::Ordering::Equal => Self::zero(),
-                std::cmp::Ordering::Greater => Self {
-                    neg: self.neg,
-                    digits: Self::sub_mag(&self.digits, &other.digits),
-                },
-                std::cmp::Ordering::Less => Self {
-                    neg: other.neg,
-                    digits: Self::sub_mag(&other.digits, &self.digits),
-                },
-            }
-        }
-    }
-
-    fn add_mag(a: &[u8], b: &[u8]) -> Vec<u8> {
-        let n = a.len().max(b.len());
-        let mut out = Vec::with_capacity(n + 1);
-        let mut carry = 0u8;
-        for i in 0..n {
-            let da = a.get(i).copied().unwrap_or(0);
-            let db = b.get(i).copied().unwrap_or(0);
-            let sum = da + db + carry;
-            out.push(sum % 10);
-            carry = sum / 10;
-        }
-        if carry > 0 {
-            out.push(carry);
-        }
-        out
-    }
-
-    fn sub_mag(a: &[u8], b: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(a.len());
-        let mut borrow = 0i8;
-        for (i, &da_u8) in a.iter().enumerate() {
-            let da = da_u8 as i8;
-            let db = b.get(i).copied().unwrap_or(0) as i8;
-            let mut diff = da - db - borrow;
-            if diff < 0 {
-                diff += 10;
-                borrow = 1;
-            } else {
-                borrow = 0;
-            }
-            out.push(diff as u8);
-        }
-        while out.last() == Some(&0) {
-            out.pop();
-        }
-        out
-    }
-
-    fn cmp_mag(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-        match a.len().cmp(&b.len()) {
-            std::cmp::Ordering::Equal => {
-                for i in (0..a.len()).rev() {
-                    match a[i].cmp(&b[i]) {
-                        std::cmp::Ordering::Equal => continue,
-                        ord => return ord,
-                    }
-                }
-                std::cmp::Ordering::Equal
-            }
-            ord => ord,
-        }
-    }
-
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        if self.digits.is_empty() && other.digits.is_empty() {
-            return std::cmp::Ordering::Equal;
-        }
-        if self.digits.is_empty() {
-            return if other.neg {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Less
-            };
-        }
-        if other.digits.is_empty() {
-            return if self.neg {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            };
-        }
-        if self.neg != other.neg {
-            return if self.neg {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            };
-        }
-        let mag = Self::cmp_mag(&self.digits, &other.digits);
-        if self.neg {
-            mag.reverse()
-        } else {
-            mag
-        }
-    }
-
-    fn to_dec_string(&self) -> String {
-        if self.digits.is_empty() {
-            return "0".to_owned();
-        }
-        let mut out = String::with_capacity(self.digits.len() + usize::from(self.neg));
-        if self.neg {
-            out.push('-');
-        }
-        for &d in self.digits.iter().rev() {
-            out.push((b'0' + d) as char);
-        }
-        out
-    }
-}
-
+/// The exact value of a JSON number token, normalised without expanding its
+/// exponent: value = (-1)^neg * 0.D1D2...Dn * 10^point_exp, with the digits D
+/// free of leading and trailing zeros. Zero has no digits.
+///
+/// The exponent's magnitude is below 10^18 and the offset added to it is below
+/// the token length, so `point_exp` never overflows.
 #[derive(Debug, Clone)]
 struct Decimal {
     neg: bool,
     digits: String,
-    point_exp: BigInt,
+    point_exp: i64,
 }
 
 impl Decimal {
-    fn parse(token: &str) -> Option<Self> {
+    /// Parses a JSON number token. Work and allocation are linear in the
+    /// token length; the exponent is never converted beyond
+    /// `MAX_EXP_DIGITS` digits.
+    fn parse(token: &str) -> Result<Self, NumError> {
         let (neg, rest) = match token.strip_prefix('-') {
             Some(r) => (true, r),
             None => (false, token),
         };
         if rest.is_empty() {
-            return None;
+            return Err(NumError::Invalid);
         }
         let (mant, exp) = match rest.find(['e', 'E']) {
-            Some(idx) => (&rest[..idx], &rest[idx + 1..]),
-            None => (rest, ""),
+            Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+            None => (rest, None),
         };
         let (int_part, frac) = match mant.find('.') {
             Some(idx) => (&mant[..idx], &mant[idx + 1..]),
@@ -447,33 +289,51 @@ impl Decimal {
             || (int_part.len() > 1 && int_part.starts_with('0'))
             || !int_part.bytes().all(|b| b.is_ascii_digit())
         {
-            return None;
+            return Err(NumError::Invalid);
         }
         if mant.contains('.') && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit())) {
-            return None;
+            return Err(NumError::Invalid);
         }
-        let e_base = if rest.contains(['e', 'E']) {
-            BigInt::parse_str(exp)?
-        } else {
-            BigInt::zero()
-        };
+        let mut e: i64 = 0;
+        if let Some(exp) = exp {
+            let (exp_neg, exp_digits) = if let Some(r) = exp.strip_prefix('-') {
+                (true, r)
+            } else if let Some(r) = exp.strip_prefix('+') {
+                (false, r)
+            } else {
+                (false, exp)
+            };
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(NumError::Invalid);
+            }
+            let significant = exp_digits.trim_start_matches('0');
+            if significant.len() > MAX_EXP_DIGITS {
+                // Zero included: the cap is on the token.
+                return Err(NumError::TooLong);
+            }
+            for b in significant.bytes() {
+                e = e * 10 + i64::from(b - b'0');
+            }
+            if exp_neg {
+                e = -e;
+            }
+        }
         let all = format!("{int_part}{frac}");
         let trimmed_left = all.trim_start_matches('0');
         let lead = all.len() - trimmed_left.len();
         let digits = trimmed_left.trim_end_matches('0').to_owned();
         if digits.is_empty() {
-            return Some(Self {
+            return Ok(Self {
                 neg: false,
                 digits: String::new(),
-                point_exp: BigInt::zero(),
+                point_exp: 0,
             });
         }
         let delta = (int_part.len() as i64) - (lead as i64);
-        let point_exp = e_base.add_i64(delta);
-        Some(Self {
+        Ok(Self {
             neg,
             digits,
-            point_exp,
+            point_exp: e + delta,
         })
     }
 
@@ -482,51 +342,45 @@ impl Decimal {
     }
 
     fn is_int(&self) -> bool {
-        if self.is_zero() {
-            return true;
-        }
-        self.point_exp
-            .cmp(&BigInt::from_i64(self.digits.len() as i64))
-            .is_ge()
+        self.is_zero() || self.point_exp >= self.digits.len() as i64
     }
 
+    /// Compares two exact values without expanding either exponent. Linear in
+    /// the shorter digit string; allocates nothing.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
         if self.is_zero() && other.is_zero() {
-            return std::cmp::Ordering::Equal;
+            return Ordering::Equal;
         }
         if self.is_zero() {
             return if other.neg {
-                std::cmp::Ordering::Greater
+                Ordering::Greater
             } else {
-                std::cmp::Ordering::Less
+                Ordering::Less
             };
         }
         if other.is_zero() {
             return if self.neg {
-                std::cmp::Ordering::Less
+                Ordering::Less
             } else {
-                std::cmp::Ordering::Greater
+                Ordering::Greater
             };
         }
         if self.neg != other.neg {
             return if self.neg {
-                std::cmp::Ordering::Less
+                Ordering::Less
             } else {
-                std::cmp::Ordering::Greater
+                Ordering::Greater
             };
         }
         let mut mag = self.point_exp.cmp(&other.point_exp);
-        if mag == std::cmp::Ordering::Equal {
-            let max_len = self.digits.len().max(other.digits.len());
-            let mut a = self.digits.clone();
-            let mut b = other.digits.clone();
-            if a.len() < max_len {
-                a.push_str(&"0".repeat(max_len - a.len()));
-            }
-            if b.len() < max_len {
-                b.push_str(&"0".repeat(max_len - b.len()));
-            }
-            mag = a.cmp(&b);
+        if mag == Ordering::Equal {
+            // Same magnitude: compare as if padded with zeros to equal length.
+            // On an equal common prefix the longer string is the larger, since
+            // its remaining digits end in a non-zero digit.
+            let (a, b) = (self.digits.as_bytes(), other.digits.as_bytes());
+            let n = a.len().min(b.len());
+            mag = a[..n].cmp(&b[..n]).then(a.len().cmp(&b.len()));
         }
         if self.neg {
             mag.reverse()
@@ -791,6 +645,33 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Refuses a const or enum value holding a number whose exponent exceeds
+    /// `MAX_EXP_DIGITS`: an instance equal to it would be refused as a local
+    /// limit, so no admitted schema may name one.
+    fn check_numbers(&mut self, n: &Node, path: &str) {
+        match n.kind {
+            Kind::Number => {
+                if Decimal::parse(&n.token).err() == Some(NumError::TooLong) {
+                    self.fail(
+                        path,
+                        format!("number exponent exceeds {MAX_EXP_DIGITS} digits"),
+                    );
+                }
+            }
+            Kind::Array => {
+                for e in &n.elems {
+                    self.check_numbers(e, path);
+                }
+            }
+            Kind::Object => {
+                for m in &n.fields {
+                    self.check_numbers(&m.value, path);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn sub(&mut self, n: &Node, path: String) -> Option<SchemaNode> {
         if n.kind != Kind::Object {
             self.fail(
@@ -881,6 +762,7 @@ impl<'a> Compiler<'a> {
                     nd.typ = v.str_val.clone();
                 }
                 "const" => {
+                    self.check_numbers(v, &kp);
                     nd.consts = vec![v.clone()];
                     nd.is_const = true;
                 }
@@ -888,6 +770,9 @@ impl<'a> Compiler<'a> {
                     if v.kind != Kind::Array || v.elems.is_empty() {
                         self.fail(&kp, "enum must be a non-empty array");
                         continue;
+                    }
+                    for e in &v.elems {
+                        self.check_numbers(e, &kp);
                     }
                     nd.consts = v.elems.clone();
                     nd.has_enum = true;
@@ -958,9 +843,16 @@ impl<'a> Compiler<'a> {
                         self.fail(&kp, format!("{k} must be a number"));
                         continue;
                     }
-                    let Some(dec) = Decimal::parse(&v.token) else {
-                        self.fail(&kp, format!("{k} is not an exact number"));
-                        continue;
+                    let dec = match Decimal::parse(&v.token) {
+                        Ok(d) => d,
+                        Err(NumError::TooLong) => {
+                            self.fail(&kp, format!("{k} exponent exceeds {MAX_EXP_DIGITS} digits"));
+                            continue;
+                        }
+                        Err(NumError::Invalid) => {
+                            self.fail(&kp, format!("{k} is not an exact number"));
+                            continue;
+                        }
                     };
                     if k == "minimum" {
                         nd.minimum = Some(dec);
@@ -1154,6 +1046,8 @@ struct EvalState<'a> {
     d: &'a Doc,
     steps: usize,
     limit: bool,
+    /// The limit was a number token past the exponent cap.
+    exp_cap: bool,
 }
 
 /// Validate `n` (which passed `wire::ingest`) against the named schema
@@ -1169,12 +1063,18 @@ pub(crate) fn validate(schema: &str, n: &Node) -> Result<(), Reject> {
         d,
         steps: 0,
         limit: false,
+        exp_cap: false,
     };
     let f = st.check(&d.root, n);
     if st.limit {
+        let detail = if st.exp_cap {
+            format!("shape: number exponent exceeds {MAX_EXP_DIGITS} digits")
+        } else {
+            "shape: validation work exceeds the local bound".to_owned()
+        };
         return Err(Reject {
             reason: REASON_LOCAL_LIMIT,
-            detail: "shape: validation work exceeds the local bound".to_owned(),
+            detail,
         });
     }
     if let Some(fail) = f {
@@ -1214,14 +1114,34 @@ impl EvalState<'_> {
                 }
             }
         }
-        if !s.typ.is_empty() && !has_type(x, &s.typ) {
+        // A number token past the exponent cap sets the limit wherever it is
+        // parsed; the limit, not a shape verdict, is then the outcome.
+        if !s.typ.is_empty() && !self.has_type(x, &s.typ) {
+            if self.limit {
+                return None;
+            }
             return Some(fail(s, "type"));
         }
-        if s.is_const && !equal(x, &s.consts[0]) {
+        if s.is_const && !self.equal(x, &s.consts[0]) {
+            if self.limit {
+                return None;
+            }
             return Some(fail(s, "const"));
         }
-        if s.has_enum && !s.consts.iter().any(|c| equal(x, c)) {
-            return Some(fail(s, "enum"));
+        if s.has_enum {
+            let mut ok = false;
+            for c in &s.consts {
+                if self.equal(x, c) {
+                    ok = true;
+                    break;
+                }
+            }
+            if self.limit {
+                return None;
+            }
+            if !ok {
+                return Some(fail(s, "enum"));
+            }
         }
         match x.kind {
             Kind::String => {
@@ -1249,7 +1169,11 @@ impl EvalState<'_> {
             }
             Kind::Number => {
                 if s.minimum.is_some() || s.maximum.is_some() {
-                    let Some(r) = Decimal::parse(&x.token) else {
+                    let r = self.number(&x.token);
+                    if self.limit {
+                        return None;
+                    }
+                    let Some(r) = r else {
                         return Some(fail(s, "type"));
                     };
                     if let Some(min_v) = &s.minimum {
@@ -1323,7 +1247,10 @@ impl EvalState<'_> {
                     let mut key_buf = String::new();
                     for e in &x.elems {
                         key_buf.clear();
-                        canonical_key(&mut key_buf, e);
+                        self.canonical_key(&mut key_buf, e);
+                        if self.limit {
+                            return None;
+                        }
                         if !seen.insert(key_buf.clone()) {
                             return Some(fail(s, "uniqueItems"));
                         }
@@ -1391,96 +1318,113 @@ impl EvalState<'_> {
     }
 }
 
-fn has_type(x: &Node, typ: &str) -> bool {
-    match typ {
-        "object" => x.kind == Kind::Object,
-        "array" => x.kind == Kind::Array,
-        "string" => x.kind == Kind::String,
-        "boolean" => x.kind == Kind::Bool,
-        "null" => x.kind == Kind::Null,
-        "integer" => {
-            if x.kind != Kind::Number {
-                return false;
+impl EvalState<'_> {
+    /// Parses a number token for a keyword. A token past the exponent cap
+    /// sets the local limit and yields `None`.
+    fn number(&mut self, token: &str) -> Option<Decimal> {
+        match Decimal::parse(token) {
+            Ok(d) => Some(d),
+            Err(NumError::TooLong) => {
+                self.limit = true;
+                self.exp_cap = true;
+                None
             }
-            Decimal::parse(&x.token).is_some_and(|d| d.is_int())
+            Err(NumError::Invalid) => None,
         }
-        _ => false,
     }
-}
 
-fn canonical_key(b: &mut String, x: &Node) {
-    use std::fmt::Write as _;
-    match x.kind {
-        Kind::Null => b.push('n'),
-        Kind::Bool => b.push(if x.bool_val { 't' } else { 'f' }),
-        Kind::String => {
-            let _ = write!(b, "s{}:{}", x.str_val.len(), x.str_val);
-        }
-        Kind::Number => match Decimal::parse(&x.token) {
-            None => {
-                let _ = write!(b, "x{}:{}", x.token.len(), x.token);
-            }
-            Some(d) if d.is_zero() => b.push_str("d0"),
-            Some(d) => {
-                let sign = if d.neg { '-' } else { '+' };
-                let _ = write!(b, "d{sign}{}:{}", d.digits, d.point_exp.to_dec_string());
-            }
-        },
-        Kind::Array => {
-            let _ = write!(b, "a{}[", x.elems.len());
-            for e in &x.elems {
-                canonical_key(b, e);
-                b.push(',');
-            }
-            b.push(']');
-        }
-        Kind::Object => {
-            let mut ms: Vec<&Member> = x.fields.iter().collect();
-            ms.sort_by(|a, b| a.name.cmp(&b.name));
-            let _ = write!(b, "o{}{{", ms.len());
-            for m in ms {
-                let _ = write!(b, "{}:{}=", m.name.len(), m.name);
-                canonical_key(b, &m.value);
-                b.push(',');
-            }
-            b.push('}');
-        }
-    }
-}
-
-fn equal(a: &Node, b: &Node) -> bool {
-    if a.kind != b.kind {
-        return false;
-    }
-    match a.kind {
-        Kind::Null => true,
-        Kind::Bool => a.bool_val == b.bool_val,
-        Kind::String => a.str_val == b.str_val,
-        Kind::Number => {
-            let Some(ra) = Decimal::parse(&a.token) else {
-                return false;
-            };
-            let Some(rb) = Decimal::parse(&b.token) else {
-                return false;
-            };
-            ra.cmp(&rb).is_eq()
-        }
-        Kind::Array => {
-            a.elems.len() == b.elems.len() && a.elems.iter().zip(&b.elems).all(|(x, y)| equal(x, y))
-        }
-        Kind::Object => {
-            if a.fields.len() != b.fields.len() {
-                return false;
-            }
-            for m in &a.fields {
-                let Some(o) = b.get(&m.name) else {
-                    return false;
-                };
-                if !equal(&m.value, o) {
+    fn has_type(&mut self, x: &Node, typ: &str) -> bool {
+        match typ {
+            "object" => x.kind == Kind::Object,
+            "array" => x.kind == Kind::Array,
+            "string" => x.kind == Kind::String,
+            "boolean" => x.kind == Kind::Bool,
+            "null" => x.kind == Kind::Null,
+            "integer" => {
+                if x.kind != Kind::Number {
                     return false;
                 }
+                self.number(&x.token).is_some_and(|d| d.is_int())
             }
-            true
+            _ => false,
+        }
+    }
+
+    fn canonical_key(&mut self, b: &mut String, x: &Node) {
+        use std::fmt::Write as _;
+        match x.kind {
+            Kind::Null => b.push('n'),
+            Kind::Bool => b.push(if x.bool_val { 't' } else { 'f' }),
+            Kind::String => {
+                let _ = write!(b, "s{}:{}", x.str_val.len(), x.str_val);
+            }
+            Kind::Number => match self.number(&x.token) {
+                None => {
+                    let _ = write!(b, "x{}:{}", x.token.len(), x.token);
+                }
+                Some(d) if d.is_zero() => b.push_str("d0"),
+                Some(d) => {
+                    let sign = if d.neg { '-' } else { '+' };
+                    let _ = write!(b, "d{sign}{}:{}", d.digits, d.point_exp);
+                }
+            },
+            Kind::Array => {
+                let _ = write!(b, "a{}[", x.elems.len());
+                for e in &x.elems {
+                    self.canonical_key(b, e);
+                    b.push(',');
+                }
+                b.push(']');
+            }
+            Kind::Object => {
+                let mut ms: Vec<&Member> = x.fields.iter().collect();
+                ms.sort_by(|a, b| a.name.cmp(&b.name));
+                let _ = write!(b, "o{}{{", ms.len());
+                for m in ms {
+                    let _ = write!(b, "{}:{}=", m.name.len(), m.name);
+                    self.canonical_key(b, &m.value);
+                    b.push(',');
+                }
+                b.push('}');
+            }
+        }
+    }
+
+    fn equal(&mut self, a: &Node, b: &Node) -> bool {
+        if a.kind != b.kind {
+            return false;
+        }
+        match a.kind {
+            Kind::Null => true,
+            Kind::Bool => a.bool_val == b.bool_val,
+            Kind::String => a.str_val == b.str_val,
+            Kind::Number => {
+                let Some(ra) = self.number(&a.token) else {
+                    return false;
+                };
+                let Some(rb) = self.number(&b.token) else {
+                    return false;
+                };
+                ra.cmp(&rb).is_eq()
+            }
+            Kind::Array => {
+                a.elems.len() == b.elems.len()
+                    && a.elems.iter().zip(&b.elems).all(|(x, y)| self.equal(x, y))
+            }
+            Kind::Object => {
+                if a.fields.len() != b.fields.len() {
+                    return false;
+                }
+                for m in &a.fields {
+                    let Some(o) = b.get(&m.name) else {
+                        return false;
+                    };
+                    if !self.equal(&m.value, o) {
+                        return false;
+                    }
+                }
+                true
+            }
         }
     }
 }
@@ -1492,6 +1436,132 @@ mod tests {
     #[test]
     fn all_embedded_schemas_admitted() {
         assert_eq!(docs().len(), 15);
+    }
+
+    // The exponent cap is the Go implementation's (internal/shape maxExpDigits).
+    #[test]
+    fn exponent_cap_matches_go() {
+        assert_eq!(MAX_EXP_DIGITS, 18);
+        let at_cap = format!("1e{}", "9".repeat(MAX_EXP_DIGITS));
+        let past_cap = format!("1e1{}", "0".repeat(MAX_EXP_DIGITS));
+        assert!(Decimal::parse(&at_cap).is_ok());
+        assert_eq!(Decimal::parse(&past_cap).err(), Some(NumError::TooLong));
+        let leading_zeros = format!("1e{}1", "0".repeat(1000));
+        assert_eq!(Decimal::parse(&leading_zeros).map(|d| d.point_exp), Ok(2));
+        for bad in [
+            "", "-", "01", "1.", ".5", "1e", "1e+", "1.5e1.0", "1e5x", "+1",
+        ] {
+            assert_eq!(
+                Decimal::parse(bad).err(),
+                Some(NumError::Invalid),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_cmp_and_is_int() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        for (a, b, want) in [
+            ("1", "1.0", Equal),
+            ("1.2e1", "12", Equal),
+            ("-0", "0", Equal),
+            ("0.05", "5e-2", Equal),
+            ("1e-99999999", "0", Greater),
+            ("-1e-99999999", "0", Less),
+            ("1e99999999", "1e99999998", Greater),
+            ("9007199254740991", "9007199254740992", Less),
+            ("-2", "-1", Less),
+            ("0.1", "0.10000000000000001", Less),
+            ("0.123", "0.12", Greater),
+            ("1e-999999999999999999", "-1e999999999999999999", Greater),
+        ] {
+            let (da, db) = (Decimal::parse(a).unwrap(), Decimal::parse(b).unwrap());
+            assert_eq!(da.cmp(&db), want, "cmp({a}, {b})");
+        }
+        for (tok, want) in [
+            ("12", true),
+            ("12.0", true),
+            ("1.2e1", true),
+            ("1.25e1", false),
+            ("0e5", true),
+            ("1e-1", false),
+            ("120e-1", true),
+        ] {
+            assert_eq!(Decimal::parse(tok).unwrap().is_int(), want, "{tok}");
+        }
+    }
+
+    fn record_with_revision(rev: &str) -> Node {
+        let raw = format!(
+            "{{\"v\":1,\"stream\":\"notes\",\"record_id\":\"r1\",\"revision\":{rev},\
+             \"payload_contract\":\"contract: notes/v1\",\"payload\":{{}},\
+             \"provenance\":{{\"actor_kind\":\"process\",\"actor\":\"t\"}},\
+             \"classification\":{{\"retention\":\"standard\",\"sensitivity\":\"1-confidential\"}}}}"
+        );
+        wire::parse_json(raw.as_bytes()).unwrap()
+    }
+
+    /// A hang detector, not a performance bound: the work here takes
+    /// milliseconds, and slow or emulated runners stay far below it.
+    const HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+    // A 4 MiB exponent is refused as a local limit; a long integer or fraction
+    // keeps its shape verdict.
+    #[test]
+    fn long_exponent_is_local_limit() {
+        let long = "9".repeat(4 << 20);
+        let zeros = "0".repeat(4 << 20);
+        for rev in [
+            format!("1e{long}"),
+            format!("1e-{long}"),
+            format!("0e{long}"),
+            format!("1e{zeros}1{}", "1".repeat(MAX_EXP_DIGITS)),
+        ] {
+            let n = record_with_revision(&rev);
+            let t0 = std::time::Instant::now();
+            let err = validate("v1/record.schema.json", &n).unwrap_err();
+            assert!(t0.elapsed() < HANG_BOUND);
+            assert_eq!(err.reason, REASON_LOCAL_LIMIT);
+            assert!(!err.detail.contains("999"));
+        }
+        assert!(validate(
+            "v1/record.schema.json",
+            &record_with_revision(&format!("1e{zeros}"))
+        )
+        .is_ok());
+        for (rev, keyword) in [
+            (format!("1{long}"), "maximum"),
+            (format!("0.{long}"), "type"),
+        ] {
+            let n = record_with_revision(&rev);
+            let t0 = std::time::Instant::now();
+            let err = validate("v1/record.schema.json", &n).unwrap_err();
+            assert!(t0.elapsed() < HANG_BOUND);
+            assert_eq!(err.reason, REASON_SHAPE);
+            assert!(err.detail.ends_with(keyword), "{}", err.detail);
+        }
+    }
+
+    #[test]
+    fn schema_numbers_past_cap_are_refused() {
+        let over = format!("1e1{}", "0".repeat(MAX_EXP_DIGITS));
+        let at_cap = format!("1e{}", "9".repeat(MAX_EXP_DIGITS));
+        for (body, admitted) in [
+            (format!(",\"minimum\":{over}"), false),
+            (format!(",\"maximum\":-{over}"), false),
+            (format!(",\"const\":{{\"a\":[1,{over}]}}"), false),
+            (format!(",\"enum\":[0,{over}]"), false),
+            (format!(",\"minimum\":{at_cap}"), true),
+            (format!(",\"enum\":[{at_cap}]"), true),
+        ] {
+            let raw = format!("{{\"$schema\":\"{DRAFT_2020_12}\"{body}}}");
+            assert_eq!(
+                compile_doc("test.schema.json", raw.as_bytes()).is_ok(),
+                admitted,
+                "{body}"
+            );
+        }
     }
 
     #[test]
