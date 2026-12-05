@@ -22,6 +22,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   reads it, which `Append` reports as `ErrSchema` / `Error::Schema`; a schema
   whose `minimum`, `maximum`, `const` or `enum` names such a number fails
   admission. Go and Rust apply the same limit
+- Experimental Go package `collection`: the `record-collection/v0` payload
+  shape layer (`NewSet`, `NewList`, `Payload`, `Parse`, `CheckSuccessor`),
+  with no store operations. `Parse` keeps which optional fields a payload
+  carried, so replaying it reproduces explicit defaults. The shape-only
+  contract vectors run in the conformance suite, and
+  `conformance/record-collection-v0-ledger.json` records which vectors are
+  deferred to store or audit verification. The package may change in a 0.2.x
+  release while the contract is proposed
 
 ## [0.1.4] - 2026-12-07
 

@@ -93,10 +93,34 @@ const maxDepth = 512
 // surrogates, no byte order mark and no trailing data. Numbers are kept as
 // raw tokens.
 func ParseJSON(raw []byte) (*Node, error) {
+	return ParseJSONLimits(raw, Limits{})
+}
+
+// Limits is an opt-in parse budget for a caller whose documents have a known
+// maximum size. A zero field imposes no limit; ParseJSON uses no limits.
+type Limits struct {
+	// MaxNodes bounds the values in the document: every scalar, array and
+	// object, the root included. The parse is refused before the value past
+	// the bound is built. A member name is charged against it before the
+	// name is read: a member past the bound is refused before its name
+	// allocates.
+	MaxNodes int
+	// MaxString bounds the decoded bytes of any one string, member names
+	// included. The string is refused as it grows past the bound.
+	MaxString int
+	// MaxObjectMembers bounds the members of any one object. The member past
+	// the bound is refused before its name is read.
+	MaxObjectMembers int
+}
+
+// ParseJSONLimits is ParseJSON under lim. A document past a limit is refused
+// as ReasonLocalLimit: it may be valid JSON, but the caller has bounded what
+// it will build.
+func ParseJSONLimits(raw []byte, lim Limits) (*Node, error) {
 	if !utf8.Valid(raw) {
 		return nil, ingestf("invalid UTF-8")
 	}
-	p := &parser{s: raw}
+	p := &parser{s: raw, lim: lim}
 	p.ws()
 	n, err := p.value(0)
 	if err != nil {
@@ -110,9 +134,17 @@ func ParseJSON(raw []byte) (*Node, error) {
 }
 
 type parser struct {
-	s []byte
-	i int
+	s     []byte
+	i     int
+	lim   Limits
+	nodes int
 }
+
+var (
+	errNodeBudget   = &Reject{Reason: ReasonLocalLimit, Detail: "document has more values than the parse budget"}
+	errStringBudget = &Reject{Reason: ReasonLocalLimit, Detail: "string longer than the parse budget"}
+	errMemberBudget = &Reject{Reason: ReasonLocalLimit, Detail: "object has more members than the parse budget"}
+)
 
 func (p *parser) ws() {
 	for p.i < len(p.s) {
@@ -131,6 +163,12 @@ func (p *parser) value(depth int) (*Node, error) {
 	}
 	if p.i >= len(p.s) {
 		return nil, ingestf("unexpected end of input")
+	}
+	if p.lim.MaxNodes > 0 {
+		if p.nodes >= p.lim.MaxNodes {
+			return nil, errNodeBudget
+		}
+		p.nodes++
 	}
 	switch c := p.s[p.i]; {
 	case c == '{':
@@ -174,6 +212,14 @@ func (p *parser) object(depth int) (*Node, error) {
 		return n, nil
 	}
 	for {
+		// Budgets are charged before the member name allocates: the member's
+		// value will need a node, and the member a slot.
+		if p.lim.MaxObjectMembers > 0 && len(n.Fields) >= p.lim.MaxObjectMembers {
+			return nil, errMemberBudget
+		}
+		if p.lim.MaxNodes > 0 && p.nodes >= p.lim.MaxNodes {
+			return nil, errNodeBudget
+		}
 		p.ws()
 		if p.i >= len(p.s) || p.s[p.i] != '"' {
 			return nil, ingestf("expected member name at offset %d", p.i)
@@ -251,6 +297,9 @@ func (p *parser) str() (string, error) {
 	p.i++ // "
 	var out []byte
 	for {
+		if p.lim.MaxString > 0 && len(out) > p.lim.MaxString {
+			return "", errStringBudget
+		}
 		if p.i >= len(p.s) {
 			return "", ingestf("unterminated string")
 		}

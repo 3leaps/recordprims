@@ -10,13 +10,17 @@ trap 'rm -rf "$dest"' EXIT
 
 cd "$root"
 # Copy the Go module's own files only (tracked .go sources, go.mod/go.sum and
-# the schemas and test data internal/shape uses, and the shared testdata),
+# the schemas and test data internal/shape and collection use, and the shared testdata),
 # preserving directories. The example modules under examples/ have their own
-# go.mod and gate (make example-check).
+# go.mod and gate (make example-check). The one vendored contract file a plain
+# Go test reads (collection's embedded-schema check) is copied too.
 while IFS= read -r f; do
   mkdir -p "$dest/mod/$(dirname "$f")"
   cp "$f" "$dest/mod/$f"
-done < <(git ls-files 'go.mod' 'go.sum' '*.go' 'internal/shape/schemas/*.json' 'internal/shape/testdata/*.json' 'testdata/*.json' | grep -v '^crates/' | grep -v '^contract/' | grep -v '^examples/')
+done < <(
+  git ls-files 'go.mod' 'go.sum' '*.go' 'internal/shape/schemas/*.json' 'collection/schemas/*.json' 'internal/shape/testdata/*.json' 'testdata/*.json' | grep -v '^crates/' | grep -v '^contract/' | grep -v '^examples/'
+  git ls-files --error-unmatch 'contract/crucible/schemas/record-collection/v0/record-collection.schema.json'
+)
 
 cd "$dest/mod"
 log="$dest/go-test.log"
