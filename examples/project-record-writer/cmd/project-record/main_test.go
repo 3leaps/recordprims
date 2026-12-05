@@ -100,7 +100,7 @@ func TestCLIWalkThroughAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := cli(0, nil, "render", string(pinArg))
-	w, err := pw.Open(project, pw.Options{AllowTmpfs: true, AllowOverlay: true})
+	w, err := pw.Open(project, pw.Options{FS: recordprims.FSOptions{AllowTmpfs: true, AllowOverlay: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
