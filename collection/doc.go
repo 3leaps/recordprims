@@ -1,8 +1,10 @@
-// Package collection is the shape layer of the record-collection/v0 contract:
-// a named statement that a bounded set or ordered list of exact
-// durable-record/v1 revisions belong together. A collection is carried as the
-// payload of an ordinary record; this package builds, parses and checks that
-// payload and never touches a store.
+// Package collection implements the record-collection/v0 contract: a named
+// statement that a bounded set or ordered list of exact durable-record/v1
+// revisions belong together. A collection is carried as the payload of an
+// ordinary record. The shape layer (NewSet, NewList, Payload, Parse,
+// CheckSuccessor) builds, parses and checks that payload without a store;
+// AppendCollection writes it on a stream and Verify reads its members, both
+// through the root package's public API.
 //
 // Experimental: the record-collection/v0 contract is proposed, and this
 // package may change in a 0.2.x release while it is.
@@ -25,8 +27,31 @@
 // of a parsed collection is the RFC 8785 form of the parsed bytes, and equals
 // them when they were already canonical.
 //
+// # Writing
+//
+// AppendCollection reads the exact predecessor revision from the stream,
+// checks the successor against its stored payload, and appends superseding
+// exactly that revision, so the store refuses the write if the head moved.
+// Before the append it reads every member and returns those reads to the
+// caller as observations, each with the decision cut it was made at. The
+// observations are bound to the accepted collection pin only when the store
+// confirms, by receipt or by reconciliation, that this write made the
+// acceptance after them; they are never stored.
+//
 // # Closure claims
 //
-// ClosureCompleteAtWrite is a writer claim, carried and parsed here as a
-// value. Nothing in this package resolves members or verifies the claim.
+// ClosureCompleteAtWrite is a writer claim. AppendCollection refuses to write
+// it (a *ClosureRefusal, before anything is read or published): this release
+// cannot bind member resolution and publication to one authoritative
+// boundary. Verify is a current read and reports a complete_at_write claim as
+// ClosureUnproven.
+//
+// # Serving mode
+//
+// Verify and the observations read members through Stream.ReadServed. A pin
+// the serving path does not serve is OutcomeNotServed whatever the reason
+// (held, retired, absent, a digest that names no revision); no member bytes
+// are returned, and a digest mismatch is reported only over bytes the serving
+// path delivered. An integrity outcome decides a report ahead of not_served.
+// With VerifyOptions.Bodies every body byte is read and checked.
 package collection

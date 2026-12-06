@@ -103,8 +103,8 @@ const (
 	// ClosureNone makes no claim. It is the default; "" reads as ClosureNone.
 	ClosureNone ClosureClaim = "none"
 	// ClosureCompleteAtWrite claims every member resolved with a matching
-	// digest when the collection was written. This package carries the claim
-	// and never verifies it.
+	// digest when the collection was written. Parse and Payload carry it;
+	// AppendCollection refuses to write it, and Verify reports it unproven.
 	ClosureCompleteAtWrite ClosureClaim = "complete_at_write"
 )
 
@@ -162,6 +162,9 @@ const (
 	ReasonAppendOnlyKindChanged    = "append_only_kind_changed"
 	ReasonAppendOnlyNotExtending   = "append_only_not_extending"
 	ReasonAppendOnlyPrefixMismatch = "append_only_prefix_mismatch"
+	// ReasonMemberDigestMismatch: delivered record bytes do not hash to the
+	// pinned digest (AppendCollection's predecessor read).
+	ReasonMemberDigestMismatch = "member_digest_mismatch"
 )
 
 // Error is a refusal of a collection or a successor. Reason is one of the

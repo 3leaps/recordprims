@@ -21,18 +21,26 @@ import (
 	"github.com/3leaps/recordprims/internal/canon"
 )
 
-// The record-collection/v0 vectors run here through the collection package's
-// shape layer. conformance/record-collection-v0-ledger.json classifies every
-// vector in vectors/INVENTORY.json as "pass" (decided by payload shape alone,
-// run and asserted here) or deferred (it needs member resolution, closure or
-// audit outcomes). The classification is checked mechanically: a vector is
-// "pass" exactly when it carries no store, coverage, resolvability or
-// complete_at_write input and expects only keys this harness asserts.
+// conformance/record-collection-v0-ledger.json classifies every vector in
+// vectors/INVENTORY.json as "pass" or deferred (deferred-store,
+// deferred-audit). A pass row names its path: "shape" (decided by payload
+// shape alone, run and asserted here), "serving" (run against a store
+// through the serving path) or "audit-test" (run through the same
+// verification over a synthetic snapshot an authorized auditor may see; a
+// test-only path, no public audit mode). Serving and audit-test rows run in
+// the collection package's conformance tests. The shape classification is
+// checked mechanically: a row is on the shape path exactly when its vector
+// carries no store, coverage, resolvability or complete_at_write input and
+// expects only keys this harness asserts.
 
 const (
 	collStatusPass          = "pass"
 	collStatusDeferredStore = "deferred-store"
 	collStatusDeferredAudit = "deferred-audit"
+
+	collPathShape     = "shape"
+	collPathServing   = "serving"
+	collPathAuditTest = "audit-test"
 )
 
 func collectionDir(t *testing.T) string {
@@ -232,6 +240,7 @@ func (v collVector) runShape(t *testing.T) []string {
 type collLedgerRow struct {
 	Vector string `json:"vector"`
 	Status string `json:"status"`
+	Path   string `json:"path"`
 	Reason string `json:"reason"`
 }
 
@@ -278,27 +287,40 @@ func TestCollectionVectors(t *testing.T) {
 		why := v.beyondShape(t)
 		switch row.Status {
 		case collStatusPass:
-			if why != "" {
-				t.Errorf("%s: ledger says pass, but the vector %s", iv.ID, why)
-				continue
-			}
-			for _, p := range v.runShape(t) {
-				t.Errorf("%s: %s", iv.ID, p)
+			switch row.Path {
+			case collPathShape:
+				if why != "" {
+					t.Errorf("%s: ledger says shape pass, but the vector %s", iv.ID, why)
+					continue
+				}
+				for _, p := range v.runShape(t) {
+					t.Errorf("%s: %s", iv.ID, p)
+				}
+			case collPathServing, collPathAuditTest:
+				if why == "" {
+					t.Errorf("%s: ledger puts a shape-only vector on the %s path", iv.ID, row.Path)
+				}
+			default:
+				t.Errorf("%s: pass row with unknown path %q", iv.ID, row.Path)
 			}
 		case collStatusDeferredStore, collStatusDeferredAudit:
 			if why == "" {
 				t.Errorf("%s: ledger defers a shape-only vector; run it", iv.ID)
 			}
+			if row.Path != "" {
+				t.Errorf("%s: deferred row names a path", iv.ID)
+			}
 		default:
 			t.Errorf("%s: unknown ledger status %q", iv.ID, row.Status)
 		}
-		counts[row.Status]++
+		counts[row.Status+"/"+row.Path]++
 	}
-	if counts[collStatusPass] == 0 {
+	if counts[collStatusPass+"/"+collPathShape] == 0 {
 		t.Fatal("no vector ran")
 	}
-	t.Logf("record-collection/v0: %d pass (shape), %d deferred-store, %d deferred-audit",
-		counts[collStatusPass], counts[collStatusDeferredStore], counts[collStatusDeferredAudit])
+	t.Logf("record-collection/v0: pass %d shape, %d serving, %d audit-test (test-only); %d deferred-store, %d deferred-audit",
+		counts[collStatusPass+"/"+collPathShape], counts[collStatusPass+"/"+collPathServing],
+		counts[collStatusPass+"/"+collPathAuditTest], counts[collStatusDeferredStore+"/"], counts[collStatusDeferredAudit+"/"])
 }
 
 // The contract's semantic rejects carry wrong expectations. Each one the shape
