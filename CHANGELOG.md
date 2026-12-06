@@ -7,6 +7,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- Fixed: `Release` and `ReadServed` with `full_content` decide holds,
+  retirement and selection before reading any body, and read each distinct
+  body file once per call, in Go and Rust. Outcomes and frames are unchanged
+
 ## [0.1.3] - 2026-12-02
 
 - Non-creating store and stream opens: `OpenExisting` / `open_existing` and

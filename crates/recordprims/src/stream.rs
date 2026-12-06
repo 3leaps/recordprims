@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::body::{body_file, BodyStateKind, PublicationLease};
+use crate::body::{BodyStateKind, PublicationLease};
 use crate::canon;
 use crate::error::{DamagedTailKind, Error, IoClass};
 use crate::instant::{format_instant, parse_instant, Instant};
@@ -1470,60 +1470,74 @@ impl Stream<'_> {
                 .filter(|p| !sel_set.contains(p))
                 .collect();
 
+            let cut_node = Node::int(rep.last_seq);
+            let use_step = |closure: &str, body_nodes: Vec<Node>| {
+                Node::object(vec![
+                    m("stream", s(&self.id)),
+                    m("purpose", s(req.purpose.as_str())),
+                    m("protection_state", s("verified")),
+                    m("protection_cut", cut_node.clone()),
+                    m("current_cut", cut_node.clone()),
+                    m("inherited_block", Node::boolean(false)),
+                    m("selection", Node::array(sel.iter().map(pin_node).collect())),
+                    m(
+                        "omitted",
+                        Node::array(omitted.iter().map(|p| pin_node(p)).collect()),
+                    ),
+                    m("closure", s(closure)),
+                    m("bodies", Node::array(body_nodes)),
+                ])
+            };
+            // The refusal, if any, of a use step.
+            let refusal = |step: &Node| -> Option<ReleaseResult> {
+                match rep.st.use_request(step) {
+                    Err(r) => Some(refused(r.reason, cut)),
+                    Ok(o) if str_at(&o, "outcome") == "refused" => {
+                        Some(refused(str_at(&o, "reason"), cut))
+                    }
+                    Ok(_) => None,
+                }
+            };
+
             let mut body_nodes = Vec::new();
-            let mut seen = HashSet::new();
             let mut body_by_pin: HashMap<&journal::Pin, (String, Vec<u8>)> = HashMap::new();
             if let Some(desig) = &desig {
+                // The use step decides protection, retirement and selection
+                // before it looks at bodies, so evaluating it without bodies
+                // first gives the same refusal without reading any body.
+                if let Some(r) = refusal(&use_step(UseClosure::MetadataOnly.as_str(), Vec::new())) {
+                    return Ok(r);
+                }
+                // Each distinct body is read once, and that read serves both
+                // the state check and delivery.
+                let mut loaded: HashMap<(String, i64), Option<Vec<u8>>> = HashMap::new();
                 for p in &sel {
                     let Some(b) = records.get(p).and_then(|r| r.get("body")) else {
                         continue;
                     };
                     let dig = str_at(b, "digest").to_owned();
-                    let h = digest_hex(&dig).to_owned();
-                    match store.eval_body_state(desig, &h, int_at(b, "length")) {
-                        Ok(bst) if bst.kind == BodyStateKind::Available => {}
-                        _ => continue,
+                    let key = (dig.clone(), int_at(b, "length"));
+                    if !loaded.contains_key(&key) {
+                        let bytes = match store.load_body(desig, digest_hex(&dig), key.1) {
+                            Ok((_, Some(bytes))) => {
+                                body_nodes.push(Node::object(vec![
+                                    m("digest", s(&dig)),
+                                    m("hex", s(&hex_encode(&bytes))),
+                                ]));
+                                Some(bytes)
+                            }
+                            _ => None,
+                        };
+                        loaded.insert(key.clone(), bytes);
                     }
-                    let Ok(bytes) = read_file_verified(
-                        &store.root,
-                        &body_file(&h),
-                        store.fso,
-                        MAX_SAFE_INTEGER,
-                    ) else {
-                        continue;
-                    };
-                    if seen.insert(dig.clone()) {
-                        body_nodes.push(Node::object(vec![
-                            m("digest", s(&dig)),
-                            m("hex", s(&hex_encode(&bytes))),
-                        ]));
+                    if let Some(Some(bytes)) = loaded.get(&key) {
+                        body_by_pin.insert(p, (dig, bytes.clone()));
                     }
-                    body_by_pin.insert(p, (dig, bytes));
                 }
             }
 
-            let cut_node = Node::int(rep.last_seq);
-            let use_step = Node::object(vec![
-                m("stream", s(&self.id)),
-                m("purpose", s(req.purpose.as_str())),
-                m("protection_state", s("verified")),
-                m("protection_cut", cut_node.clone()),
-                m("current_cut", cut_node),
-                m("inherited_block", Node::boolean(false)),
-                m("selection", Node::array(sel.iter().map(pin_node).collect())),
-                m(
-                    "omitted",
-                    Node::array(omitted.iter().map(|p| pin_node(p)).collect()),
-                ),
-                m("closure", s(req.closure.as_str())),
-                m("bodies", Node::array(body_nodes)),
-            ]);
-            let use_out = match rep.st.use_request(&use_step) {
-                Ok(o) => o,
-                Err(r) => return Ok(refused(r.reason, cut)),
-            };
-            if str_at(&use_out, "outcome") == "refused" {
-                return Ok(refused(str_at(&use_out, "reason"), cut));
+            if let Some(r) = refusal(&use_step(req.closure.as_str(), body_nodes)) {
+                return Ok(r);
             }
 
             let mut frames: Vec<(FrameHeader, Vec<u8>)> = Vec::new();

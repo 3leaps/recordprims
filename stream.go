@@ -1495,92 +1495,114 @@ func (st *Stream) release(ctx context.Context, req UseRequest, sink ReleaseSink)
 			selNodes[i] = pinToWire(pk)
 		}
 
+		cutTok := strconv.FormatInt(rep.lastSeq, 10)
+		cutNode := &wire.Node{Kind: wire.Number, Token: cutTok, IsInt: true, Int: rep.lastSeq}
+		useStep := func(cl UseClosure, bodyNodes []*wire.Node) *wire.Node {
+			useFields := []wire.Member{
+				{Name: "stream", Value: &wire.Node{Kind: wire.String, Str: st.id}},
+				{Name: "purpose", Value: &wire.Node{Kind: wire.String, Str: string(req.Purpose)}},
+				{Name: "protection_state", Value: &wire.Node{Kind: wire.String, Str: "verified"}},
+				{Name: "protection_cut", Value: cutNode},
+				{Name: "current_cut", Value: cutNode},
+				{Name: "inherited_block", Value: &wire.Node{Kind: wire.Bool, Bool: rep.st.HasAncestorHold()}},
+				{Name: "selection", Value: &wire.Node{Kind: wire.Array, Elems: selNodes}},
+				{Name: "omitted", Value: &wire.Node{Kind: wire.Array, Elems: omittedNodes}},
+				{Name: "closure", Value: &wire.Node{Kind: wire.String, Str: string(cl)}},
+				{Name: "bodies", Value: &wire.Node{Kind: wire.Array, Elems: bodyNodes}},
+			}
+			if rep.continues != nil {
+				if srcDig, serr := rep.st.SourceManifestDigest(); serr == nil && srcDig != "" {
+					useFields = append(useFields, wire.Member{
+						Name:  "source_state_digest",
+						Value: &wire.Node{Kind: wire.String, Str: srcDig},
+					})
+				}
+			}
+			return &wire.Node{Kind: wire.Object, Fields: useFields}
+		}
+		// refusedBy evaluates step and reports whether the store refused it,
+		// setting res when it did.
+		refusedBy := func(step *wire.Node) bool {
+			useOut, uerr := rep.st.Use(step)
+			if uerr != nil {
+				res = ReleaseResult{
+					Outcome:       ReleaseRefused,
+					RefusalReason: rejectReason(uerr),
+					Cut:           uint64(rep.lastSeq),
+				}
+				return true
+			}
+			if useOut.Get("outcome").Str == "refused" {
+				res = ReleaseResult{
+					Outcome:       ReleaseRefused,
+					RefusalReason: useOut.Get("reason").Str,
+					Cut:           uint64(rep.lastSeq),
+				}
+				return true
+			}
+			return false
+		}
+
 		type bodyFrame struct {
 			pin    Pin
 			digest string
 			bytes  []byte
 		}
 		var bodyNodes []*wire.Node
-		seenBodyDig := map[string]bool{}
 		bodyByPin := map[journal.Pin]bodyFrame{}
 		if closure == ClosureFullContent {
+			// The use step decides protection, retirement and selection
+			// before it looks at bodies, so evaluating it without bodies
+			// first gives the same refusal without reading any body.
+			if refusedBy(useStep(ClosureMetadataOnly, nil)) {
+				return nil
+			}
+			// Each distinct body is read at most once.
+			type bodyKey struct {
+				digest string
+				length int64
+			}
+			loaded := map[bodyKey][]byte{}
 			for _, pk := range selPins {
 				rec := records[pk]
 				if rec == nil || rec.Get("body") == nil {
 					continue
 				}
 				bNode := rec.Get("body")
-				bDig := bNode.Get("digest").Str
-				bLen := bNode.Get("length").Int
-				h := digestHex(bDig)
-				bst, berr := st.store.evalBodyState(desig, h, bLen)
-				if berr != nil || bst.kind != stateAvailable {
-					continue
+				key := bodyKey{bNode.Get("digest").Str, bNode.Get("length").Int}
+				rawBody, seen := loaded[key]
+				if !seen {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := st.store.fault("release.body_load"); err != nil {
+						return err
+					}
+					// One read serves both the state check and delivery.
+					if _, b, lerr := st.store.loadBody(desig, digestHex(key.digest), key.length); lerr == nil && b != nil {
+						rawBody = b
+						bodyNodes = append(bodyNodes, &wire.Node{
+							Kind: wire.Object,
+							Fields: []wire.Member{
+								{Name: "digest", Value: &wire.Node{Kind: wire.String, Str: key.digest}},
+								{Name: "hex", Value: &wire.Node{Kind: wire.String, Str: hex.EncodeToString(b)}},
+							},
+						})
+					}
+					loaded[key] = rawBody
 				}
-				rawBody, rerr := readFileVerified(st.store.root, bodyFile(h), st.store.fso, maxBodyLength)
-				if rerr != nil {
+				if rawBody == nil {
 					continue
-				}
-				if !seenBodyDig[bDig] {
-					seenBodyDig[bDig] = true
-					bodyNodes = append(bodyNodes, &wire.Node{
-						Kind: wire.Object,
-						Fields: []wire.Member{
-							{Name: "digest", Value: &wire.Node{Kind: wire.String, Str: bDig}},
-							{Name: "hex", Value: &wire.Node{Kind: wire.String, Str: hex.EncodeToString(rawBody)}},
-						},
-					})
 				}
 				bodyByPin[pk] = bodyFrame{
 					pin:    Pin{Stream: pk.Stream, RecordID: pk.RecordID, Revision: uint64(pk.Revision), Digest: pk.Digest},
-					digest: bDig,
+					digest: key.digest,
 					bytes:  rawBody,
 				}
 			}
 		}
 
-		cutTok := strconv.FormatInt(rep.lastSeq, 10)
-		cutNode := &wire.Node{Kind: wire.Number, Token: cutTok, IsInt: true, Int: rep.lastSeq}
-		useFields := []wire.Member{
-			{Name: "stream", Value: &wire.Node{Kind: wire.String, Str: st.id}},
-			{Name: "purpose", Value: &wire.Node{Kind: wire.String, Str: string(req.Purpose)}},
-			{Name: "protection_state", Value: &wire.Node{Kind: wire.String, Str: "verified"}},
-			{Name: "protection_cut", Value: cutNode},
-			{Name: "current_cut", Value: cutNode},
-			{Name: "inherited_block", Value: &wire.Node{Kind: wire.Bool, Bool: rep.st.HasAncestorHold()}},
-			{Name: "selection", Value: &wire.Node{Kind: wire.Array, Elems: selNodes}},
-			{Name: "omitted", Value: &wire.Node{Kind: wire.Array, Elems: omittedNodes}},
-			{Name: "closure", Value: &wire.Node{Kind: wire.String, Str: string(closure)}},
-			{Name: "bodies", Value: &wire.Node{Kind: wire.Array, Elems: bodyNodes}},
-		}
-		if rep.continues != nil {
-			if srcDig, serr := rep.st.SourceManifestDigest(); serr == nil && srcDig != "" {
-				useFields = append(useFields, wire.Member{
-					Name:  "source_state_digest",
-					Value: &wire.Node{Kind: wire.String, Str: srcDig},
-				})
-			}
-		}
-		useStep := &wire.Node{
-			Kind:   wire.Object,
-			Fields: useFields,
-		}
-
-		useOut, uerr := rep.st.Use(useStep)
-		if uerr != nil {
-			res = ReleaseResult{
-				Outcome:       ReleaseRefused,
-				RefusalReason: rejectReason(uerr),
-				Cut:           uint64(rep.lastSeq),
-			}
-			return nil
-		}
-		if useOut.Get("outcome").Str == "refused" {
-			res = ReleaseResult{
-				Outcome:       ReleaseRefused,
-				RefusalReason: useOut.Get("reason").Str,
-				Cut:           uint64(rep.lastSeq),
-			}
+		if refusedBy(useStep(closure, bodyNodes)) {
 			return nil
 		}
 

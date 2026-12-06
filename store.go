@@ -211,6 +211,9 @@ type Store struct {
 	bodyDirsReady bool
 	// hook, when set by tests, can fail an operation at a named phase.
 	hook func(phase string) error
+	// bodyRead, when set by tests, is told how many bytes each body file
+	// read took from the file.
+	bodyRead func(h string, n int64)
 }
 
 func streamHash(id string) string {

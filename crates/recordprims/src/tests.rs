@@ -1440,6 +1440,132 @@ mod streams {
         }
     }
 
+    /// Appends revision 1 of `rid` on `st` referencing a stored copy of
+    /// `body`, and returns its pin.
+    fn append_body_record(s: &Store, st: &crate::stream::Stream, rid: &str, body: &[u8]) -> Pin {
+        let (bref, lease) = put(s, body);
+        let rec = String::from_utf8(record(st.id(), rid, 1))
+            .unwrap()
+            .replacen(
+                r#""payload":{"n":1}"#,
+                &format!(
+                    r#""body":{{"digest":"{}","length":{},"media_type":"{}"}}"#,
+                    bref.digest, bref.length, bref.media_type
+                ),
+                1,
+            );
+        st.append(&Write {
+            record: rec.into_bytes(),
+            idempotency_key: format!("k-{rid}"),
+            lease: Some(lease),
+            ..Write::default()
+        })
+        .unwrap()
+        .pin
+        .unwrap()
+    }
+
+    /// Counts body-file reads and the bytes they took.
+    fn count_body_reads(s: &Store) -> Arc<std::sync::Mutex<(usize, usize)>> {
+        let n = Arc::new(std::sync::Mutex::new((0usize, 0usize)));
+        let c = n.clone();
+        s.set_hook(Some(Arc::new(move |p| {
+            if let Some(k) = p.strip_prefix("body.read:") {
+                let mut g = c.lock().unwrap();
+                g.0 += 1;
+                g.1 += k.parse::<usize>().unwrap();
+            }
+            Ok(())
+        })));
+        n
+    }
+
+    #[test]
+    fn release_refusal_reads_no_body() {
+        use crate::stream::ServedReadOutcome;
+        let f = read_served_fixture();
+        let st = f.s.open_stream("rs", Mode::Revisioned, None).unwrap();
+        let held = append_body_record(&f.s, &st, "held-body", b"held body bytes");
+        let hex = held.digest.strip_prefix("sha256:").unwrap().to_owned();
+        let rc = st
+            .protect(&protection(
+                "rs",
+                "k-hold-body",
+                "tombstone",
+                "held-body",
+                &hex,
+                "",
+            ))
+            .unwrap();
+        assert_eq!(rc.outcome, "tombstoned");
+
+        let reads = count_body_reads(&f.s);
+        let got = st
+            .read_served(&held, UseClosure::FullContent, Some(&mut Kinds::default()))
+            .unwrap();
+        assert_eq!(got.outcome, ServedReadOutcome::NotServed);
+        let res = st
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Export,
+                    selection: vec![f.pins["body"].clone(), held.clone()],
+                    closure: UseClosure::FullContent,
+                },
+                Some(&mut Kinds::default()),
+            )
+            .unwrap();
+        assert_eq!(res.refusal_reason.as_deref(), Some("protected_use"));
+        assert_eq!(
+            *reads.lock().unwrap(),
+            (0, 0),
+            "refused releases read bodies"
+        );
+
+        let got = st
+            .read_served(
+                &f.pins["body"],
+                UseClosure::FullContent,
+                Some(&mut Kinds::default()),
+            )
+            .unwrap();
+        assert_eq!((got.outcome, got.frames), (ServedReadOutcome::Served, 2));
+        assert_eq!(*reads.lock().unwrap(), (1, f.body.len()));
+        f.s.set_hook(None);
+    }
+
+    #[test]
+    fn release_reads_each_body_once() {
+        let (s, _td, clk) = open_body_store();
+        let st = s.open_stream("shared", Mode::Revisioned, None).unwrap();
+        let body = b"one shared body";
+        let mut pins = Vec::new();
+        for i in 0..3 {
+            clk.advance(Duration::from_secs(1));
+            pins.push(append_body_record(&s, &st, &format!("r{i}"), body));
+        }
+        let reads = count_body_reads(&s);
+        let mut sink = Kinds::default();
+        let res = st
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: pins,
+                    closure: UseClosure::FullContent,
+                },
+                Some(&mut sink),
+            )
+            .unwrap();
+        assert_eq!(
+            (res.outcome, res.frames_completed),
+            (ReleaseOutcome::Released, 6)
+        );
+        assert_eq!(*reads.lock().unwrap(), (1, body.len()));
+        for i in [1, 3, 5] {
+            assert_eq!(sink.bodies[i], body);
+        }
+        s.set_hook(None);
+    }
+
     #[test]
     fn read_served_without_sink_evaluates_only() {
         use crate::stream::ServedReadOutcome;

@@ -288,6 +288,16 @@ impl StoreInner {
         Ok(())
     }
 
+    /// Reports to the test hook how many bytes a body-file read took.
+    #[cfg(test)]
+    pub(crate) fn note_body_read(&self, n: usize) {
+        let _ = self.fault(&format!("body.read:{n}"));
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(crate) fn note_body_read(&self, _n: usize) {}
+
     pub(crate) fn check_reentry(&self) -> Result<(), Error> {
         if *self
             .release_thread
