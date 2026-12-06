@@ -34,9 +34,12 @@
 // exactly that revision, so the store refuses the write if the head moved.
 // Before the append it reads every member and returns those reads to the
 // caller as observations, each with the decision cut it was made at. The
-// observations are bound to the accepted collection pin only when the store
-// confirms, by receipt or by reconciliation, that this write made the
-// acceptance after them; they are never stored.
+// observations are bound to the accepted collection pin only when the receipt
+// (direct, or found by AppendResult.Reconcile on the same stream handle)
+// accepts exactly the record the write built at a journal position after a
+// cut of the stream taken once every read was made: Bound means the
+// acceptance is in the journal after every observation in the result. They
+// are never stored.
 //
 // # Closure claims
 //

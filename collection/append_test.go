@@ -265,10 +265,7 @@ func TestAppendCollectionLostReplyReconciled(t *testing.T) {
 	}
 
 	// Reconcile confirms the acceptance this write made after its reads.
-	if _, err := r.Reconcile(items); !errors.Is(err, recordprims.ErrSchema) {
-		t.Fatalf("reconcile on another stream: %v", err)
-	}
-	rr, err := r.Reconcile(colls)
+	rr, err := r.Reconcile()
 	if err != nil || rr.Pending || rr.Bound == nil || *rr.Bound != *retry.Receipt.Pin ||
 		rr.Receipt.Outcome != recordprims.OutcomeAppended {
 		t.Fatalf("reconciled: %+v, %v", rr, err)
@@ -277,7 +274,7 @@ func TestAppendCollectionLostReplyReconciled(t *testing.T) {
 		t.Fatal("reconcile changed the observations")
 	}
 	// A result that is not pending is unchanged.
-	if again, err := rr.Reconcile(colls); err != nil || again.Bound != rr.Bound {
+	if again, err := rr.Reconcile(); err != nil || again.Bound != rr.Bound {
 		t.Fatalf("second reconcile: %+v, %v", again, err)
 	}
 }
@@ -301,7 +298,7 @@ func TestAppendCollectionReconciledOlderAcceptanceIsNotBound(t *testing.T) {
 	if err == nil || !r.Pending {
 		t.Fatalf("lost reply: %+v, %v", r, err)
 	}
-	rr, err := r.Reconcile(colls)
+	rr, err := r.Reconcile()
 	if err != nil || rr.Pending || rr.Receipt.Pin == nil || rr.Bound != nil {
 		t.Fatalf("reconciled older acceptance: %+v, %v", rr, err)
 	}
@@ -321,7 +318,7 @@ func TestAppendCollectionReconcileNotFoundStaysPending(t *testing.T) {
 	if err == nil || !r.Pending {
 		t.Fatal(r, err)
 	}
-	rr, err := r.Reconcile(colls)
+	rr, err := r.Reconcile()
 	if err != nil || !rr.Pending || rr.Bound != nil || rr.Receipt.Pin != nil {
 		t.Fatalf("not found: %+v, %v", rr, err)
 	}

@@ -78,15 +78,17 @@ type Write struct {
 
 // AppendResult is the outcome of AppendCollection.
 type AppendResult struct {
-	// Receipt is the store's write receipt. It is zero when the write
+	// Receipt is the store's write receipt, or after Reconcile the receipt
+	// recorded under the write's idempotency key. It is zero when the write
 	// returned an error before a receipt.
 	Receipt recordprims.Receipt
 	// Bound is the accepted collection pin the observations are bound to. It
-	// is set only when the store accepted the record this write built, and no
-	// acceptance under the idempotency key existed after the observations
-	// were made: an idempotent replay of an earlier acceptance returns its
-	// receipt with Bound nil. Binding says the observations preceded the
-	// acceptance; it does not say the members were served at publication.
+	// is set only when the receipt accepts exactly the record this write
+	// built at a journal position after a cut of the stream taken once every
+	// observation in the result was made, so the acceptance is in the journal
+	// after every observation. An idempotent replay of an acceptance that
+	// already existed at that cut returns its receipt with Bound nil. Binding
+	// does not say the members were served at publication.
 	Bound *recordprims.Pin
 	// Pending is set when the write's outcome is unknown (an indeterminate
 	// store error). Reconcile resolves it.
@@ -97,15 +99,19 @@ type AppendResult struct {
 	// returned to the caller and never stored.
 	Observations Report
 
-	stream      string
+	st          *recordprims.Stream
 	key         string
 	expected    recordprims.Pin
-	clear       bool
+	boundary    *uint64
 	attemptedAt time.Time
 }
 
+// testHookBeforeReads, when set by a test, runs before the predecessor and
+// member reads.
+var testHookBeforeReads func()
+
 // testHookBeforeAppend, when set by a test, runs after the observations and
-// before the write.
+// before the decision cut and the write.
 var testHookBeforeAppend func()
 
 // testAppend, when set by a test, replaces the store append.
@@ -126,7 +132,10 @@ const maxEnvelopeBytes = 64 << 10
 //     the serving path and runs CheckSuccessor against its payload;
 //  3. reads every member through the serving path (as Verify does), opening
 //     member streams with open, and keeps the reads as observations;
-//  4. appends, superseding exactly w.Predecessor, so the store refuses the
+//  4. reads the decision cut of st (a served-read decision on the record it
+//     will write, delivering nothing): the boundary the acceptance is ordered
+//     against, after every read;
+//  5. appends, superseding exactly w.Predecessor, so the store refuses the
 //     write if another revision has become the head.
 //
 // A store outcome that is not an acceptance (revision_conflict,
@@ -148,7 +157,7 @@ func AppendCollection(ctx context.Context, st *recordprims.Stream, open StreamOp
 	if err != nil {
 		return AppendResult{}, err
 	}
-	res := AppendResult{stream: st.ID(), key: w.IdempotencyKey}
+	res := AppendResult{st: st, key: w.IdempotencyKey}
 
 	revision := uint64(1)
 	rec := map[string]any{
@@ -163,14 +172,6 @@ func AppendCollection(ctx context.Context, st *recordprims.Stream, open StreamOp
 	if p := w.Predecessor; p != nil {
 		if p.Stream != st.ID() || p.RecordID != w.RecordID {
 			return AppendResult{}, fmt.Errorf("%w: predecessor is not a revision of this record", recordprims.ErrSchema)
-		}
-		obs, prev, err := readPredecessor(ctx, st, *p)
-		if err != nil {
-			return AppendResult{}, err
-		}
-		res.Predecessor = &obs
-		if err := CheckSuccessor(prev, w.Collection); err != nil {
-			return res, err
 		}
 		revision = p.Revision + 1
 		rec["supersedes"] = map[string]any{"revision": p.Revision, "digest": p.Digest}
@@ -193,6 +194,20 @@ func AppendCollection(ctx context.Context, st *recordprims.Stream, open StreamOp
 	}
 	res.expected = recordprims.Pin{Stream: st.ID(), RecordID: w.RecordID, Revision: revision, Digest: digest}
 
+	if testHookBeforeReads != nil {
+		testHookBeforeReads()
+	}
+	if p := w.Predecessor; p != nil {
+		obs, prev, err := readPredecessor(ctx, st, *p)
+		if err != nil {
+			return AppendResult{}, err
+		}
+		res.Predecessor = &obs
+		if err := CheckSuccessor(prev, w.Collection); err != nil {
+			return res, err
+		}
+	}
+
 	obs, err := verify(ctx, servedOpener(open), w.Collection, w.Bodies)
 	res.Observations = obs
 	if err != nil {
@@ -202,15 +217,18 @@ func AppendCollection(ctx context.Context, st *recordprims.Stream, open StreamOp
 		testHookBeforeAppend()
 	}
 
-	// An acceptance already recorded under the key was not made by this
-	// write after its observations, so it never binds them.
-	res.attemptedAt = time.Now().UTC().Truncate(time.Microsecond)
-	pre, err := st.Reconcile(w.IdempotencyKey, res.attemptedAt)
+	// The boundary: an acceptance at a journal position after this cut was
+	// made after every read above. Without a cut nothing is bound.
+	probe, err := st.ReadServed(ctx, res.expected, recordprims.ClosureMetadataOnly, nil)
 	if err != nil {
 		return res, err
 	}
-	res.clear = pre.Result != "found"
+	if probe.Cut != nil {
+		cut := *probe.Cut
+		res.boundary = &cut
+	}
 
+	res.attemptedAt = time.Now().UTC().Truncate(time.Microsecond)
 	appendFn := (*recordprims.Stream).Append
 	if testAppend != nil {
 		appendFn = testAppend
@@ -226,34 +244,36 @@ func AppendCollection(ctx context.Context, st *recordprims.Stream, open StreamOp
 }
 
 // bind sets Bound when the receipt accepts exactly the record this write
-// built and no earlier acceptance existed under the key.
+// built at a journal position after the boundary. The journal sequence is
+// the store's own order; the idempotency window and the clock play no part.
 func (r *AppendResult) bind() {
 	r.Bound = nil
-	if !r.clear || r.Receipt.Pin == nil || *r.Receipt.Pin != r.expected {
+	if r.boundary == nil || r.Receipt.Pin == nil || *r.Receipt.Pin != r.expected {
 		return
 	}
 	if r.Receipt.Outcome != recordprims.OutcomeAppended && r.Receipt.Outcome != recordprims.OutcomeRevised {
+		return
+	}
+	if r.Receipt.Seq <= *r.boundary {
 		return
 	}
 	pin := *r.Receipt.Pin
 	r.Bound = &pin
 }
 
-// Reconcile resolves a Pending result through st.Reconcile with the write's
-// idempotency key. When the store found an acceptance of exactly the record
-// the write built, and no acceptance existed under the key when the write was
-// attempted, the result takes that receipt and binds the observations to its
-// pin. When the store does not find the key, the result stays Pending: the
-// write may be retried with the same key, as a new write with new
+// Reconcile resolves a Pending result through Stream.Reconcile on the stream
+// handle the write was made on, with the write's idempotency key. When the
+// store finds a receipt under the key, the result takes it and Pending is
+// cleared; the observations are bound only when that receipt accepts exactly
+// the record the write built after the write's boundary (as for a direct
+// receipt). When the store does not find the key, the result stays Pending:
+// the write may be retried with the same key, as a new write with new
 // observations. A result that is not Pending is returned unchanged.
-func (r AppendResult) Reconcile(st *recordprims.Stream) (AppendResult, error) {
-	if !r.Pending {
+func (r AppendResult) Reconcile() (AppendResult, error) {
+	if !r.Pending || r.st == nil {
 		return r, nil
 	}
-	if st.ID() != r.stream {
-		return r, fmt.Errorf("%w: reconcile on another stream", recordprims.ErrSchema)
-	}
-	rc, err := st.Reconcile(r.key, r.attemptedAt)
+	rc, err := r.st.Reconcile(r.key, r.attemptedAt)
 	if err != nil {
 		return r, err
 	}
