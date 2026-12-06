@@ -7,6 +7,22 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ---
 
+## v0.1.4 - 2026-12-07
+
+Patch release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), with one fix
+to body reads in `Release` and `ReadServed` with `full_content`.
+
+- `Release` and `ReadServed` with `full_content`, in Go and Rust, decide holds,
+  retirement and selection before reading any body file, and read each
+  distinct body file once per call. Outcomes and frames are unchanged.
+- No API change; the contract pin is unchanged.
+- One signed tag, `v0.1.4`, is the common source for the Go module and the
+  `recordprims` `0.1.4` Rust crate.
+
+Details: [docs/releases/v0.1.4.md](docs/releases/v0.1.4.md).
+
+---
+
 ## v0.1.3 - 2026-12-02
 
 Patch release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), adding
@@ -66,17 +82,3 @@ Release or crates.io package), and the first GitHub Release to include the
   `recordprims` `0.1.2` Rust crate.
 
 Details: [docs/releases/v0.1.2.md](docs/releases/v0.1.2.md).
-
----
-
-## v0.1.1 - 2026-11-28
-
-Signed tag `v0.1.1` only; no GitHub Release or crates.io package was published
-for `0.1.1`. Superseded by `v0.1.2` with identical library code.
-
-- Added `Stream.ReadServed` / `Stream::read_served`, Go `ErrStoreInvalid`
-  stream-refusal parity (`Error::StoreInvalidAfterProgress` in Rust), the
-  `3leaps/crucible` `v0.2.14` contract pin, standalone `crates/recordprims`
-  packaging, and the digest-gated crates.io release tooling.
-
-Details: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
