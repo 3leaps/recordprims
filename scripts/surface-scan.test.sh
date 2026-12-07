@@ -15,7 +15,7 @@ if [[ -z "$bin" || ! -x "$bin" ]]; then
 fi
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-unset LIMENSAFE_CATALOG_PATH RECORDPRIMS_SURFACE_PR_TEXT RECORDPRIMS_SURFACE_SCAN_REQUIRED RECORDPRIMS_SURFACE_SCOPE RECORDPRIMS_SURFACE_BASE
+unset LIMENSAFE_CATALOG_PATH RECORDPRIMS_LIMENSAFE_CATALOG_PATH RECORDPRIMS_SURFACE_PR_TEXT RECORDPRIMS_SURFACE_SCAN_REQUIRED RECORDPRIMS_SURFACE_SCOPE RECORDPRIMS_SURFACE_BASE
 # Invented terms, split so this file never holds them whole.
 term="zq""lantern" canary="recp-test-canary-""7f3e19a2"
 printf '%s==>Codename\n%s==>RecordprimsCanary\n' "$term" "$canary" >"$scratch/terms.txt"
@@ -54,29 +54,34 @@ refused() {
 	if scan "$@"; then echo "error: accepted, expected: $reason" >&2; cat "$scratch/out" >&2; exit 1; fi
 	grep -q -- "$reason" "$scratch/out" || { echo "error: refused for another reason than '$reason'" >&2; cat "$scratch/out" >&2; exit 1; }
 }
-cat_ok=(LIMENSAFE_CATALOG_PATH="$scratch/catalog.yaml")
+cat_ok=(RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/catalog.yaml")
 
 passes "${cat_ok[@]}"
 grep -q '\[ok\] catalog blocks its canary' "$scratch/out"
 # Unset catalog: skip, unless required.
-passes env -u LIMENSAFE_CATALOG_PATH
+passes env -u RECORDPRIMS_LIMENSAFE_CATALOG_PATH
 grep -q '\[skip\] surface scan' "$scratch/out"
-refused 'LIMENSAFE_CATALOG_PATH is required' RECORDPRIMS_SURFACE_SCAN_REQUIRED=1
+refused 'RECORDPRIMS_LIMENSAFE_CATALOG_PATH is required' RECORDPRIMS_SURFACE_SCAN_REQUIRED=1
+# The unprefixed name is never used as the catalog.
+passes LIMENSAFE_CATALOG_PATH="$scratch/catalog.yaml"
+grep -q '\[skip\] surface scan' "$scratch/out"
+grep -q 'LIMENSAFE_CATALOG_PATH is ignored' "$scratch/out"
+refused 'RECORDPRIMS_LIMENSAFE_CATALOG_PATH is required' RECORDPRIMS_SURFACE_SCAN_REQUIRED=1 LIMENSAFE_CATALOG_PATH="$scratch/catalog.yaml"
 # Invalid catalog paths fail hard.
-refused 'set but empty' LIMENSAFE_CATALOG_PATH=
-refused 'must be an absolute path' LIMENSAFE_CATALOG_PATH=catalog.yaml
-refused 'does not name a readable file' LIMENSAFE_CATALOG_PATH="$scratch/absent.yaml"
+refused 'set but empty' RECORDPRIMS_LIMENSAFE_CATALOG_PATH=
+refused 'must be an absolute path' RECORDPRIMS_LIMENSAFE_CATALOG_PATH=catalog.yaml
+refused 'does not name a readable file' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/absent.yaml"
 cp "$scratch/catalog.yaml" "$repo/inside.yaml"
-refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$repo/inside.yaml"
+refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$repo/inside.yaml"
 ln -s "$repo" "$scratch/repo-link"
-refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$scratch/repo-link/inside.yaml"
+refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/repo-link/inside.yaml"
 ln -s "$repo/inside.yaml" "$scratch/outside-link.yaml"
-refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$scratch/outside-link.yaml"
+refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/outside-link.yaml"
 rm -f "$repo/inside.yaml"
 # A hard link to the catalog inside the repository (untracked) is refused.
 cp "$scratch/catalog.yaml" "$scratch/linked.yaml"
 ln "$scratch/linked.yaml" "$repo/linked-inside.yaml"
-refused 'hard link' LIMENSAFE_CATALOG_PATH="$scratch/linked.yaml"
+refused 'hard link' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/linked.yaml"
 rm -f "$repo/linked-inside.yaml"
 # The repository spelled in another letter case, where the volume ignores case,
 # including a catalog name with no letters to change (identity, not spelling).
@@ -84,8 +89,8 @@ cp "$scratch/catalog.yaml" "$repo/inside.yaml"
 cp "$scratch/catalog.yaml" "$repo/123"
 upper="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"
 if [[ -e "$upper/inside.yaml" ]]; then
-	refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$upper/inside.yaml"
-	refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$upper/123"
+	refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$upper/inside.yaml"
+	refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$upper/123"
 	case_checked=1
 fi
 rm -f "$repo/inside.yaml" "$repo/123"
@@ -93,21 +98,21 @@ rm -f "$repo/inside.yaml" "$repo/123"
 # refused: the path the maintainer names lies in the repository.
 cp "$scratch/catalog.yaml" "$scratch/outside.yaml"
 ln -s "$scratch/outside.yaml" "$repo/link-to-outside.yaml"
-refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$repo/link-to-outside.yaml"
+refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$repo/link-to-outside.yaml"
 rm -f "$repo/link-to-outside.yaml"
 # A ".." route back into the repository is refused.
 mkdir -p "$repo/sub"
 cp "$scratch/catalog.yaml" "$repo/inside.yaml"
-refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$repo/sub/../inside.yaml"
+refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$repo/sub/../inside.yaml"
 rm -rf "$repo/sub" "$repo/inside.yaml"
 git -C "$repo" worktree add -q --detach "$scratch/wt" HEAD
 cp "$scratch/catalog.yaml" "$scratch/wt/inside.yaml"
-refused 'outside this repository' LIMENSAFE_CATALOG_PATH="$scratch/wt/inside.yaml"
+refused 'outside this repository' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/wt/inside.yaml"
 git -C "$repo" worktree remove --force "$scratch/wt"
 # The catalog must be the right one and block its own canary.
-refused 'no usable canary' LIMENSAFE_CATALOG_PATH="$scratch/nocanary.yaml"
-refused 'no entity besides RecordprimsCanary' LIMENSAFE_CATALOG_PATH="$scratch/onlycanary.yaml"
-refused 'did not load' LIMENSAFE_CATALOG_PATH="$scratch/otherid.yaml"
+refused 'no usable canary' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/nocanary.yaml"
+refused 'no entity besides RecordprimsCanary' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/onlycanary.yaml"
+refused 'did not load' RECORDPRIMS_LIMENSAFE_CATALOG_PATH="$scratch/otherid.yaml"
 # Scanner errors fail closed and say so, on stderr that is never hidden.
 printf '#!/bin/sh\necho boom >&2\nexit 7\n' >"$scratch/broken"
 chmod +x "$scratch/broken"

@@ -6,6 +6,8 @@
 # Source this file; it sets fixture_* variables and helpers.
 
 fixture_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/release-test-env.sh
+source "$fixture_root/scripts/release-test-env.sh"
 umask 022
 fixture_dir="$(cd "$(mktemp -d)" && pwd -P)"
 fixture_cleanup() {

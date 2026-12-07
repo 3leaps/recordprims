@@ -9,11 +9,12 @@
 # name. Before trusting the catalog, it must block its own canary (the alias
 # of its RecordprimsCanary entity, read from the catalog at run time).
 #
-#   LIMENSAFE_CATALOG_PATH       the catalog (catalog_id recordprims-release); an
-#                                absolute path to a regular file outside this
+#   RECORDPRIMS_LIMENSAFE_CATALOG_PATH  the catalog (catalog_id recordprims-release);
+#                                an absolute path to a regular file outside this
 #                                repository and any worktree of it. Unset: warn
 #                                and skip, unless RECORDPRIMS_SURFACE_SCAN_REQUIRED=1.
 #                                Set but empty, relative, missing or inside: fail.
+#                                The unprefixed LIMENSAFE_CATALOG_PATH is ignored.
 #   RECORDPRIMS_LIMENSAFE_BIN     optional absolute path to limensafe.
 #   RECORDPRIMS_SURFACE_BASE      base for the commit-message scan (default
 #                                origin/main); scope=release scans all of HEAD.
@@ -34,15 +35,17 @@ die() {
 	exit 1
 }
 
-if [[ -z "${LIMENSAFE_CATALOG_PATH+set}" ]]; then
-	[[ "${RECORDPRIMS_SURFACE_SCAN_REQUIRED:-0}" != 1 ]] || die 'LIMENSAFE_CATALOG_PATH is required for this gate'
-	echo '[skip] surface scan: LIMENSAFE_CATALOG_PATH is not set'
+if [[ -z "${RECORDPRIMS_LIMENSAFE_CATALOG_PATH+set}" ]]; then
+	[[ -z "${LIMENSAFE_CATALOG_PATH:-}" ]] ||
+		echo '[note] LIMENSAFE_CATALOG_PATH is ignored; set RECORDPRIMS_LIMENSAFE_CATALOG_PATH' >&3
+	[[ "${RECORDPRIMS_SURFACE_SCAN_REQUIRED:-0}" != 1 ]] || die 'RECORDPRIMS_LIMENSAFE_CATALOG_PATH is required for this gate'
+	echo '[skip] surface scan: RECORDPRIMS_LIMENSAFE_CATALOG_PATH is not set'
 	exit 0
 fi
-catalog="$LIMENSAFE_CATALOG_PATH"
-[[ -n "$catalog" ]] || die 'LIMENSAFE_CATALOG_PATH is set but empty'
-[[ "$catalog" == /* ]] || die 'LIMENSAFE_CATALOG_PATH must be an absolute path'
-[[ -f "$catalog" && -r "$catalog" ]] || die 'LIMENSAFE_CATALOG_PATH does not name a readable file'
+catalog="$RECORDPRIMS_LIMENSAFE_CATALOG_PATH"
+[[ -n "$catalog" ]] || die 'RECORDPRIMS_LIMENSAFE_CATALOG_PATH is set but empty'
+[[ "$catalog" == /* ]] || die 'RECORDPRIMS_LIMENSAFE_CATALOG_PATH must be an absolute path'
+[[ -f "$catalog" && -r "$catalog" ]] || die 'RECORDPRIMS_LIMENSAFE_CATALOG_PATH does not name a readable file'
 # The catalog must be outside this repository and every worktree of it, by
 # path (as given and resolved, letter case folded on a case-insensitive
 # volume) and by file identity (no hard link to it under any of them).
