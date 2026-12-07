@@ -609,8 +609,49 @@ impl StoreInner {
         h: &str,
         want_length: i64,
     ) -> Result<BodyState, Error> {
-        let (local_n, has_local) = self.read_incarnation(h)?;
         let (present, intact) = self.body_file_present(h, want_length)?;
+        self.body_state_of(desig, h, want_length, present, intact)
+    }
+
+    /// Reads the body file once and evaluates its state from that read. The
+    /// bytes are returned only when the body is available.
+    pub(crate) fn load_body(
+        &self,
+        desig: &DesignatedJournal,
+        h: &str,
+        want_length: i64,
+    ) -> Result<(BodyState, Option<Vec<u8>>), Error> {
+        let (present, intact, data) = match self.root.open_verified(&body_file(h), self.fso) {
+            Err(e) if e.is_not_found() => (false, false, None),
+            Err(e) => return Err(e.into_store_error("open", false)),
+            Ok((_, size)) if (size as i64) != want_length => (true, false, None),
+            Ok((mut f, size)) => {
+                let mut data = Vec::with_capacity(size as usize);
+                let read = (&mut f).take(size + 1).read_to_end(&mut data);
+                self.note_body_read(data.len());
+                read.map_err(|e| Error::io("read", &e, false))?;
+                let intact = data.len() as u64 == size && hex_encode(&Sha256::digest(&data)) == h;
+                (true, intact, Some(data))
+            }
+        };
+        let st = self.body_state_of(desig, h, want_length, present, intact)?;
+        if st.kind != BodyStateKind::Available {
+            return Ok((st, None));
+        }
+        Ok((st, data))
+    }
+
+    /// Evaluates the state of (digest, length) given whether the body file is
+    /// present and intact.
+    fn body_state_of(
+        &self,
+        desig: &DesignatedJournal,
+        h: &str,
+        want_length: i64,
+        present: bool,
+        intact: bool,
+    ) -> Result<BodyState, Error> {
+        let (local_n, has_local) = self.read_incarnation(h)?;
         let key = BodyKey {
             digest: format!("sha256:{h}"),
             length: want_length,
@@ -791,6 +832,7 @@ impl StoreInner {
                 break;
             }
             copied += n as u64;
+            self.note_body_read(n);
             if copied > size {
                 return Ok((true, false));
             }

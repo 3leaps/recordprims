@@ -265,11 +265,66 @@ func (s *Store) bodyState(h string, length int64) (bodyState, error) {
 }
 
 func (s *Store) evalBodyState(desig *designatedJournal, h string, length int64) (bodyState, error) {
-	localN, hasLocal, err := s.readIncarnation(h)
+	present, intact, err := s.bodyFilePresent(h, length)
 	if err != nil {
 		return bodyState{}, err
 	}
-	present, intact, err := s.bodyFilePresent(h, length)
+	return s.bodyStateOf(desig, h, length, present, intact)
+}
+
+// loadBody reads the body file once, at most length+1 bytes, and evaluates
+// its state from that read. It returns the bytes only when the body is
+// available.
+func (s *Store) loadBody(desig *designatedJournal, h string, length int64) (bodyState, []byte, error) {
+	f, err := s.root.OpenRead(bodyFile(h), s.fso)
+	present := err == nil
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	if err != nil {
+		return bodyState{}, nil, ioErr("open", err, false)
+	}
+	var data []byte
+	intact := false
+	if present {
+		cr := &countingReader{r: io.LimitReader(f, length+1)}
+		data, err = io.ReadAll(cr)
+		f.Close()
+		s.noteBodyRead(h, cr.n)
+		if err != nil {
+			return bodyState{}, nil, ioErr("read", err, false)
+		}
+		sum := sha256.Sum256(data)
+		intact = int64(len(data)) == length && hex.EncodeToString(sum[:]) == h
+	}
+	st, err := s.bodyStateOf(desig, h, length, present, intact)
+	if err != nil || st.kind != stateAvailable {
+		return st, nil, err
+	}
+	return st, data, nil
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (s *Store) noteBodyRead(h string, n int64) {
+	if s.bodyRead != nil {
+		s.bodyRead(h, n)
+	}
+}
+
+// bodyStateOf evaluates the state of (digest, length) given whether the body
+// file is present and intact.
+func (s *Store) bodyStateOf(desig *designatedJournal, h string, length int64, present, intact bool) (bodyState, error) {
+	localN, hasLocal, err := s.readIncarnation(h)
 	if err != nil {
 		return bodyState{}, err
 	}
@@ -324,6 +379,7 @@ func (s *Store) bodyFilePresent(h string, length int64) (present, intact bool, e
 	defer f.Close()
 	sum := sha256.New()
 	got, err := io.Copy(sum, f)
+	s.noteBodyRead(h, got)
 	if err != nil {
 		return false, false, ioErr("read", err, false)
 	}
