@@ -106,7 +106,7 @@ fn match_admitted_pattern(pat: &str, s: &str) -> bool {
     let b = s.as_bytes();
     match pat {
         r"^(?:[0-9a-f]{2})*$" => {
-            b.len() % 2 == 0 && b.iter().all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            b.len().is_multiple_of(2) && b.iter().all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
         }
         r"^([^Tt]*|[^Tt]*[Tt][^:]*(:[^:]*)?|[^Tt]*[Tt][^:]*:[^:]*:[0-5][0-9].*)$" => {
             let Some(t_idx) = b.iter().position(|&c| c == b'T' || c == b't') else {
