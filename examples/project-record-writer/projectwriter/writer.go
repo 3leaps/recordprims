@@ -86,9 +86,9 @@ type Options struct {
 	Clock recordprims.Clock
 	// LockTimeout bounds the wait for another process's store lock.
 	LockTimeout time.Duration
-	// AllowTmpfs and AllowOverlay admit those filesystems (test and CI hosts).
-	AllowTmpfs   bool
-	AllowOverlay bool
+	// FS configures store root filesystem admission (tmpfs and overlay on
+	// test and CI hosts).
+	FS recordprims.FSOptions
 }
 
 // Writer records and reads entries for one project.
@@ -119,7 +119,7 @@ func Init(projectPath string, opts Options) error {
 		return err
 	}
 	if err := recordprims.Init(dir, recordprims.InitOptions{
-		IdempotencyWindow: p.window, Clock: opts.Clock, AllowTmpfs: opts.AllowTmpfs, AllowOverlay: opts.AllowOverlay,
+		IdempotencyWindow: p.window, Clock: opts.Clock, FS: opts.FS,
 	}); err != nil {
 		return err
 	}
@@ -142,7 +142,7 @@ func Open(projectPath string, opts Options) (*Writer, error) {
 		return nil, err
 	}
 	st, err := recordprims.Open(p.StoreDir(), recordprims.OpenOptions{
-		Clock: opts.Clock, LockTimeout: opts.LockTimeout, AllowTmpfs: opts.AllowTmpfs, AllowOverlay: opts.AllowOverlay,
+		Clock: opts.Clock, LockTimeout: opts.LockTimeout, FS: opts.FS,
 	})
 	if err != nil {
 		return nil, err
