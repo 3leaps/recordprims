@@ -38,7 +38,7 @@ maintainer's machine. CI holds no signing, release or registry authority.
   export RECORDPRIMS_GPG_HOMEDIR=/path/outside/the/repository
   export RECORDPRIMS_GPG_SIGNING_FINGERPRINT='<primary>'   # approved primary, from a trusted channel
   export RECORDPRIMS_RELEASE_ANCHOR_FILE=/path/outside/the/repository/anchor
-  export LIMENSAFE_CATALOG_PATH=/path/outside/the/repository/catalog
+  export RECORDPRIMS_LIMENSAFE_CATALOG_PATH=/path/outside/the/repository/catalog
   ```
 
   `RECORDPRIMS_TAG_MESSAGE_DIR` must resolve outside the repository to a
@@ -161,21 +161,35 @@ After the anchor is recorded, in the same ceremony shell
 reads the tag object and commit from the anchor. `release-download`,
 `release-sign`, `release-create-draft`, `release-publish`,
 `release-recover-draft` and `release-verify-published` also re-verify the
-published tag against it, so they need network access. `release-notes`,
-`release-checksums` and `release-verify` are local: they read the anchored
-commit's blobs and the staged files, and can run offline. Assets stage in
+published tag against it, so they need network access (as does
+`release-find-run`, which only reads workflow runs). `release-notes`,
+`release-checksums`, `release-verify-checksums` and `release-verify` are
+local: they read the anchored commit's blobs and the staged files, and can
+run offline. Assets stage in
 `RECORDPRIMS_RELEASE_DIR` (default `dist/release/vX.Y.Z` in this checkout).
 
 - [ ] The `Release` workflow run for the tag is green.
-- [ ] `make release-download`: the source archive from that one run, whose
-  release identity must be the anchor and whose archive must hold exactly the
-  anchored commit. Pin a run with `RECORDPRIMS_RELEASE_RUN_ID` if needed. A tag
+- [ ] `make release-find-run`: prints `export RECORDPRIMS_RELEASE_RUN_ID=<id>`
+  and `export RECORDPRIMS_RELEASE_RUN_ATTEMPT=<attempt>` for the one
+  successful `Release` (`release.yml`) push run at the anchored tag and
+  commit; it ignores any run id or attempt already set. Export both, or unset
+  both to let each step find the run itself. A run id left from an earlier
+  release is refused by `release-download` and `release-crates-fetch`, which
+  name the tag and commit the pinned run belongs to.
+- [ ] `make release-download`: the source archive from that one run
+  (`RECORDPRIMS_RELEASE_RUN_ID` when set; the run's current attempt must equal
+  `RECORDPRIMS_RELEASE_RUN_ATTEMPT` when set), whose release identity must be
+  the anchor and whose archive must hold exactly the anchored commit. A tag
   whose commit has no `release.yml` (v0.1.0) is built locally instead with
   `RECORDPRIMS_RELEASE_BACKFILL=1`, which is refused for any other tag.
 - [ ] `make release-notes`: LICENSE files, NOTICE, the public keys and
   fingerprints, and the page body (`docs/releases/vX.Y.Z.md`), from the
   tagged commit.
 - [ ] `make release-checksums`, then inspect `SHA256SUMS` and `SHA512SUMS`.
+- [ ] `make release-verify-checksums`: both manifests list exactly the staged
+  release files, once each and in order, every listed file is present and
+  matches (checked with `sha256sum`/`sha512sum` or `shasum`), and no other
+  file is staged beside the manifests, their signatures and the page body.
 - [ ] `make release-sign` with `RECORDPRIMS_MINISIGN_KEY`,
   `RECORDPRIMS_PGP_KEY_ID` and `RECORDPRIMS_GPG_HOMEDIR` (`minisign` prompts
   `Password:` twice — once for `SHA256SUMS` and once for `SHA512SUMS` — to
@@ -240,8 +254,12 @@ version `X.Y.Z` and that exact archive checksum.
   numeric GitHub Actions artifact id from the successful `Release` run at the
   anchored commit, verifies the artifact zip digest, `release.yml` workflow
   digest, tag object, commit, run, attempt and archive SHA-256, and records the
-  artifact binding in `dist/crates/recordprims.artifact.json` (pin with
-  `RECORDPRIMS_CRATE_RUN_ID` if needed).
+  artifact binding in `dist/crates/recordprims.artifact.json`. It uses the
+  same run as `release-download`: `RECORDPRIMS_RELEASE_RUN_ID` and
+  `RECORDPRIMS_RELEASE_RUN_ATTEMPT` from `make release-find-run` when set
+  (`RECORDPRIMS_CRATE_RUN_ID` is still accepted and must name the same run
+  when both are set), else the one successful run it finds. A pinned run for
+  another tag or commit, or at another attempt, is refused.
 - [ ] `make release-crate-dry-run`: packages `recordprims` locally without
   compiling (`cargo package --no-verify --locked`), verifies `.cargo_vcs_info.json`
   and confirms the archive SHA-256 equals the CI-verified archive; nothing is

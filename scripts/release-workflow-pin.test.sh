@@ -5,6 +5,8 @@
 # refused, and the ceremony reads the committed tree, not the working tree.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
+# shellcheck source=scripts/release-test-env.sh
+source "$root/scripts/release-test-env.sh"
 py="${PYTHON:-python3}"
 "$py" -c 'import yaml' 2>/dev/null || {
 	echo 'error: the workflow pin test needs PyYAML' >&2

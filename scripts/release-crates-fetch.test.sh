@@ -7,6 +7,8 @@
 # shellcheck disable=SC2016
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
+# shellcheck source=scripts/release-test-env.sh
+source "$root/scripts/release-test-env.sh"
 PYTHON_BIN="${PYTHON:-python3}"
 export PYTHON="$PYTHON_BIN" PYTHONDONTWRITEBYTECODE=1
 scratch="$(mktemp -d)"
@@ -99,6 +101,10 @@ case "$1 $2" in
 		printf '{"run_attempt":2,"status":"completed","conclusion":"success","event":"%s","head_sha":"%s","head_branch":"%s","path":".github/workflows/%s"}\n' \
 			"${RUN_EVENT:-push}" "${RUN_SHA:-$FIXTURE_COMMIT}" "${RUN_BRANCH:-v1.2.3}" "${RUN_PATH:-${RUN_WORKFLOW:-release.yml}}"
 	fi ;;
+'api repos/3leaps/recordprims/actions/runs/9')
+	printf '{"run_attempt":1,"status":"completed","conclusion":"failure","event":"push","head_sha":"%s","head_branch":"v1.2.3","path":".github/workflows/release.yml"}\n' "$FIXTURE_COMMIT" ;;
+'api repos/3leaps/recordprims/actions/runs/47')
+	printf '{"run_attempt":1,"status":"completed","conclusion":"success","event":"push","head_sha":"%s","head_branch":"v1.2.2","path":".github/workflows/release.yml"}\n' 2222222222222222222222222222222222222222 ;;
 'api repos/3leaps/recordprims/actions/runs/7/artifacts?per_page=100')
 	if [[ "${NO_ARTIFACTS:-0}" != 0 ]]; then
 		printf '{"total_count":0,"artifacts":[]}\n'
@@ -160,6 +166,24 @@ refused 'is not a published crate' CRATE=recordprims-cli
 refused 'is not a published crate' CRATE=--bad-flag
 refused 'select an exact successful run' MULTIPLE=1
 refused 'is not a successful release.yml run' MULTIPLE=1 RECORDPRIMS_CRATE_RUN_ID=9
+refused 'is not a successful release.yml run' MULTIPLE=1 RECORDPRIMS_RELEASE_RUN_ID=9
+# A pinned run from another release names its tag and the way out.
+refused 'run 47 belongs to v1.2.2 at 2222222222222222222222222222222222222222' RECORDPRIMS_RELEASE_RUN_ID=47
+grep -q 'unset RECORDPRIMS_RELEASE_RUN_ID' "$scratch/output"
+grep -q 'make release-find-run' "$scratch/output"
+refused 'run 47 belongs to v1.2.2' RECORDPRIMS_CRATE_RUN_ID=47
+refused 'name different runs' RECORDPRIMS_CRATE_RUN_ID=7 RECORDPRIMS_RELEASE_RUN_ID=47
+# The attempt, when given, must be the run's current attempt.
+refused 'is at attempt 2, not RECORDPRIMS_RELEASE_RUN_ATTEMPT=1' RECORDPRIMS_RELEASE_RUN_ID=7 RECORDPRIMS_RELEASE_RUN_ATTEMPT=1
+refused 'is at attempt 2, not RECORDPRIMS_RELEASE_RUN_ATTEMPT=1' RECORDPRIMS_CRATE_RUN_ID=7 RECORDPRIMS_RELEASE_RUN_ATTEMPT=1
+refused 'needs RECORDPRIMS_RELEASE_RUN_ID' RECORDPRIMS_RELEASE_RUN_ATTEMPT=2
+refused 'must be a positive integer' RECORDPRIMS_RELEASE_RUN_ID=7 RECORDPRIMS_RELEASE_RUN_ATTEMPT=x
+rm -rf "$scratch/records"
+env MULTIPLE=1 RECORDPRIMS_RELEASE_RUN_ID=7 RECORDPRIMS_RELEASE_RUN_ATTEMPT=2 \
+	./scripts/release-crates-fetch.sh v1.2.3 recordprims "$scratch/records" >/dev/null
+rm -rf "$scratch/records"
+env RECORDPRIMS_CRATE_RUN_ID=7 RECORDPRIMS_RELEASE_RUN_ID=7 \
+	./scripts/release-crates-fetch.sh v1.2.3 recordprims "$scratch/records" >/dev/null
 refused 'workflow identity mismatch' RUN_SHA=0000000000000000000000000000000000000000
 refused 'workflow identity mismatch' RUN_BRANCH=main
 refused 'workflow identity mismatch' RUN_PATH=ci.yml

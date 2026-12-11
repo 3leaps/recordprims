@@ -3,6 +3,8 @@
 # Synthetic controls for the published-tag gate; all keys and remotes are temporary.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
+# shellcheck source=scripts/release-test-env.sh
+source "$root/scripts/release-test-env.sh"
 scratch="$(mktemp -d)"
 cleanup() {
     local home

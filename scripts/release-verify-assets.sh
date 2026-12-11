@@ -59,10 +59,7 @@ cmp -s "$scratch/got.tar" "$scratch/expected.tar" || assets_die "$source_name do
 # Manifests: exactly the summed files, in order, with matching digests.
 for algo in sha256 sha512; do
 	sums="SHA${algo#sha}SUMS"
-	: >"$scratch/manifest"
-	while read -r name; do
-		printf '%s  %s\n' "$(release_hash "$algo" "$dir/$name")" "$name" >>"$scratch/manifest"
-	done < <(release_summed)
+	release_manifest "$algo" "$dir" >"$scratch/manifest"
 	cmp -s "$scratch/manifest" "$dir/$sums" || assets_die "$sums does not match the staged files"
 done
 

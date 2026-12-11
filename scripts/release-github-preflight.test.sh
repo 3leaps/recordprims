@@ -3,6 +3,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
+# shellcheck source=scripts/release-test-env.sh
+source "$root/scripts/release-test-env.sh"
 script="$root/scripts/release-github-preflight.sh"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT

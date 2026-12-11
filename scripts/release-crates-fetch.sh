@@ -5,6 +5,11 @@
 # release.yml run at the anchored commit into the records directory.
 #
 # Usage: release-crates-fetch.sh TAG CRATE [RECORDS_DIR]
+#
+# The run is RECORDPRIMS_RELEASE_RUN_ID when set (RECORDPRIMS_CRATE_RUN_ID is
+# also accepted; when both are set they must name the same run), else the one
+# successful run found. RECORDPRIMS_RELEASE_RUN_ATTEMPT, when set, must equal
+# the run's current attempt. make release-find-run prints both values.
 set -euo pipefail
 die() {
 	echo "error: $*" >&2
@@ -52,20 +57,36 @@ workflow_sha256="$(git show "$commit:.github/workflows/$workflow" | "$PYTHON_BIN
 runs="$(release_gh run list --repo "$assets_repo" --workflow "$workflow" --branch "$tag" --limit 100 \
 	--json databaseId,headSha,conclusion,event \
 	--jq "[.[] | select(.headSha == \"$commit\" and .conclusion == \"success\" and .event == \"$event\") | .databaseId]")"
-run="${RECORDPRIMS_CRATE_RUN_ID:-}"
+crate_run="${RECORDPRIMS_CRATE_RUN_ID:-}"
+release_run="${RECORDPRIMS_RELEASE_RUN_ID:-}"
+want_attempt="${RECORDPRIMS_RELEASE_RUN_ATTEMPT:-}"
+[[ -z "$crate_run" || -z "$release_run" || "$crate_run" == "$release_run" ]] ||
+	die 'RECORDPRIMS_CRATE_RUN_ID and RECORDPRIMS_RELEASE_RUN_ID name different runs'
+run="${crate_run:-$release_run}"
+[[ -z "$want_attempt" || "$want_attempt" =~ ^[1-9][0-9]*$ ]] ||
+	die 'RECORDPRIMS_RELEASE_RUN_ATTEMPT must be a positive integer'
 if [[ -n "$run" ]]; then
 	[[ "$run" =~ ^[1-9][0-9]*$ ]] || die 'invalid selected run'
+	release_gh api "repos/$assets_repo/actions/runs/$run" >"$scratch/run.json" ||
+		die "release workflow run $run is unavailable"
+	run_branch="$(jq -r '.head_branch // ""' "$scratch/run.json")"
+	run_sha="$(jq -r '.head_sha // ""' "$scratch/run.json")"
+	[[ "$run_branch" == "$tag" && "$run_sha" == "$commit" ]] ||
+		die "run $run belongs to ${run_branch:-an unknown ref} at ${run_sha:-an unknown commit}, not $tag at $commit; unset RECORDPRIMS_RELEASE_RUN_ID (and RECORDPRIMS_CRATE_RUN_ID, RECORDPRIMS_RELEASE_RUN_ATTEMPT) or run make release-find-run"
 	jq -e --argjson run "$run" 'index($run) != null' <<<"$runs" >/dev/null ||
 		die "selected run is not a successful $workflow run for this tag and commit"
 else
+	[[ -z "$want_attempt" ]] || die 'RECORDPRIMS_RELEASE_RUN_ATTEMPT needs RECORDPRIMS_RELEASE_RUN_ID'
 	[[ "$(jq length <<<"$runs")" == 1 ]] ||
-		die 'select an exact successful run with RECORDPRIMS_CRATE_RUN_ID'
+		die 'select an exact successful run with RECORDPRIMS_RELEASE_RUN_ID (make release-find-run)'
 	run="$(jq -r '.[0]' <<<"$runs")"
+	release_gh api "repos/$assets_repo/actions/runs/$run" >"$scratch/run.json" ||
+		die "release workflow run $run is unavailable"
 fi
-
-release_gh api "repos/$assets_repo/actions/runs/$run" >"$scratch/run.json"
 attempt="$(jq -r .run_attempt "$scratch/run.json")"
 [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || die 'invalid run attempt'
+[[ -z "$want_attempt" || "$attempt" == "$want_attempt" ]] ||
+	die "run $run is at attempt $attempt, not RECORDPRIMS_RELEASE_RUN_ATTEMPT=$want_attempt; run make release-find-run"
 jq -e --arg commit "$commit" --arg tag "$tag" --arg event "$event" --arg path ".github/workflows/$workflow" \
 	'.status == "completed" and .conclusion == "success" and .event == $event and .head_sha == $commit and .head_branch == $tag and .path == $path' \
 	"$scratch/run.json" >/dev/null || die 'workflow identity mismatch'

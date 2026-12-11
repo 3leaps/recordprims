@@ -8,6 +8,8 @@
 # even when the object is local, and must agree with the API answer.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
+# shellcheck source=scripts/release-test-env.sh
+source "$root/scripts/release-test-env.sh"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 git init -q --bare -b main "$scratch/remote.git"

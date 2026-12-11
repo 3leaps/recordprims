@@ -21,7 +21,7 @@ endif
         surface-tests prepush pr-final workflow-pin release-tooling-test checklist-targets doctor doctor-test \
         release-ceremony-test release-export-pin release-validate-pin release-insert-anchors \
         release-github-preflight release-preflight release-prepare-tag-message release-tag release-push-tag release-verify-tag \
-        release-verify-remote-tag release-record-anchor release-download release-notes release-checksums \
+        release-verify-remote-tag release-record-anchor release-find-run release-download release-notes release-checksums release-verify-checksums \
         release-sign release-verify release-create-draft release-publish release-recover-draft release-verify-published \
         release-clean release-crates-clean release-crates-fetch release-crate-dry-run release-crate-publish release-crate-verify-published \
         license-check license-check-test version version-check version-sync version-set version-patch \
@@ -67,8 +67,8 @@ pr-final: check byte-exact ## Before opening or updating a PR: check plus the re
 	@echo "[ok] pr-final"
 
 # The public-surface scan uses limensafe with a maintainer catalog named by
-# LIMENSAFE_CATALOG_PATH, outside this repository. It never runs in CI.
-surface-scan: ## Public-surface scan (tree, commit messages, PR text, branch) when LIMENSAFE_CATALOG_PATH is set
+# RECORDPRIMS_LIMENSAFE_CATALOG_PATH, outside this repository. It never runs in CI.
+surface-scan: ## Public-surface scan (tree, commit messages, PR text, branch) when RECORDPRIMS_LIMENSAFE_CATALOG_PATH is set
 	@PYTHON=$(PYTHON) scripts/surface-scan.sh
 
 # Vocabulary-free shapes only (local paths, keys, tokens, commit markers); runs
@@ -198,9 +198,17 @@ release-record-anchor: ## Record the approved tag object and commit (no overwrit
 # Release page (after release-record-anchor). Every step reads the tag object
 # and commit from RECORDPRIMS_RELEASE_ANCHOR_FILE. Assets stage in
 # RECORDPRIMS_RELEASE_DIR (default dist/release/<tag> in this checkout).
+# release-download and release-crates-fetch use the one successful Release run
+# for the anchored tag and commit; RECORDPRIMS_RELEASE_RUN_ID (and
+# RECORDPRIMS_RELEASE_RUN_ATTEMPT) pin it, and release-find-run prints both.
+# A pinned run for another tag or commit, or at another attempt, is refused.
 RELEASE_DIR = $(abspath $(or $(RECORDPRIMS_RELEASE_DIR),dist/release/$(RECORDPRIMS_RELEASE_TAG)))
 
-release-download: ## Fetch and check the CI source archive for the anchored tag (RECORDPRIMS_RELEASE_BACKFILL=1 for a tag without release.yml)
+release-find-run: ## Print RECORDPRIMS_RELEASE_RUN_ID and RECORDPRIMS_RELEASE_RUN_ATTEMPT exports for the anchored tag's Release run
+	$(REQUIRE_RELEASE_TAG)
+	@scripts/release-find-run.sh
+
+release-download: ## Fetch and check the CI source archive for the anchored tag (RECORDPRIMS_RELEASE_RUN_ID/_ATTEMPT; RECORDPRIMS_RELEASE_BACKFILL=1 for a tag without release.yml)
 	$(REQUIRE_RELEASE_TAG)
 	scripts/release-stage.sh download "$(RELEASE_DIR)"
 
@@ -211,6 +219,10 @@ release-notes: ## Stage the public files and the page body from the tagged commi
 release-checksums: ## Write SHA256SUMS and SHA512SUMS over the staged files
 	$(REQUIRE_RELEASE_TAG)
 	scripts/release-stage.sh checksums "$(RELEASE_DIR)"
+
+release-verify-checksums: ## Verify SHA256SUMS and SHA512SUMS against the staged files (no missing, extra or mismatched file)
+	$(REQUIRE_RELEASE_TAG)
+	scripts/release-verify-checksums.sh "$(RELEASE_DIR)"
 
 release-sign: ## Sign both manifests (minisign and the OpenPGP subkey), then verify
 	$(REQUIRE_RELEASE_TAG)
@@ -249,7 +261,7 @@ release-clean: release-crates-clean ## Remove staged release and crate artifacts
 	@test ! -L dist && test ! -L dist/release || { echo "error: dist/release may not be a symlink" >&2; exit 1; }
 	rm -rf dist/release
 
-release-crates-fetch: ## Fetch the CI-verified crate archive and identity record for the anchored tag
+release-crates-fetch: ## Fetch the CI-verified crate archive and identity record for the anchored tag (RECORDPRIMS_RELEASE_RUN_ID/_ATTEMPT)
 	$(REQUIRE_RELEASE_TAG)
 	scripts/release-crates-fetch.sh "$(RECORDPRIMS_RELEASE_TAG)" recordprims "$(DIST_CRATES)"
 

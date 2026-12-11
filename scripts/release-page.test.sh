@@ -19,7 +19,7 @@ minisign -G -W -p "$fixture_dir/minisign.pub" -s "$fixture_dir/minisign.key" >/d
 minisign -G -W -p "$fixture_dir/other.pub" -s "$fixture_dir/other.key" >/dev/null 2>&1
 
 fixture_repo "$repo" 0.1.0
-for script in release-assets.sh release-stage.sh release-sign.sh release-verify-assets.sh release-page.sh; do
+for script in release-assets.sh release-run.sh release-find-run.sh release-stage.sh release-sign.sh release-verify-assets.sh release-verify-checksums.sh release-page.sh; do
 	cp "$fixture_root/scripts/$script" "$repo/scripts/"
 done
 cat >"$repo/scripts/release-verify-published-tag.sh" <<'SH'
@@ -94,6 +94,71 @@ stage v0.1.0 checksums "$dist" >/dev/null
 expect_fail_with 'already exists' stage v0.1.0 checksums "$dist"
 grep -q '  recordprims-0.1.0-src.tar.gz$' "$dist/SHA256SUMS"
 [[ "$(wc -l <"$dist/SHA512SUMS")" -eq 7 ]]
+
+# release-verify-checksums: both manifests list exactly the staged files, each
+# present and matching; nothing else is staged beside them.
+checksums() { run v0.1.0 ./scripts/release-verify-checksums.sh "$dist"; }
+checksums >/dev/null
+run v0.1.0 ./scripts/release-verify-checksums.sh "$dist/" >/dev/null
+run v0.1.0 ./scripts/release-verify-checksums.sh "$dist//" >/dev/null
+if command -v shasum >/dev/null 2>&1; then
+	mkdir -p "$fixture_dir/shabin"
+	for bits in 256 512; do
+		printf '#!/bin/sh\nexec shasum -a %s "$@"\n' "$bits" >"$fixture_dir/shabin/sha${bits}sum"
+		chmod +x "$fixture_dir/shabin/sha${bits}sum"
+	done
+	PATH="$fixture_dir/shabin:$PATH" checksums >/dev/null
+	printf 'x' >>"$dist/NOTICE"
+	PATH="$fixture_dir/shabin:$PATH" expect_fail_with 'SHA256SUMS does not match the files' checksums
+	printf 'notice\n' >"$dist/NOTICE"
+fi
+manifest_case() {
+	local sums="$1" pattern="$2" edit="$3"
+	cp "$dist/$sums" "$fixture_dir/saved"
+	"$edit" "$dist/$sums"
+	expect_fail_with "$pattern" checksums
+	cp "$fixture_dir/saved" "$dist/$sums"
+}
+drop_notice() { grep -v '  NOTICE$' "$fixture_dir/saved" >"$1"; }
+dup_notice() { grep '  NOTICE$' "$fixture_dir/saved" | cat "$fixture_dir/saved" - >"$1"; }
+extra_line() { grep '  NOTICE$' "$fixture_dir/saved" | sed 's/NOTICE$/EXTRA/' | cat "$fixture_dir/saved" - >"$1"; }
+bad_line() { printf 'nothex  NOTICE\n' | cat "$fixture_dir/saved" - >"$1"; }
+flip_digest() { awk 'NR == 1 { c = substr($0, 1, 1); $0 = (c == "0" ? "1" : "0") substr($0, 2) } { print }' "$fixture_dir/saved" >"$1"; }
+reorder() { head -n 1 "$fixture_dir/saved" | cat <(tail -n +2 "$fixture_dir/saved") - >"$1"; }
+manifest_case SHA256SUMS 'NOTICE is not listed in SHA256SUMS' drop_notice
+manifest_case SHA512SUMS 'lists NOTICE more than once' dup_notice
+manifest_case SHA256SUMS 'lists EXTRA, which is not a release file' extra_line
+manifest_case SHA512SUMS 'SHA512SUMS has a malformed line' bad_line
+manifest_case SHA256SUMS 'SHA256SUMS does not match the files' flip_digest
+manifest_case SHA512SUMS 'SHA512SUMS is not in manifest order' reorder
+printf 'x' >>"$dist/LICENSE-MIT"
+expect_fail_with 'LICENSE-MIT: FAILED' checksums
+grep -q 'SHA512SUMS does not match the files' "$fixture_dir/last.out"
+printf 'mit\n' >"$dist/LICENSE-MIT"
+mv "$dist/NOTICE" "$fixture_dir/saved"
+expect_fail_with 'NOTICE is listed in SHA256SUMS but missing' checksums
+mv "$fixture_dir/saved" "$dist/NOTICE"
+touch "$dist/stray.tar.gz"
+expect_fail_with 'stray.tar.gz is present in .* but not listed' checksums
+rm "$dist/stray.tar.gz"
+# A name that holds a newline is refused whole, not read as two known names.
+touch "$dist/"$'NOTICE\nLICENSE-MIT'
+expect_fail_with 'name has a control character' checksums
+rm "$dist/"$'NOTICE\nLICENSE-MIT'
+# A directory that cannot be listed is refused, even with valid manifests.
+if [[ "$(id -u)" != 0 ]]; then
+	touch "$dist/stray.tar.gz"
+	trap 'chmod 755 "$dist" 2>/dev/null || true; fixture_cleanup' EXIT
+	chmod 0111 "$dist"
+	expect_fail_with 'could not list' checksums
+	chmod 755 "$dist"
+	trap fixture_cleanup EXIT
+	rm "$dist/stray.tar.gz"
+fi
+mv "$dist/SHA512SUMS" "$fixture_dir/saved"
+expect_fail_with 'SHA512SUMS is missing' checksums
+mv "$fixture_dir/saved" "$dist/SHA512SUMS"
+checksums >/dev/null
 
 # Signing needs the committed subkey and a set that passes every unsigned
 # check first; a stale manifest is refused before any signature is written.
@@ -244,13 +309,56 @@ printf '{"tag":"v0.2.0","object":"%s","commit":"%s"}\n' "$object" "$commit" >"$a
 git -C "$repo" archive --format=tar.gz --prefix=recordprims-0.2.0/ -o "$artifacts/source/recordprims-0.2.0-src.tar.gz" "$commit"
 dist2="$fixture_dir/dist-v0.2.0"
 expect_fail_with 'exactly one successful release.yml run' stage v0.2.0 download "$dist2"
-printf '[{"databaseId":77,"headSha":"%s","headBranch":"v0.2.0","status":"completed","conclusion":"success"},{"databaseId":76,"headSha":"%s","headBranch":"v0.2.0","status":"completed","conclusion":"failure"}]\n' \
-	"$commit" "$commit" >"$store/runs.json"
+expect_fail_with 'exactly one successful release.yml run for v0.2.0 at [0-9a-f]{40}, found 0' run v0.2.0 ./scripts/release-find-run.sh
+printf '[{"databaseId":77,"headSha":"%s","headBranch":"v0.2.0","status":"completed","conclusion":"success"},{"databaseId":76,"headSha":"%s","headBranch":"v0.2.0","status":"completed","conclusion":"failure"},{"databaseId":75,"headSha":"%s","headBranch":"v0.1.0","status":"completed","conclusion":"success"}]\n' \
+	"$commit" "$commit" 0000000000000000000000000000000000000000 >"$store/runs.json"
 rm -rf "$dist2"
 expect_fail_with 'comes from CI, not a local backfill' run v0.2.0 env RECORDPRIMS_RELEASE_BACKFILL=1 ./scripts/release-stage.sh download "$dist2"
 rm -rf "$dist2"
 expect_fail_with 'not a successful release run' run v0.2.0 env RECORDPRIMS_RELEASE_RUN_ID=76 ./scripts/release-stage.sh download "$dist2"
 rm -rf "$dist2"
+# release-find-run prints the one successful run and its attempt; a pinned
+# run must be for this tag and commit, at the pinned attempt when given.
+run v0.2.0 ./scripts/release-find-run.sh >"$fixture_dir/find-run.out" 2>/dev/null
+[[ "$(cat "$fixture_dir/find-run.out")" == $'export RECORDPRIMS_RELEASE_RUN_ID=77\nexport RECORDPRIMS_RELEASE_RUN_ATTEMPT=1' ]]
+run v0.2.0 env RECORDPRIMS_RELEASE_RUN_ID=12 RECORDPRIMS_RELEASE_RUN_ATTEMPT=9 ./scripts/release-find-run.sh >"$fixture_dir/find-run.out" 2>/dev/null
+grep -qx 'export RECORDPRIMS_RELEASE_RUN_ID=77' "$fixture_dir/find-run.out"
+expect_fail_with 'is at attempt 1, not RECORDPRIMS_RELEASE_RUN_ATTEMPT=2' \
+	run v0.2.0 env RECORDPRIMS_RELEASE_RUN_ID=77 RECORDPRIMS_RELEASE_RUN_ATTEMPT=2 ./scripts/release-stage.sh download "$dist2"
+rm -rf "$dist2"
+expect_fail_with 'needs RECORDPRIMS_RELEASE_RUN_ID' \
+	run v0.2.0 env RECORDPRIMS_RELEASE_RUN_ATTEMPT=1 ./scripts/release-stage.sh download "$dist2"
+rm -rf "$dist2"
+expect_fail_with 'run 75 belongs to v0.1.0 at 0{40}, not v0.2.0' \
+	run v0.2.0 env RECORDPRIMS_RELEASE_RUN_ID=75 ./scripts/release-stage.sh download "$dist2"
+grep -q 'unset RECORDPRIMS_RELEASE_RUN_ID' "$fixture_dir/last.out"
+grep -q 'make release-find-run' "$fixture_dir/last.out"
+rm -rf "$dist2"
+# The attempt must be reported as a positive integer; a pinned attempt above 1
+# is honored; a re-run that starts during the download is refused.
+cp "$store/runs.json" "$fixture_dir/runs.saved"
+set_attempt() { jq --argjson a "$1" 'map(if .databaseId == 77 then .attempt = $a else . end)' "$fixture_dir/runs.saved" >"$store/runs.json"; }
+for bad in '"absent"' null 0 -1 1.5 '"2"'; do
+	set_attempt "$bad"
+	expect_fail_with 'reports no valid attempt' stage v0.2.0 download "$dist2"
+	rm -rf "$dist2"
+	expect_fail_with 'reports no valid attempt' run v0.2.0 ./scripts/release-find-run.sh
+done
+set_attempt 2
+run v0.2.0 ./scripts/release-find-run.sh >"$fixture_dir/find-run.out" 2>/dev/null
+grep -qx 'export RECORDPRIMS_RELEASE_RUN_ATTEMPT=2' "$fixture_dir/find-run.out"
+run v0.2.0 env RECORDPRIMS_RELEASE_RUN_ID=77 RECORDPRIMS_RELEASE_RUN_ATTEMPT=2 ./scripts/release-stage.sh download "$dist2" >/dev/null
+rm -rf "$dist2"
+expect_fail_with 'is at attempt 2, not RECORDPRIMS_RELEASE_RUN_ATTEMPT=1' \
+	run v0.2.0 env RECORDPRIMS_RELEASE_RUN_ID=77 RECORDPRIMS_RELEASE_RUN_ATTEMPT=1 ./scripts/release-stage.sh download "$dist2"
+rm -rf "$dist2"
+expect_fail_with 'run 77 attempt changed during download' \
+	run v0.2.0 env GH_STUB_RERUN_ON_DOWNLOAD=1 RECORDPRIMS_RELEASE_RUN_ID=77 RECORDPRIMS_RELEASE_RUN_ATTEMPT=2 \
+	./scripts/release-stage.sh download "$dist2"
+rm -rf "$dist2"
+expect_fail_with 'run 77 attempt changed during download' run v0.2.0 env GH_STUB_RERUN_ON_DOWNLOAD=1 ./scripts/release-stage.sh download "$dist2"
+rm -rf "$dist2"
+cp "$fixture_dir/runs.saved" "$store/runs.json"
 printf '{"tag":"v0.2.0","object":"%s","commit":"%s"}\n' "$object" "$(git -C "$repo" rev-parse HEAD~1)" \
 	>"$artifacts/release-identity/release-identity.json"
 expect_fail_with 'CI release identity differs' stage v0.2.0 download "$dist2"

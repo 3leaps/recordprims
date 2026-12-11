@@ -63,6 +63,15 @@ release_summed() {
 	release_public_files | awk '{print $1}'
 }
 
+# release_manifest ALGO DIR: the manifest (SHA256SUMS for sha256, SHA512SUMS
+# for sha512) of the summed files in DIR, in manifest order.
+release_manifest() {
+	local name
+	while read -r name; do
+		printf '%s  %s\n' "$(release_hash "$1" "$2/$name")" "$name"
+	done < <(release_summed)
+}
+
 # Every asset on the page: the summed files, both manifests and their
 # minisign and OpenPGP signatures.
 release_uploaded() {

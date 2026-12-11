@@ -65,12 +65,31 @@ def opts(name):
     return [args[i + 1] for i, a in enumerate(args[:-1]) if a == name]
 
 
-if args[:2] == ["run", "list"]:
-    print((store / "runs.json").read_text())
-elif args[:2] == ["run", "view"]:
+def runs():
+    """Runs from runs.json; attempt defaults to 1 unless the entry sets it
+    ("absent" omits it). Only the fields named by --json are returned."""
+    out = []
     for run in json.loads((store / "runs.json").read_text()):
+        run = {"attempt": 1, "workflowName": "Release", **run}
+        if run["attempt"] == "absent":
+            del run["attempt"]
+        out.append(run)
+    return out
+
+
+def select(run):
+    fields = opt("--json")
+    if fields is None:
+        fail("--json is required")
+    return {k: run[k] for k in fields.split(",") if k in run}
+
+
+if args[:2] == ["run", "list"]:
+    print(json.dumps([select(run) for run in runs()]))
+elif args[:2] == ["run", "view"]:
+    for run in runs():
         if str(run["databaseId"]) == args[2]:
-            print(json.dumps({**run, "workflowName": run.get("workflowName", "Release")}))
+            print(json.dumps(select(run)))
             break
     else:
         fail("run not found")
@@ -79,6 +98,13 @@ elif args[:2] == ["run", "download"]:
     if not src.is_dir():
         fail("no artifacts")
     shutil.copytree(src, opt("-D"))
+    if os.environ.get("GH_STUB_RERUN_ON_DOWNLOAD"):
+        # A re-run started while the artifacts were downloading.
+        listed = json.loads((store / "runs.json").read_text())
+        for run in listed:
+            if str(run["databaseId"]) == args[2]:
+                run["attempt"] = run.get("attempt", 1) + 1
+        (store / "runs.json").write_text(json.dumps(listed))
 elif args[:2] == ["release", "create"]:
     tag = args[2]
     if any(r["tag_name"] == tag for r in releases()):

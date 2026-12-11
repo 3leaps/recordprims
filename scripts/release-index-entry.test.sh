@@ -5,6 +5,8 @@
 # and User-Agent header.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
+# shellcheck source=scripts/release-test-env.sh
+source "$root/scripts/release-test-env.sh"
 PYTHON_BIN="${PYTHON:-python3}"
 export PYTHONDONTWRITEBYTECODE=1
 
