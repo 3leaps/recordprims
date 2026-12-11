@@ -29,8 +29,16 @@ rust_driver = os.path.join(root, "target", "debug", "examples", f"recordprims-dr
 if not os.path.isfile(rust_driver):
     raise SystemExit(f"crosscheck: missing {rust_driver}")
 
+# Number tokens written into scenarios verbatim: a marker string in a scenario
+# is replaced by its token. The exponent has 19 significant digits, one past
+# the shape stage's exponent cap.
+RAW_TOKENS = {"@zero-exp-past-cap@": "0e1" + "0" * 18}
+
 def run_driver(driver_bin, scenarios):
     payload = "\n".join(json.dumps(s, separators=(",", ":")) for s in scenarios) + "\n"
+    # json cannot spell a number token verbatim; substitute raw tokens here.
+    for marker, token in RAW_TOKENS.items():
+        payload = payload.replace(json.dumps(marker), token)
     proc = subprocess.run(
         [driver_bin],
         input=payload.encode("utf-8"),
@@ -317,6 +325,9 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
         q1 = rec(Q, "only", 1, {"x": 1})
         q2 = rec(Q, "only", 2, {"x": 2}, sup=digest(q1))
         nohead = rec(S, "ghost", 2, {"load": 0}, sup="sha256:" + "1" * 64)
+        # A zero body length whose exponent is past the cap: a local limit.
+        capped = rec(S, "cpu-9", 1, None, body=True)
+        capped["body"]["length"] = "@zero-exp-past-cap@"
         t = lambda m, s: {"op": "set_clock", "at": f"2026-10-25T12:{m:02d}:{s:02d}.000000Z"}
         return [
             {"op": "open_stream", "stream": S, "stream_mode": "revisioned"},
@@ -332,6 +343,7 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
             t(5, 6), {"op": "append", "stream": S, "record": b1, "key": "k-b1"},
             t(5, 7), {"op": "append", "stream": Q, "record": q1, "key": "k-q1"},
             t(5, 8), {"op": "append", "stream": Q, "record": q2, "key": "k-q2"},
+            {"op": "append", "stream": S, "record": capped, "key": "k-capped"},
             {"op": "head", "stream": S, "record_id": "cpu-0"},
             {"op": "head", "stream": S, "record_id": "nobody"},
             {"op": "revisions", "stream": S, "record_id": "cpu-0"},
@@ -443,6 +455,10 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
     for want in ("appended", "revised", "idempotency_conflict", "revision_conflict", "no_head", "mode_violation"):
         if want not in seen_stream:
             raise SystemExit(f"crosscheck: stream scenario did not exercise append outcome {want!r}")
+    capped_idx = next(i for i, st in enumerate(scenario()["steps"]) if st.get("key") == "k-capped")
+    capped_row = stream_rows[capped_idx]
+    if capped_row.get("op") != "append" or capped_row.get("ok") or capped_row.get("error_code") != "schema":
+        raise SystemExit(f"crosscheck: record number past the exponent cap not refused as schema: {capped_row}")
     seen_retire = {r["data"].get("outcome") for r in stream_rows if r.get("op") == "retire" and r.get("ok")}
     for want in ("retired", "already_retired", "no_record", "target_not_found", "idempotency_conflict"):
         if want not in seen_retire:

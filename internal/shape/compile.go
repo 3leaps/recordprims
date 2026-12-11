@@ -152,6 +152,26 @@ func nonNegInt(n *wire.Node) (int, bool) {
 	return int(v), true
 }
 
+// checkNumbers refuses a const or enum value holding a number whose exponent
+// exceeds maxExpDigits: an instance equal to it would be refused as a local
+// limit, so no admitted schema may name one.
+func (c *compiler) checkNumbers(n *wire.Node, path string) {
+	switch n.Kind {
+	case wire.Number:
+		if _, st := parseDecimal(n.Token); st == numTooLong {
+			c.fail(path, "number exponent exceeds %d digits", maxExpDigits)
+		}
+	case wire.Array:
+		for _, e := range n.Elems {
+			c.checkNumbers(e, path)
+		}
+	case wire.Object:
+		for _, m := range n.Fields {
+			c.checkNumbers(m.Value, path)
+		}
+	}
+}
+
 func (c *compiler) sub(n *wire.Node, path string) *node {
 	if n == nil {
 		return nil
@@ -222,11 +242,15 @@ func (c *compiler) compile(s *wire.Node, path string, isRoot bool) *node {
 			}
 			nd.typ = v.Str
 		case "const":
+			c.checkNumbers(v, kp)
 			nd.consts, nd.isConst = []*wire.Node{v}, true
 		case "enum":
 			if v.Kind != wire.Array || len(v.Elems) == 0 {
 				c.fail(kp, "enum must be a non-empty array")
 				continue
+			}
+			for _, e := range v.Elems {
+				c.checkNumbers(e, kp)
 			}
 			nd.consts, nd.hasEnum = v.Elems, true
 		case "required":
@@ -292,8 +316,12 @@ func (c *compiler) compile(s *wire.Node, path string, isRoot bool) *node {
 				c.fail(kp, "%s must be a number", k)
 				continue
 			}
-			r, ok := parseDecimal(v.Token)
-			if !ok {
+			r, st := parseDecimal(v.Token)
+			if st == numTooLong {
+				c.fail(kp, "%s exponent exceeds %d digits", k, maxExpDigits)
+				continue
+			}
+			if st != numOK {
 				c.fail(kp, "%s is not an exact number", k)
 				continue
 			}

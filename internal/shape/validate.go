@@ -53,9 +53,10 @@ func Schemas() []string {
 }
 
 type state struct {
-	d     *doc
-	steps int
-	limit bool
+	d      *doc
+	steps  int
+	limit  bool
+	expCap bool // the limit was a number token past the exponent cap
 }
 
 // failure is one shape refusal: the schema path and keyword, never document
@@ -74,12 +75,29 @@ func Validate(schema string, n *wire.Node) error {
 	st := &state{d: d}
 	f := st.check(d.root, n)
 	if st.limit {
-		return &wire.Reject{Reason: wire.ReasonLocalLimit, Detail: "shape: validation work exceeds the local bound"}
+		return st.limitReject()
 	}
 	if f != nil {
 		return &wire.Reject{Reason: ReasonShape, Detail: schema + " " + f.path + " " + f.keyword}
 	}
 	return nil
+}
+
+// number parses a number token for a keyword. A token past the exponent cap
+// sets the local limit and reports not ok.
+func (st *state) number(token string) (decimal, bool) {
+	d, s := parseDecimal(token)
+	if s == numTooLong {
+		st.limit, st.expCap = true, true
+	}
+	return d, s == numOK
+}
+
+func (st *state) limitReject() error {
+	if st.expCap {
+		return &wire.Reject{Reason: wire.ReasonLocalLimit, Detail: fmt.Sprintf("shape: number exponent exceeds %d digits", maxExpDigits)}
+	}
+	return &wire.Reject{Reason: wire.ReasonLocalLimit, Detail: "shape: validation work exceeds the local bound"}
 }
 
 func fail(n *node, keyword string) *failure { return &failure{path: n.path, keyword: keyword} }
@@ -100,19 +118,30 @@ func (st *state) check(s *node, x *wire.Node) *failure {
 			return f
 		}
 	}
-	if s.typ != "" && !hasType(x, s.typ) {
+	// A number token past the exponent cap sets st.limit wherever it is
+	// parsed; the limit, not a shape verdict, is then the outcome.
+	if s.typ != "" && !st.hasType(x, s.typ) {
+		if st.limit {
+			return nil
+		}
 		return fail(s, "type")
 	}
-	if s.isConst && !equal(x, s.consts[0]) {
+	if s.isConst && !st.equal(x, s.consts[0]) {
+		if st.limit {
+			return nil
+		}
 		return fail(s, "const")
 	}
 	if s.hasEnum {
 		ok := false
 		for _, c := range s.consts {
-			if equal(x, c) {
+			if st.equal(x, c) {
 				ok = true
 				break
 			}
+		}
+		if st.limit {
+			return nil
 		}
 		if !ok {
 			return fail(s, "enum")
@@ -137,7 +166,10 @@ func (st *state) check(s *node, x *wire.Node) *failure {
 		}
 	case wire.Number:
 		if s.minimum != nil || s.maximum != nil {
-			r, ok := parseDecimal(x.Token)
+			r, ok := st.number(x.Token)
+			if st.limit {
+				return nil
+			}
 			if !ok {
 				return fail(s, "type")
 			}
@@ -205,7 +237,10 @@ func (st *state) check(s *node, x *wire.Node) *failure {
 			var b strings.Builder
 			for _, e := range x.Elems {
 				b.Reset()
-				canonicalKey(&b, e)
+				st.canonicalKey(&b, e)
+				if st.limit {
+					return nil
+				}
 				k := b.String()
 				if _, dup := seen[k]; dup {
 					return fail(s, "uniqueItems")
@@ -270,7 +305,7 @@ func (st *state) check(s *node, x *wire.Node) *failure {
 
 // hasType is the JSON Schema type test. "integer" accepts any number whose
 // exact value is an integer, whatever its spelling (12.0, 1.2e1).
-func hasType(x *wire.Node, typ string) bool {
+func (st *state) hasType(x *wire.Node, typ string) bool {
 	switch typ {
 	case "object":
 		return x.Kind == wire.Object
@@ -286,7 +321,7 @@ func hasType(x *wire.Node, typ string) bool {
 		if x.Kind != wire.Number {
 			return false
 		}
-		r, ok := parseDecimal(x.Token)
+		r, ok := st.number(x.Token)
 		return ok && r.isInt()
 	}
 	return false
@@ -295,7 +330,7 @@ func hasType(x *wire.Node, typ string) bool {
 // canonicalKey writes a key such that two values have equal keys exactly
 // when equal reports them equal: a kind tag, numbers by exact normalised
 // value, strings and arrays length-prefixed, object members sorted by name.
-func canonicalKey(b *strings.Builder, x *wire.Node) {
+func (st *state) canonicalKey(b *strings.Builder, x *wire.Node) {
 	switch x.Kind {
 	case wire.Null:
 		b.WriteString("n")
@@ -308,7 +343,7 @@ func canonicalKey(b *strings.Builder, x *wire.Node) {
 	case wire.String:
 		fmt.Fprintf(b, "s%d:%s", len(x.Str), x.Str)
 	case wire.Number:
-		d, ok := parseDecimal(x.Token)
+		d, ok := st.number(x.Token)
 		switch {
 		case !ok:
 			fmt.Fprintf(b, "x%d:%s", len(x.Token), x.Token)
@@ -319,12 +354,12 @@ func canonicalKey(b *strings.Builder, x *wire.Node) {
 			if d.neg {
 				sign = "-"
 			}
-			fmt.Fprintf(b, "d%s%s:%s", sign, d.digits, d.pointExp.String())
+			fmt.Fprintf(b, "d%s%s:%d", sign, d.digits, d.pointExp)
 		}
 	case wire.Array:
 		fmt.Fprintf(b, "a%d[", len(x.Elems))
 		for _, e := range x.Elems {
-			canonicalKey(b, e)
+			st.canonicalKey(b, e)
 			b.WriteString(",")
 		}
 		b.WriteString("]")
@@ -335,7 +370,7 @@ func canonicalKey(b *strings.Builder, x *wire.Node) {
 		fmt.Fprintf(b, "o%d{", len(ms))
 		for _, m := range ms {
 			fmt.Fprintf(b, "%d:%s=", len(m.Name), m.Name)
-			canonicalKey(b, m.Value)
+			st.canonicalKey(b, m.Value)
 			b.WriteString(",")
 		}
 		b.WriteString("}")
@@ -345,7 +380,7 @@ func canonicalKey(b *strings.Builder, x *wire.Node) {
 // equal is JSON Schema structural equality: type-sensitive (true is not 1),
 // numbers compared by exact value (1 equals 1.0), objects compared as member
 // sets regardless of order, arrays elementwise.
-func equal(a, b *wire.Node) bool {
+func (st *state) equal(a, b *wire.Node) bool {
 	if a.Kind != b.Kind {
 		return false
 	}
@@ -357,15 +392,15 @@ func equal(a, b *wire.Node) bool {
 	case wire.String:
 		return a.Str == b.Str
 	case wire.Number:
-		ra, oka := parseDecimal(a.Token)
-		rb, okb := parseDecimal(b.Token)
+		ra, oka := st.number(a.Token)
+		rb, okb := st.number(b.Token)
 		return oka && okb && ra.cmp(rb) == 0
 	case wire.Array:
 		if len(a.Elems) != len(b.Elems) {
 			return false
 		}
 		for i := range a.Elems {
-			if !equal(a.Elems[i], b.Elems[i]) {
+			if !st.equal(a.Elems[i], b.Elems[i]) {
 				return false
 			}
 		}
@@ -376,7 +411,7 @@ func equal(a, b *wire.Node) bool {
 		}
 		for _, m := range a.Fields {
 			o := b.Get(m.Name)
-			if o == nil || !equal(m.Value, o) {
+			if o == nil || !st.equal(m.Value, o) {
 				return false
 			}
 		}
@@ -398,7 +433,7 @@ func ValidateDocument(name string, schemaRaw []byte, instance *wire.Node) error 
 	st := &state{d: d}
 	f := st.check(d.root, instance)
 	if st.limit {
-		return &wire.Reject{Reason: wire.ReasonLocalLimit, Detail: "shape: validation work exceeds the local bound"}
+		return st.limitReject()
 	}
 	if f != nil {
 		return &wire.Reject{Reason: ReasonShape, Detail: name + " " + f.path + " " + f.keyword}

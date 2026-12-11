@@ -7,6 +7,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- Shape validation parses number tokens in time and memory linear in their
+  length. A number token whose exponent has more than 18 significant digits
+  (after leading zeros) is refused as `local_limit` wherever a schema keyword
+  reads it, which `Append` reports as `ErrSchema` / `Error::Schema`; a schema
+  whose `minimum`, `maximum`, `const` or `enum` names such a number fails
+  admission. Go and Rust apply the same limit
+
 ## [0.1.4] - 2026-12-07
 
 - Fixed: `Release` and `ReadServed` with `full_content` decide holds,
