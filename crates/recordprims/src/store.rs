@@ -135,7 +135,6 @@ pub struct InitOptions {
 
 /// Options for [`open`] and [`open_existing`].
 #[derive(Clone, Default)]
-#[allow(deprecated)]
 pub struct OpenOptions {
     /// Maximum time to wait for the store lock (`Duration::ZERO` tries once).
     pub lock_timeout: Duration,
@@ -143,9 +142,6 @@ pub struct OpenOptions {
     pub clock: Option<Arc<dyn Clock>>,
     /// Unconsumed body publication lease TTL (`Duration::ZERO` selects [`DEFAULT_PENDING_BODY_TTL`]).
     pub pending_body_ttl: Duration,
-    /// Admit overlay filesystems (CI containers).
-    #[deprecated(since = "0.1.3", note = "set `fs.allow_overlay` (`FsOptions`) instead")]
-    pub allow_overlay: bool,
     /// Filesystem allowlist options.
     pub fs: fsroot::Options,
 }
@@ -470,10 +466,8 @@ pub fn open_existing(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Store, 
     open_store(dir.as_ref(), opts, true)
 }
 
-#[allow(deprecated)]
 fn open_store(dir: &Path, opts: OpenOptions, require_existing: bool) -> Result<Store, Error> {
-    let mut fso = opts.fs;
-    fso.allow_overlay = fso.allow_overlay || opts.allow_overlay;
+    let fso = opts.fs;
     let clock: Arc<dyn Clock> = opts.clock.unwrap_or_else(|| Arc::new(SystemClock));
     let pending_body_ttl = if opts.pending_body_ttl.is_zero() {
         DEFAULT_PENDING_BODY_TTL

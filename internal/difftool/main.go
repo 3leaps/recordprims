@@ -246,8 +246,10 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			opts := recordprims.InitOptions{
 				BodyRemovalStream: st.BodyRemovalStream,
 				Clock:             clk,
-				AllowTmpfs:        true,
-				AllowOverlay:      true,
+				FS: recordprims.FSOptions{
+					AllowTmpfs:   true,
+					AllowOverlay: true,
+				},
 			}
 			if st.WindowMS != nil {
 				if *st.WindowMS > math.MaxInt64/int64(time.Millisecond) || *st.WindowMS < 0 {

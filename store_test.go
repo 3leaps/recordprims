@@ -248,12 +248,10 @@ func TestParseInstantCanonicalSpelling(t *testing.T) {
 	}
 }
 
-func TestInitPrecreatesLockFileAndFSOptionsOR(t *testing.T) {
+func TestInitPrecreatesLockFileAndFSOptions(t *testing.T) {
 	dir := newStoreDir(t)
 	if err := Init(dir, InitOptions{
-		FS:           FSOptions{AllowOverlay: true, AllowTmpfs: true},
-		AllowOverlay: false,
-		AllowTmpfs:   false,
+		FS: FSOptions{AllowOverlay: true, AllowTmpfs: true},
 	}); err != nil {
 		t.Fatalf("Init with FSOptions: %v", err)
 	}
@@ -265,23 +263,11 @@ func TestInitPrecreatesLockFileAndFSOptionsOR(t *testing.T) {
 		t.Fatalf("unexpected lock file metadata: mode=%v size=%d", fi.Mode(), fi.Size())
 	}
 
-	// Verify conflict between deprecated flat booleans and FSOptions resolves via logical OR.
-	gotA := resolveFSOptions(FSOptions{AllowOverlay: true, AllowTmpfs: true}, false, false, fsroot.Options{})
-	if !gotA.AllowOverlay || !gotA.AllowTmpfs {
-		t.Fatalf("resolveFSOptions(FS=true, flat=false) = %+v, want both true", gotA)
-	}
-	gotB := resolveFSOptions(FSOptions{AllowOverlay: false, AllowTmpfs: false}, true, true, fsroot.Options{})
-	if !gotB.AllowOverlay || !gotB.AllowTmpfs {
-		t.Fatalf("resolveFSOptions(FS=false, flat=true) = %+v, want both true", gotB)
-	}
-
 	s, err := OpenExisting(dir, OpenOptions{
-		FS:           FSOptions{AllowOverlay: true, AllowTmpfs: true},
-		AllowOverlay: false,
-		AllowTmpfs:   false,
+		FS: FSOptions{AllowOverlay: true, AllowTmpfs: true},
 	})
 	if err != nil {
-		t.Fatalf("OpenExisting with FSOptions conflict: %v", err)
+		t.Fatalf("OpenExisting with FSOptions: %v", err)
 	}
 	if !s.fso.AllowOverlay || !s.fso.AllowTmpfs {
 		t.Fatalf("Store.fso = %+v, want both true", s.fso)

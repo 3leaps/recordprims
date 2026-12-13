@@ -79,10 +79,10 @@ type FSOptions struct {
 	AllowTmpfs bool
 }
 
-func resolveFSOptions(pub FSOptions, allowOverlay, allowTmpfs bool, internal fsroot.Options) fsroot.Options {
+func resolveFSOptions(pub FSOptions, internal fsroot.Options) fsroot.Options {
 	fso := internal
-	fso.AllowOverlay = fso.AllowOverlay || pub.AllowOverlay || allowOverlay
-	fso.AllowTmpfs = fso.AllowTmpfs || pub.AllowTmpfs || allowTmpfs
+	fso.AllowOverlay = fso.AllowOverlay || pub.AllowOverlay
+	fso.AllowTmpfs = fso.AllowTmpfs || pub.AllowTmpfs
 	return fso
 }
 
@@ -99,10 +99,6 @@ type InitOptions struct {
 	Clock Clock
 	// FS configures local filesystem admission checks on the store root.
 	FS FSOptions
-	// Deprecated: set FS.AllowOverlay instead. Combined with FS.AllowOverlay via logical OR until v0.2.0.
-	AllowOverlay bool
-	// Deprecated: set FS.AllowTmpfs instead. Combined with FS.AllowTmpfs via logical OR until v0.2.0.
-	AllowTmpfs bool
 
 	// fs carries filesystem verification overrides for tests.
 	fs fsroot.Options
@@ -120,10 +116,6 @@ type OpenOptions struct {
 	PendingBodyTTL time.Duration
 	// FS configures local filesystem admission checks on the store root.
 	FS FSOptions
-	// Deprecated: set FS.AllowOverlay instead. Combined with FS.AllowOverlay via logical OR until v0.2.0.
-	AllowOverlay bool
-	// Deprecated: set FS.AllowTmpfs instead. Combined with FS.AllowTmpfs via logical OR until v0.2.0.
-	AllowTmpfs bool
 
 	fs fsroot.Options
 }
@@ -292,7 +284,7 @@ func Init(dir string, opts InitOptions) error {
 	if clock == nil {
 		clock = systemClock{}
 	}
-	fso := resolveFSOptions(opts.FS, opts.AllowOverlay, opts.AllowTmpfs, opts.fs)
+	fso := resolveFSOptions(opts.FS, opts.fs)
 	root, err := fsroot.Open(dir, fso)
 	if err != nil {
 		return mapOpenErr(err)
@@ -456,7 +448,7 @@ func OpenExisting(dir string, opts OpenOptions) (*Store, error) {
 }
 
 func openStoreAt(dir string, opts OpenOptions, requireExisting bool) (*Store, error) {
-	fso := resolveFSOptions(opts.FS, opts.AllowOverlay, opts.AllowTmpfs, opts.fs)
+	fso := resolveFSOptions(opts.FS, opts.fs)
 	root, err := fsroot.Open(dir, fso)
 	if err != nil {
 		if requireExisting && errors.Is(err, fs.ErrNotExist) {

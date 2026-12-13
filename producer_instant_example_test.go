@@ -65,11 +65,11 @@ func ExampleNormalizeProducerInstant_record() {
 	}
 	defer os.RemoveAll(dir)
 	clk := fixedClock{time.Date(2026, 11, 23, 12, 0, 5, 0, time.UTC)}
-	// AllowTmpfs and AllowOverlay admit the temporary directories of CI hosts.
-	if err := recordprims.Init(dir, recordprims.InitOptions{Clock: clk, AllowTmpfs: true, AllowOverlay: true}); err != nil {
+	// FS.AllowTmpfs and FS.AllowOverlay admit the temporary directories of CI hosts.
+	if err := recordprims.Init(dir, recordprims.InitOptions{Clock: clk, FS: recordprims.FSOptions{AllowTmpfs: true, AllowOverlay: true}}); err != nil {
 		panic(err)
 	}
-	store, err := recordprims.Open(dir, recordprims.OpenOptions{Clock: clk, AllowTmpfs: true, AllowOverlay: true})
+	store, err := recordprims.Open(dir, recordprims.OpenOptions{Clock: clk, FS: recordprims.FSOptions{AllowTmpfs: true, AllowOverlay: true}})
 	if err != nil {
 		panic(err)
 	}

@@ -350,7 +350,6 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                             .map(|ms| Duration::from_millis(ms.max(0) as u64))
                             .unwrap_or(Duration::ZERO),
                         fs: fso,
-                        ..Default::default()
                     };
                     let target_dir = resolve_dir(&store_dir, opt_str(st, "subdir").as_deref());
                     let open_res = if op == "open_existing" {

@@ -2071,7 +2071,7 @@ mod producer_instant {
 }
 
 #[test]
-fn test_init_precreates_lock_file_and_fs_options_or() {
+fn test_init_precreates_lock_file_and_fs_options() {
     let td = TempStoreDir::new();
     init(
         td.path(),
@@ -2088,33 +2088,20 @@ fn test_init_precreates_lock_file_and_fs_options_or() {
     assert!(lock_meta.file_type().is_file());
     assert_eq!(lock_meta.len(), 0);
 
-    // Conflict between deprecated flat allow_overlay (false) and fs.allow_overlay (true) resolves via OR.
-    #[allow(deprecated)]
-    let opts_a = OpenOptions {
-        allow_overlay: false,
-        fs: crate::FsOptions {
-            allow_tmpfs: true,
-            allow_overlay: true,
+    let s = crate::open_existing(
+        td.path(),
+        OpenOptions {
+            fs: crate::FsOptions {
+                allow_tmpfs: true,
+                allow_overlay: true,
+            },
+            ..Default::default()
         },
-        ..Default::default()
-    };
-    let s_a = crate::open_existing(td.path(), opts_a).unwrap();
-    assert!(s_a.inner.fso.allow_overlay);
-    assert!(s_a.inner.fso.allow_tmpfs);
-    s_a.close().unwrap();
-
-    #[allow(deprecated)]
-    let opts_b = OpenOptions {
-        allow_overlay: true,
-        fs: crate::FsOptions {
-            allow_tmpfs: true,
-            allow_overlay: false,
-        },
-        ..Default::default()
-    };
-    let s_b = crate::open_existing(td.path(), opts_b).unwrap();
-    assert!(s_b.inner.fso.allow_overlay);
-    s_b.close().unwrap();
+    )
+    .unwrap();
+    assert!(s.inner.fso.allow_overlay);
+    assert!(s.inner.fso.allow_tmpfs);
+    s.close().unwrap();
 }
 
 #[test]

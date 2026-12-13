@@ -7,6 +7,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- **Breaking:** removed the deprecated flat filesystem admission fields. Go
+  drops `InitOptions.AllowOverlay`, `InitOptions.AllowTmpfs`,
+  `OpenOptions.AllowOverlay` and `OpenOptions.AllowTmpfs`; Rust drops
+  `OpenOptions::allow_overlay`. `FS` / `fs` is now the only way to set them
+  - Go migration: `InitOptions{AllowOverlay: true}` ->
+    `InitOptions{FS: FSOptions{AllowOverlay: true}}` (same for `AllowTmpfs`
+    and `OpenOptions`)
+  - Rust migration: `OpenOptions { allow_overlay: true, ..Default::default() }` ->
+    `OpenOptions { fs: FsOptions { allow_overlay: true, ..Default::default() }, ..Default::default() }`
 - Shape validation parses number tokens in time and memory linear in their
   length. A number token whose exponent has more than 18 significant digits
   (after leading zeros) is refused as `local_limit` wherever a schema keyword

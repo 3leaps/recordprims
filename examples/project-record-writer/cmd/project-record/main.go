@@ -55,10 +55,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	opts := pw.Options{
-		Caller:       *caller,
-		LockTimeout:  10 * time.Second,
-		AllowTmpfs:   os.Getenv("PROJECT_RECORD_ALLOW_TMPFS") == "1",
-		AllowOverlay: os.Getenv("PROJECT_RECORD_ALLOW_OVERLAY") == "1",
+		Caller:      *caller,
+		LockTimeout: 10 * time.Second,
+		FS: recordprims.FSOptions{
+			AllowTmpfs:   os.Getenv("PROJECT_RECORD_ALLOW_TMPFS") == "1",
+			AllowOverlay: os.Getenv("PROJECT_RECORD_ALLOW_OVERLAY") == "1",
+		},
 	}
 	cmd, cargs := rest[0], rest[1:]
 	if cmd == "init" {

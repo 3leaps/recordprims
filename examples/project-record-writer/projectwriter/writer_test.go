@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/3leaps/recordprims"
 )
 
 var ctx = context.Background()
@@ -71,7 +73,7 @@ func (f *fixture) writeConfig(t *testing.T, cfg map[string]any) {
 }
 
 func (f *fixture) opts(caller string) Options {
-	return Options{Caller: caller, Clock: f.clk, LockTimeout: 5 * time.Second, AllowTmpfs: true, AllowOverlay: true}
+	return Options{Caller: caller, Clock: f.clk, LockTimeout: 5 * time.Second, FS: recordprims.FSOptions{AllowTmpfs: true, AllowOverlay: true}}
 }
 
 func (f *fixture) open(t *testing.T, caller string) *Writer {
