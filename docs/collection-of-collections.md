@@ -69,9 +69,12 @@ parse child payloads or verify leaf records or leaf bodies.
 Verifying leaves (and leaf bodies) is a separate, explicit traversal performed
 by the caller through the serving path:
 
-1. Verify the parent collection (`collection.Verify`), or read each child pin
-   through `Stream.ReadServed` (`ClosureMetadataOnly`, verifying the delivered
-   record frame hashes to the child pin's digest).
+1. Read each child pin through `Stream.ReadServed` (`ClosureMetadataOnly`,
+   verifying the delivered record frame is complete and hashes to the child
+   pin's digest). A caller may also run a shallow `collection.Verify` on the
+   parent first, but `Verify` intentionally returns no member bytes, so reading
+   the child records via `Stream.ReadServed` is required to inspect and parse
+   child payloads.
 2. Confirm each child record carries `payload_contract: "contract: record-collection/v0"`
    and parse its payload with `collection.Parse`.
 3. Verify each child's leaves with `collection.Verify` (setting

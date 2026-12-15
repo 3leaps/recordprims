@@ -61,6 +61,9 @@ func (s *singleRecordSink) Frame(_ context.Context, h recordprims.FrameHeader, r
 	}
 	s.seen = true
 	s.announced = h.Length
+	if h.Length < 0 {
+		return errors.New("negative frame length")
+	}
 	if h.Length > maxChildRecordBytes {
 		s.tooLarge = true
 		return errors.New("child record exceeds size limit")
@@ -83,10 +86,32 @@ func (s *singleRecordSink) Frame(_ context.Context, h recordprims.FrameHeader, r
 	return nil
 }
 
+// classifyChildRead applies collection.Verify's precedence to a child record
+// read: served check, frame completeness, digest check before delivery status,
+// then delivery completeness.
+func classifyChildRead(pin recordprims.Pin, sr recordprims.ServedRead, sink *singleRecordSink) (collection.ReportOutcome, collection.MemberOutcome) {
+	if sr.Outcome != recordprims.ServedReadServed {
+		return collection.ReportRefuse, collection.OutcomeNotServed
+	}
+	if !sink.seen || !sink.complete {
+		return collection.ReportIncomplete, ""
+	}
+	if sink.digest != pin.Digest {
+		return collection.ReportRefuse, collection.OutcomeMemberDigestMismatch
+	}
+	if sr.Delivery != recordprims.ReleaseReleased || sr.FramesCompleted != sr.Frames {
+		return collection.ReportIncomplete, ""
+	}
+	return collection.ReportOK, ""
+}
+
 // verifyNested performs a declared two-level serving-mode traversal over a
 // parent collection whose members are child collection records, using only the
 // exported recordprims and collection APIs.
 func verifyNested(ctx context.Context, open collection.StreamOpener, parent collection.Collection, opts nestedOptions) (nestedReport, error) {
+	if _, err := parent.Payload(); err != nil {
+		return nestedReport{}, err
+	}
 	rep := nestedReport{
 		Children: make([]childResult, len(parent.Members)),
 	}
@@ -138,6 +163,11 @@ func verifyNested(ctx context.Context, open collection.StreamOpener, parent coll
 		sr, err := st.ReadServed(ctx, m.Pin, recordprims.ClosureMetadataOnly, sink)
 		if err != nil && !errors.Is(err, recordprims.ErrSink) {
 			if cerr := ctx.Err(); cerr != nil {
+				if sr.Outcome != "" {
+					outcome, reason := classifyChildRead(m.Pin, sr, sink)
+					rep.Children[i].Outcome = outcome
+					rep.Children[i].Reason = reason
+				}
 				stopErr = cerr
 				break
 			}
@@ -148,18 +178,10 @@ func verifyNested(ctx context.Context, open collection.StreamOpener, parent coll
 			rep.finish(budgetHit)
 			return rep, fmt.Errorf("child %d exceeds record size limit", i)
 		}
-		if sr.Outcome != recordprims.ServedReadServed {
-			rep.Children[i].Outcome = collection.ReportRefuse
-			rep.Children[i].Reason = collection.OutcomeNotServed
-			continue
-		}
-		if sr.Delivery != recordprims.ReleaseReleased || !sink.seen || !sink.complete {
-			rep.Children[i].Outcome = collection.ReportIncomplete
-			continue
-		}
-		if sink.digest != m.Pin.Digest {
-			rep.Children[i].Outcome = collection.ReportRefuse
-			rep.Children[i].Reason = collection.OutcomeMemberDigestMismatch
+		childOutcome, childReason := classifyChildRead(m.Pin, sr, sink)
+		if childOutcome != collection.ReportOK {
+			rep.Children[i].Outcome = childOutcome
+			rep.Children[i].Reason = childReason
 			continue
 		}
 
@@ -181,14 +203,6 @@ func verifyNested(ctx context.Context, open collection.StreamOpener, parent coll
 			return rep, fmt.Errorf("child %d payload: %w", i, err)
 		}
 
-		rep.LogicalLeaves += len(child.Members)
-		for _, leaf := range child.Members {
-			if seenLeaf[leaf.Pin] > 0 {
-				rep.DuplicateLeaves++
-			}
-			seenLeaf[leaf.Pin]++
-		}
-
 		toVerify := child
 		childTruncated := false
 		if opts.LeafBudget > 0 && len(child.Members) > budgetRemaining {
@@ -202,9 +216,19 @@ func verifyNested(ctx context.Context, open collection.StreamOpener, parent coll
 				rep.finish(budgetHit)
 				return rep, lerr
 			}
+			toVerify.ClosureClaim = child.ClosureClaim
 			childTruncated = true
 			budgetHit = true
 		}
+
+		rep.LogicalLeaves += len(child.Members)
+		for _, leaf := range toVerify.Members {
+			if seenLeaf[leaf.Pin] > 0 {
+				rep.DuplicateLeaves++
+			}
+			seenLeaf[leaf.Pin]++
+		}
+		rep.DistinctLeaves = len(seenLeaf)
 
 		childRep, verr := collection.Verify(ctx, open, toVerify, collection.VerifyOptions{Bodies: opts.Bodies})
 		for _, obs := range childRep.Members {
@@ -244,7 +268,6 @@ func verifyNested(ctx context.Context, open collection.StreamOpener, parent coll
 		}
 	}
 
-	rep.DistinctLeaves = len(seenLeaf)
 	if stopErr == nil {
 		stopErr = ctx.Err()
 	}
@@ -804,5 +827,77 @@ func TestCollectionOfCollectionsCancellationAndBudget(t *testing.T) {
 	repRefuse, err := verifyNested(context.Background(), f.open, parent, nestedOptions{LeafBudget: 2})
 	if err != nil || repRefuse.Outcome != collection.ReportRefuse || repRefuse.Reason != collection.OutcomeNotServed {
 		t.Fatalf("refusal must precede incomplete: %+v, %v", repRefuse, err)
+	}
+}
+
+// Negative controls for the reference traversal: invalid parent collections are
+// refused before reading, a complete mismatching child frame reports
+// member_digest_mismatch even with ReleaseUncertain (and takes precedence over
+// an unserved sibling), and partial-report leaf counts remain consistent when
+// a later child returns an error.
+func TestCollectionOfCollectionsReferenceControls(t *testing.T) {
+	f := newNestedFixture(t)
+	leaves := f.stream("leaves")
+	chunks := f.stream("chunks")
+
+	l1 := f.record(leaves, "l1", `{"n":1}`)
+	l2 := f.record(leaves, "l2", `{"n":2}`)
+	c0, _ := collection.NewSet(l1, l2)
+	p0 := f.appendCol(chunks, "c0", nil, c0)
+
+	// 1. Invalid parent collections are refused before reading.
+	invalidParents := map[string]collection.Collection{
+		"zero":             {},
+		"forbidden repeat": {Kind: collection.KindList, Members: []collection.Member{{Pin: p0}, {Pin: p0}}},
+		"noncanonical set": {Kind: collection.KindSet, Members: []collection.Member{{Pin: p0}, {Pin: p0}}},
+	}
+	for name, badParent := range invalidParents {
+		if _, err := verifyNested(context.Background(), f.open, badParent, nestedOptions{}); err == nil {
+			t.Fatalf("invalid parent %q: expected error, got nil", name)
+		}
+	}
+
+	// 2. Complete child frame with wrong digest and ReleaseUncertain reports
+	// member_digest_mismatch (not incomplete), and decides ahead of not_served.
+	badBytes := []byte(`{"tampered":true}`)
+	sum := sha256.Sum256(badBytes)
+	wrongDigest := "sha256:" + hex.EncodeToString(sum[:])
+	sink := &singleRecordSink{
+		pin:      p0,
+		seen:     true,
+		complete: true,
+		raw:      badBytes,
+		digest:   wrongDigest,
+	}
+	srUncertain := recordprims.ServedRead{
+		Outcome:         recordprims.ServedReadServed,
+		Delivery:        recordprims.ReleaseUncertain,
+		Frames:          1,
+		FramesCompleted: 1,
+	}
+	outcome, reason := classifyChildRead(p0, srUncertain, sink)
+	if outcome != collection.ReportRefuse || reason != collection.OutcomeMemberDigestMismatch {
+		t.Fatalf("mismatch + uncertain: got (%s, %s), want (refuse, member_digest_mismatch)", outcome, reason)
+	}
+	combined := nestedReport{
+		Children: []childResult{
+			{Index: 0, Outcome: collection.ReportRefuse, Reason: collection.OutcomeNotServed},
+			{Index: 1, Outcome: outcome, Reason: reason},
+		},
+	}
+	combined.finish(false)
+	if combined.Outcome != collection.ReportRefuse || combined.Reason != collection.OutcomeMemberDigestMismatch {
+		t.Fatalf("integrity must precede not_served across children: %+v", combined)
+	}
+
+	// 3. Valid first child followed by a failing second child preserves
+	// DistinctLeaves alongside LogicalLeaves on the early-error return.
+	parentPartial, _ := collection.NewList([]recordprims.Pin{p0, l1}, false)
+	partialRep, err := verifyNested(context.Background(), f.open, parentPartial, nestedOptions{})
+	if err == nil {
+		t.Fatalf("expected error on non-collection second child")
+	}
+	if partialRep.LogicalLeaves != 2 || partialRep.DistinctLeaves != 2 || partialRep.LeavesChecked != 2 {
+		t.Fatalf("partial report counts inconsistent on error return: %+v", partialRep)
 	}
 }
