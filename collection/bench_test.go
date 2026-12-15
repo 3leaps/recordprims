@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -130,6 +131,17 @@ func (f *benchFixture) streamJournalSize(id string) int64 {
 	return info.Size()
 }
 
+// memberStreamsJournalBytes sums journal.ndjson sizes strictly across streams
+// (excluding the designated body-removal stream and any collection streams).
+func (f *benchFixture) memberStreamsJournalBytes(streams []*recordprims.Stream) int64 {
+	f.tb.Helper()
+	var total int64
+	for _, st := range streams {
+		total += f.streamJournalSize(st.ID())
+	}
+	return total
+}
+
 // storeDiskBytes returns total journal and index bytes across the store.
 func (f *benchFixture) storeDiskBytes() (journalBytes, indexBytes int64) {
 	f.tb.Helper()
@@ -246,32 +258,40 @@ func BenchmarkVerify10kMultiStream(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	var journalBytesReadPerVerify int64
+	// Each Verify call opens every distinct stream via ExistingStreams
+	// (OpenExistingStream -> one journal replay per distinct stream) and then
+	// performs one ReadServed journal replay per member.
+	var readServedJournalBytes int64
 	for _, m := range col.Members {
-		journalBytesReadPerVerify += f.streamJournalSize(m.Pin.Stream)
+		readServedJournalBytes += f.streamJournalSize(m.Pin.Stream)
 	}
-	storeJournalBytes, storeIndexBytes := f.storeDiskBytes()
+	memberJournalBytes := f.memberStreamsJournalBytes(streams)
+	totalJournalBytesReadPerOp := readServedJournalBytes + memberJournalBytes
+	_, storeIndexBytes := f.storeDiskBytes()
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	var totalReplays int64
+	var memberReplays int64
 	for range b.N {
 		rep, err := collection.Verify(context.Background(), f.open, col, collection.VerifyOptions{})
 		if err != nil || rep.Outcome != collection.ReportOK {
 			b.Fatalf("Verify: outcome=%s reason=%s err=%v", rep.Outcome, rep.Reason, err)
 		}
 		for _, sc := range rep.Cuts {
-			totalReplays += int64(len(sc.Cuts))
+			memberReplays += int64(len(sc.Cuts))
 		}
 	}
 	b.StopTimer()
 
-	b.ReportMetric(float64(totalReplays)/float64(b.N), "replays/op")
-	b.ReportMetric(float64(journalBytesReadPerVerify), "journal-bytes-read/op")
-	b.ReportMetric(float64(storeJournalBytes), "store-journal-bytes")
+	openReplays := float64(streamCount)
+	readServedReplays := float64(memberReplays) / float64(b.N)
+	b.ReportMetric(readServedReplays+openReplays, "replays/op")
+	b.ReportMetric(openReplays, "open-replays/op")
+	b.ReportMetric(float64(totalJournalBytesReadPerOp), "journal-bytes-read/op")
+	b.ReportMetric(float64(memberJournalBytes), "member-journal-bytes")
 	b.ReportMetric(float64(storeIndexBytes), "store-index-bytes")
-	if storeJournalBytes > 0 {
-		b.ReportMetric(float64(journalBytesReadPerVerify)/float64(storeJournalBytes), "replay-amplification")
+	if memberJournalBytes > 0 {
+		b.ReportMetric(float64(totalJournalBytesReadPerOp)/float64(memberJournalBytes), "replay-amplification")
 	}
 	b.ReportMetric(float64(streamCount), "streams")
 	reportHeapMetrics(b)
@@ -313,21 +333,33 @@ func BenchmarkList2kDescriptors(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	var journalBytesReadPerVerify int64
+	var readServedJournalBytes int64
 	for _, m := range col.Members {
-		journalBytesReadPerVerify += f.streamJournalSize(m.Pin.Stream)
+		readServedJournalBytes += f.streamJournalSize(m.Pin.Stream)
 	}
-	memberJournalBytes, _ := f.storeDiskBytes()
-	colStream := f.stream("collections")
+	memberJournalBytes := f.memberStreamsJournalBytes(streams)
+	memberJournalBytesReadPerOp := readServedJournalBytes + memberJournalBytes
+	_, storeIndexBytes := f.storeDiskBytes()
 
 	b.Run("AppendCollection", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
-		var totalReplays int64
-		for i := range b.N {
+		var memberReplays int64
+		var colJournalBytesRead int64
+		for range b.N {
+			// Fresh collection stream and unique RecordID per iteration so
+			// multi-iteration calibration passes never collide or accumulate
+			// quadratic replay growth on the collection stream.
+			b.StopTimer()
+			colStream := f.stream(f.nextKey("collections"))
+			colHeaderBytes := f.streamJournalSize(colStream.ID())
+			recID := f.nextKey("run")
+			key := f.nextKey("append-2k")
+			b.StartTimer()
+
 			res, err := collection.AppendCollection(context.Background(), colStream, f.open, collection.Write{
-				RecordID:       fmt.Sprintf("run-%d", i),
-				IdempotencyKey: f.nextKey("append-2k"),
+				RecordID:       recID,
+				IdempotencyKey: key,
 				Collection:     col,
 				Provenance:     recordprims.Provenance{ActorKind: "process", Actor: "bench"},
 				Classification: collection.Classification{Retention: "standard", Sensitivity: "0-public"},
@@ -336,15 +368,24 @@ func BenchmarkList2kDescriptors(b *testing.B) {
 				b.Fatalf("AppendCollection: bound=%v outcome=%s err=%v", res.Bound, res.Observations.Outcome, err)
 			}
 			for _, sc := range res.Observations.Cuts {
-				totalReplays += int64(len(sc.Cuts))
+				memberReplays += int64(len(sc.Cuts))
 			}
+			// AppendCollection replays colStream twice per call: boundary cut
+			// probe (ReadServed) and Stream.Append.
+			colJournalBytesRead += 2 * colHeaderBytes
 		}
 		b.StopTimer()
-		b.ReportMetric(float64(totalReplays)/float64(b.N), "member-replays/op")
-		b.ReportMetric(float64(journalBytesReadPerVerify), "journal-bytes-read/op")
+		openReplays := float64(streamCount)
+		colReplays := 2.0
+		readServedReplays := float64(memberReplays) / float64(b.N)
+		totalBytesRead := float64(memberJournalBytesReadPerOp) + float64(colJournalBytesRead)/float64(b.N)
+		b.ReportMetric(readServedReplays+openReplays+colReplays, "replays/op")
+		b.ReportMetric(openReplays, "open-replays/op")
+		b.ReportMetric(totalBytesRead, "journal-bytes-read/op")
 		b.ReportMetric(float64(memberJournalBytes), "member-journal-bytes")
+		b.ReportMetric(float64(storeIndexBytes), "store-index-bytes")
 		if memberJournalBytes > 0 {
-			b.ReportMetric(float64(journalBytesReadPerVerify)/float64(memberJournalBytes), "replay-amplification")
+			b.ReportMetric(float64(memberJournalBytesReadPerOp)/float64(memberJournalBytes), "replay-amplification")
 		}
 		reportHeapMetrics(b)
 	})
@@ -352,22 +393,26 @@ func BenchmarkList2kDescriptors(b *testing.B) {
 	b.Run("Verify", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
-		var totalReplays int64
+		var memberReplays int64
 		for range b.N {
 			rep, err := collection.Verify(context.Background(), f.open, col, collection.VerifyOptions{})
 			if err != nil || rep.Outcome != collection.ReportOK {
 				b.Fatalf("Verify: outcome=%s reason=%s err=%v", rep.Outcome, rep.Reason, err)
 			}
 			for _, sc := range rep.Cuts {
-				totalReplays += int64(len(sc.Cuts))
+				memberReplays += int64(len(sc.Cuts))
 			}
 		}
 		b.StopTimer()
-		b.ReportMetric(float64(totalReplays)/float64(b.N), "replays/op")
-		b.ReportMetric(float64(journalBytesReadPerVerify), "journal-bytes-read/op")
+		openReplays := float64(streamCount)
+		readServedReplays := float64(memberReplays) / float64(b.N)
+		b.ReportMetric(readServedReplays+openReplays, "replays/op")
+		b.ReportMetric(openReplays, "open-replays/op")
+		b.ReportMetric(float64(memberJournalBytesReadPerOp), "journal-bytes-read/op")
 		b.ReportMetric(float64(memberJournalBytes), "member-journal-bytes")
+		b.ReportMetric(float64(storeIndexBytes), "store-index-bytes")
 		if memberJournalBytes > 0 {
-			b.ReportMetric(float64(journalBytesReadPerVerify)/float64(memberJournalBytes), "replay-amplification")
+			b.ReportMetric(float64(memberJournalBytesReadPerOp)/float64(memberJournalBytes), "replay-amplification")
 		}
 		reportHeapMetrics(b)
 	})
@@ -381,7 +426,13 @@ func BenchmarkList2kDescriptors(b *testing.B) {
 // RECORDPRIMS_BENCH_SEGMENT_MIB (default 4, yielding 64 MiB per Verify).
 func BenchmarkVerifyBodiesLargeSegments(b *testing.B) {
 	segCount := benchEnvInt(b, "RECORDPRIMS_BENCH_SEGMENTS", 16)
+	if segCount > collection.MaxMembers {
+		b.Fatalf("RECORDPRIMS_BENCH_SEGMENTS=%d: exceeds MaxMembers (%d)", segCount, collection.MaxMembers)
+	}
 	segMiB := benchEnvInt(b, "RECORDPRIMS_BENCH_SEGMENT_MIB", 4)
+	if segMiB > 1024 {
+		b.Fatalf("RECORDPRIMS_BENCH_SEGMENT_MIB=%d: exceeds 1024 MiB cap", segMiB)
+	}
 	segSize := segMiB << 20
 
 	f := newBenchFixture(b)
@@ -390,10 +441,12 @@ func BenchmarkVerifyBodiesLargeSegments(b *testing.B) {
 	buf := make([]byte, segSize)
 	pins := make([]recordprims.Pin, segCount)
 	for i := range segCount {
-		// Distinct content per segment so each body stores its own file.
-		fill := byte(i + 1)
+		// Distinct content per segment (full uint64 index mixed into bytes) so
+		// each body stores its own file even past 255 segments.
+		var tag [8]byte
+		binary.LittleEndian.PutUint64(tag[:], uint64(i+1))
 		for j := range buf {
-			buf[j] = fill ^ byte(j)
+			buf[j] = tag[j&7] ^ byte(j>>3)
 		}
 		pins[i] = f.appendBodyRecord(st, fmt.Sprintf("seg-%03d", i), buf)
 	}
@@ -404,25 +457,37 @@ func BenchmarkVerifyBodiesLargeSegments(b *testing.B) {
 	}
 
 	totalBodyBytes := int64(segCount) * int64(segSize)
-	journalBytesReadPerVerify := int64(segCount) * f.streamJournalSize(st.ID())
+	// Verify with Bodies=true performs:
+	//   - 1 OpenExistingStream replay of st,
+	//   - segCount ReadServed replays of st, and
+	//   - segCount designated body-removal stream replays (ClosureFullContent).
+	segJournalSize := f.streamJournalSize(st.ID())
+	bodiesJournalSize := f.streamJournalSize(recordprims.DefaultBodyRemovalStream)
+	memberJournalBytesReadPerOp := int64(segCount+1) * segJournalSize
+	designatedJournalBytesReadPerOp := int64(segCount) * bodiesJournalSize
+	totalJournalBytesReadPerOp := memberJournalBytesReadPerOp + designatedJournalBytesReadPerOp
 
 	b.SetBytes(totalBodyBytes)
 	b.ReportAllocs()
 	b.ResetTimer()
-	var totalReplays int64
+	var memberReplays int64
 	for range b.N {
 		rep, err := collection.Verify(context.Background(), f.open, col, collection.VerifyOptions{Bodies: true})
 		if err != nil || rep.Outcome != collection.ReportOK {
 			b.Fatalf("Verify(Bodies=true): outcome=%s reason=%s err=%v", rep.Outcome, rep.Reason, err)
 		}
 		for _, sc := range rep.Cuts {
-			totalReplays += int64(len(sc.Cuts))
+			memberReplays += int64(len(sc.Cuts))
 		}
 	}
 	b.StopTimer()
 
+	readServedReplays := float64(memberReplays) / float64(b.N)
+	// +1 open replay on st, +segCount designated body-stream replays.
+	totalReplays := readServedReplays + 1 + float64(segCount)
 	b.ReportMetric(float64(totalBodyBytes), "body-bytes-read/op")
-	b.ReportMetric(float64(journalBytesReadPerVerify), "journal-bytes-read/op")
-	b.ReportMetric(float64(totalReplays)/float64(b.N), "replays/op")
+	b.ReportMetric(float64(totalJournalBytesReadPerOp), "journal-bytes-read/op")
+	b.ReportMetric(float64(designatedJournalBytesReadPerOp), "designated-journal-bytes-read/op")
+	b.ReportMetric(totalReplays, "replays/op")
 	reportHeapMetrics(b)
 }
