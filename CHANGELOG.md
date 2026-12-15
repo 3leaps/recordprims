@@ -39,6 +39,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   with `VerifyOptions.Bodies`, checks every body byte. The record-collection
   ledger marks each passing vector `shape`, `serving` or test-only
   `audit-test`
+- Collection-of-collections pattern guide ([docs/collection-of-collections.md](docs/collection-of-collections.md))
+  and tests covering groupings above the 10,000-member bound, held and missing
+  leaves, cross-child duplicate semantics, parent `append_only` rules, and
+  bounded/cancelled traversal reporting `incomplete`; `README.md` documents the
+  experimental Go-only status of `collection` and that the Rust crate has no
+  collection support
 
 ## [0.1.4] - 2026-12-07
 

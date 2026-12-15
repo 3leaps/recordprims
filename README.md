@@ -35,8 +35,9 @@ plan is recorded in [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindin
 | --- | --- |
 | `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned, and later releases keep reading them. The contract itself is proposed and experimental upstream. |
 | Go module | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
+| Go `collection` package (`github.com/3leaps/recordprims/collection`) | Experimental, Go only. Implements `record-collection/v0` shape, `AppendCollection`, and serving-mode `Verify`; verified `complete_at_write` closure is not offered in this release. May change in a 0.2.x release while the contract is proposed. |
 | Local filesystem store format (`recordprims-fs/v2`) | Later 0.x releases open a store written by 0.1.x, or a store-format change ships with a documented migration and a changelog entry. |
-| Rust crate | Preview. Plain streams only; crates.io availability follows the verified registry publication step for each release. |
+| Rust crate | Preview. Plain streams only; **no collection support**. crates.io availability follows the verified registry publication step for each release. |
 | Bucket stratum (`internal/stratum/bucketcas`) | Experimental and internal; no public API, not tested against a cloud storage provider. |
 | TypeScript and Python bindings | Planned. |
 
@@ -61,6 +62,14 @@ vectors with its own ledger. A differential check runs the same operations
 through both implementations and requires identical bytes, and each opens
 stores the other wrote. Rust continuations and compaction, and the TypeScript
 and Python bindings, come in later releases.
+
+The Go module also includes the experimental `collection` package
+(`github.com/3leaps/recordprims/collection`) implementing the proposed
+`record-collection/v0` contract (shape layer, `AppendCollection`, and
+serving-mode `Verify`). Groupings above the 10,000-member contract bound
+compose exact pins of child collection records; see
+[docs/collection-of-collections.md](docs/collection-of-collections.md). The
+Rust crate does not implement collections.
 
 Storage backends sit behind an internal seam; the guarantees a backend must
 provide are described in [docs/storage-strata.md](docs/storage-strata.md).
