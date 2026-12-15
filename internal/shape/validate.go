@@ -420,23 +420,44 @@ func (st *state) equal(a, b *wire.Node) bool {
 	return false
 }
 
+// Schema is one schema document compiled outside the embedded durable-record
+// set, under the same keyword subset, for validating many instances.
+type Schema struct{ d *doc }
+
+// Compile compiles schemaRaw (named name in diagnostics) under the same
+// keyword subset as the pinned schemas. A schema outside the subset is a
+// compile error, never a loose validation.
+func Compile(name string, schemaRaw []byte) (*Schema, error) {
+	d, err := compileDoc(name, schemaRaw)
+	if err != nil {
+		return nil, err
+	}
+	return &Schema{d: d}, nil
+}
+
+// Validate checks instance against s, with the same results and bounds as
+// Validate.
+func (s *Schema) Validate(instance *wire.Node) error {
+	st := &state{d: s.d}
+	f := st.check(s.d.root, instance)
+	if st.limit {
+		return st.limitReject()
+	}
+	if f != nil {
+		return &wire.Reject{Reason: ReasonShape, Detail: s.d.name + " " + f.path + " " + f.keyword}
+	}
+	return nil
+}
+
 // ValidateDocument compiles schemaRaw (named name in diagnostics) under the
 // same keyword subset as the pinned schemas and checks instance against it.
 // A schema outside the subset is a compile error, never a loose validation.
 // It serves repository tooling that validates example schemas; it is not
 // part of the store's validation path.
 func ValidateDocument(name string, schemaRaw []byte, instance *wire.Node) error {
-	d, err := compileDoc(name, schemaRaw)
+	s, err := Compile(name, schemaRaw)
 	if err != nil {
 		return err
 	}
-	st := &state{d: d}
-	f := st.check(d.root, instance)
-	if st.limit {
-		return st.limitReject()
-	}
-	if f != nil {
-		return &wire.Reject{Reason: ReasonShape, Detail: name + " " + f.path + " " + f.keyword}
-	}
-	return nil
+	return s.Validate(instance)
 }

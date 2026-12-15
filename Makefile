@@ -41,6 +41,7 @@ BYTE_EXACT_PATHS = \
 	':(glob)conformance/**' \
 	':(glob)crates/recordprims/schemas/**' \
 	':(glob)internal/shape/schemas/**' \
+	':(glob)collection/schemas/**' \
 	':(glob)examples/project-record-writer/registry/**' \
 	':(glob)config/**' \
 	':(glob)keys/**' \

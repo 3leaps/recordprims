@@ -62,6 +62,7 @@ Makefile text eol=lf
 /conformance/** -text -filter -ident -working-tree-encoding
 /crates/recordprims/schemas/** -text -filter -ident -working-tree-encoding
 /internal/shape/schemas/** -text -filter -ident -working-tree-encoding
+/collection/schemas/** -text -filter -ident -working-tree-encoding
 /examples/project-record-writer/registry/** -text -filter -ident -working-tree-encoding
 /config/** -text -filter -ident -working-tree-encoding
 /keys/** -text -filter -ident -working-tree-encoding
