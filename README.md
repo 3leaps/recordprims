@@ -24,12 +24,13 @@ filesystem.
 | TypeScript | `@3leaps/recordprims` (npm), from the Rust implementation | planned |
 | Python | `recordprims` (PyPI), from the Rust implementation | planned |
 
-The Go module is cgo-free and needs Go 1.26 or newer. The language and binding
-plan is recorded in [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindings.md).
+The Go module is cgo-free and needs Go 1.26 or newer; the Rust crate's MSRV is
+Rust 1.88. The language and binding plan is recorded in
+[ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindings.md).
 
 ## Status
 
-0.1.4. What each surface promises:
+0.2.0. What each surface promises:
 
 | Surface | Status |
 | --- | --- |
@@ -42,7 +43,7 @@ plan is recorded in [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindin
 | TypeScript and Python bindings | Planned. |
 
 Not claimed: use of one store from more than one host, network or cloud
-storage, or survival of power loss.
+storage, survival of power loss, or verified at-write collection closure.
 
 The Go module implements the `durable-record/v1` store (`recordprims-fs/v2`),
 passing all 400 vectors of the pinned `3leaps/crucible` `v0.2.16` contract: a
