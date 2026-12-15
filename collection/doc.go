@@ -57,4 +57,13 @@
 // are returned, and a digest mismatch is reported only over bytes the serving
 // path delivered. An integrity outcome decides a report ahead of not_served.
 // With VerifyOptions.Bodies every body byte is read and checked.
+//
+// # Collections above MaxMembers
+//
+// Groupings above MaxMembers (10,000) compose exact pins of child collection
+// records in a parent collection. Parent member_count counts children, parent
+// append_only compares the child pins themselves without making children
+// append-only, and Verify on the parent checks only the child records; leaf
+// verification is a separate caller traversal (see
+// docs/collection-of-collections.md).
 package collection
