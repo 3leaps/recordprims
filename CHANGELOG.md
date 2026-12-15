@@ -45,6 +45,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   bounded/cancelled traversal reporting `incomplete`; `README.md` documents the
   experimental Go-only status of `collection` and that the Rust crate has no
   collection support
+- Collection benchmark harness (`make bench-collections`, not run in CI)
+  covering 10,000-member multi-stream verification, a 2,000-descriptor list,
+  and `Verify` with bodies on large segments
 
 ## [0.1.4] - 2026-12-07
 
