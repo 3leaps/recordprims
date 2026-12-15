@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 - **Breaking:** removed the deprecated flat filesystem admission fields. Go
   drops `InitOptions.AllowOverlay`, `InitOptions.AllowTmpfs`,
   `OpenOptions.AllowOverlay` and `OpenOptions.AllowTmpfs`; Rust drops
@@ -48,6 +50,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Collection benchmark harness (`make bench-collections`, not run in CI)
   covering 10,000-member multi-stream verification, a 2,000-descriptor list,
   and `Verify` with bodies on large segments
+- Release tooling: added `make release-find-run` (with run-attempt checks) and
+  `make release-verify-checksums`, renamed the public-surface scan catalog
+  variable to `RECORDPRIMS_LIMENSAFE_CATALOG_PATH`, and isolated
+  release-ceremony tests from ambient environment variables
 
 ## [0.1.4] - 2026-12-07
 
@@ -265,7 +271,8 @@ The first tag. Pre-release; the API will change before 0.1.0.
   oracle, sibling-prim allow-list, exported-API scan, workflow digest pins, a
   vocabulary-free content check, and a maintainer public-surface scan
 
-[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/3leaps/recordprims/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/3leaps/recordprims/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/3leaps/recordprims/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/3leaps/recordprims/compare/v0.1.1...v0.1.2
