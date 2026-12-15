@@ -2,81 +2,97 @@
   {
     "vector": "set-identical-membership-identical-digest",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: canonical set construction and payload digest"
   },
   {
     "vector": "set-noncanonical-order-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: set canonical order"
   },
   {
     "vector": "list-same-instant-keeps-stored-order",
-    "status": "deferred-store",
-    "reason": "expects member_outcomes from resolving members in a store"
+    "status": "pass",
+    "path": "serving",
+    "reason": "serving path: members verified in a store, stored order kept"
   },
   {
     "vector": "list-correction-by-appended-pin-keeps-earlier-resolvable",
-    "status": "deferred-store",
-    "reason": "expects member_outcomes and predecessor_resolvable from a store"
+    "status": "pass",
+    "path": "serving",
+    "reason": "serving path: the superseding pin verifies and the predecessor collection still verifies"
   },
   {
     "vector": "member-altered-digest-refused",
-    "status": "deferred-store",
-    "reason": "expects member_digest_mismatch from resolving a stored record"
+    "status": "pass",
+    "path": "audit-test",
+    "reason": "test-only audit path over a synthetic snapshot; the serving path reports the pin not_served"
   },
   {
     "vector": "append-only-list-valid-extension",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: append-only list prefix extension and stored order"
   },
   {
     "vector": "append-only-list-reordered-prefix-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: append-only list prefix"
   },
   {
     "vector": "append-only-list-non-extending-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: append-only list strict extension"
   },
   {
     "vector": "append-only-set-valid-superset",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: append-only set strict superset"
   },
   {
     "vector": "append-only-set-non-superset-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: append-only set strict superset"
   },
   {
     "vector": "append-only-removed-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: append_only kept by every later revision"
   },
   {
     "vector": "append-only-kind-changed-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: append-only kind preserved"
   },
   {
     "vector": "member-count-mismatch-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: member_count equals len(members)"
   },
   {
     "vector": "set-duplicate-member-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: set refuses repeats"
   },
   {
     "vector": "list-duplicate-member-default-refused",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: list refuses repeats by default"
   },
   {
     "vector": "list-duplicate-member-allow-repeats-accepted",
     "status": "pass",
+    "path": "shape",
     "reason": "shape: list repeats with allow_repeats, stored order"
   },
   {
@@ -91,8 +107,9 @@
   },
   {
     "vector": "selected-members-omitted-journal-event-not-complete-coverage",
-    "status": "deferred-store",
-    "reason": "expects member_outcomes and coverage_outcome against journal events"
+    "status": "pass",
+    "path": "serving",
+    "reason": "serving path: members verified in a store; CheckCoverage"
   },
   {
     "vector": "evidence-bundle-body-backed-verified",
@@ -101,8 +118,9 @@
   },
   {
     "vector": "evidence-bundle-altered-file-bytes-refused",
-    "status": "deferred-store",
-    "reason": "expects body_digest_mismatch from reading body bytes"
+    "status": "pass",
+    "path": "audit-test",
+    "reason": "test-only audit path over a synthetic snapshot; the serving path does not deliver altered body bytes and reports not_served"
   },
   {
     "vector": "evidence-bundle-held-or-missing-bytes-reported-explicitly",
@@ -111,8 +129,9 @@
   },
   {
     "vector": "selected-members-all-supplied-refs-still-not-complete-coverage",
-    "status": "deferred-store",
-    "reason": "expects member_outcomes and coverage_outcome against journal events"
+    "status": "pass",
+    "path": "serving",
+    "reason": "serving path: members verified in a store; CheckCoverage"
   },
   {
     "vector": "mixed-unresolved-then-digest-mismatch-refused",
@@ -127,11 +146,12 @@
   {
     "vector": "complete-at-write-absent-evidence-refused",
     "status": "deferred-store",
-    "reason": "expects closure_evidence_absent from closure evaluation, not payload shape"
+    "reason": "expects closure_evidence_absent from evaluating a claim with no member read; Verify always reads and reports closure_unproven"
   },
   {
     "vector": "complete-at-write-current-read-leaves-historical-closure-unproven",
-    "status": "deferred-store",
-    "reason": "expects member_outcomes and closure_unproven from a current read"
+    "status": "pass",
+    "path": "serving",
+    "reason": "serving path: members and bodies verified on a current read, closure_unproven"
   }
 ]

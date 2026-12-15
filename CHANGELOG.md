@@ -30,6 +30,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `conformance/record-collection-v0-ledger.json` records which vectors are
   deferred to store or audit verification. The package may change in a 0.2.x
   release while the contract is proposed
+- Experimental Go `collection.AppendCollection` and serving-mode
+  `collection.Verify`. `AppendCollection` checks a successor against the exact
+  predecessor revision read from the stream and appends conditioned on it,
+  refuses a `complete_at_write` claim with `*ClosureRefusal` before
+  publication, and returns member observations with their decision cuts to the
+  caller. `Verify` reports one opaque `not_served` for every unserved pin and,
+  with `VerifyOptions.Bodies`, checks every body byte. The record-collection
+  ledger marks each passing vector `shape`, `serving` or test-only
+  `audit-test`
 
 ## [0.1.4] - 2026-12-07
 

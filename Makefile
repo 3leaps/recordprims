@@ -357,9 +357,9 @@ test-faultpoints: ## Failure-injection tests (builds tagged recordprims_faultpoi
 faultpoint-exclusion: ## Release builds compile no failure-injection seam
 	@PYTHON=$(PYTHON) scripts/faultpoint-exclusion.sh
 
-conformance: ## The v1 vectors through the implemented stages; the ledger matches the run
-	CGO_ENABLED=0 go vet -tags recordprims_conformance ./internal/conformance
-	CGO_ENABLED=0 go test -count=1 -tags recordprims_conformance ./internal/conformance
+conformance: ## The v1 and record-collection vectors through the implemented paths; the ledgers match the run
+	CGO_ENABLED=0 go vet -tags recordprims_conformance ./internal/conformance ./collection
+	CGO_ENABLED=0 go test -count=1 -tags recordprims_conformance ./internal/conformance ./collection
 
 crosscheck: ## Differential store/body check and cross-open between Go and Rust
 	@PYTHON=$(PYTHON) scripts/crosscheck.sh
