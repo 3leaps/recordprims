@@ -1777,6 +1777,22 @@ mod streams {
     #[test]
     fn sealed_and_continuation_streams_are_refused() {
         let (s, td, _clk) = store_with_record();
+        // Unknown source stream or unsupported capability returns ContinuationUnsupported.
+        assert_eq!(
+            s.open_stream(
+                "obs.next",
+                Mode::Revisioned,
+                Some(Continues {
+                    capability: "contract: durable-record/v1".into(),
+                    stream: "obs.missing".into(),
+                    cut_seq: 2,
+                    cut_digest: format!("sha256:{}", "0".repeat(64)),
+                }),
+            )
+            .unwrap_err(),
+            Error::ContinuationUnsupported
+        );
+        // Existing source stream with mismatched cut digest returns JournalInvalid("continuation").
         assert_eq!(
             s.open_stream(
                 "obs.next",
@@ -1789,10 +1805,26 @@ mod streams {
                 }),
             )
             .unwrap_err(),
-            Error::ContinuationUnsupported
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
         );
         let st = s.open_stream("obs.t", Mode::Revisioned, None).unwrap();
-        for marker in ["SEALED", "stream-seal.json", "reclaimed.json"] {
+        for (marker, want_err) in [
+            ("SEALED", Error::StreamSealed),
+            (
+                "stream-seal.json",
+                Error::JournalInvalid {
+                    reason: "continuation".into(),
+                },
+            ),
+            (
+                "reclaimed.json",
+                Error::JournalInvalid {
+                    reason: "continuation".into(),
+                },
+            ),
+        ] {
             let p = td.path().join(stream_dir("obs.t")).join(marker);
             // Written through the store root, so the file carries the
             // owner-only permissions (Unix) or DACL (Windows) it verifies.
@@ -1803,18 +1835,14 @@ mod streams {
                 s.inner.fso,
             )
             .unwrap();
-            assert_eq!(st.head("a").unwrap_err(), Error::StreamSealed, "{marker}");
+            assert_eq!(st.head("a").unwrap_err(), want_err, "{marker}");
             assert_eq!(
                 st.retire("a", RetireReason::Withdrawn, None).unwrap_err(),
-                Error::StreamSealed,
+                want_err,
                 "{marker}"
             );
             let hold = protection("obs.t", "k-h", "tombstone", "a", &"0".repeat(64), "");
-            assert_eq!(
-                st.protect(&hold).unwrap_err(),
-                Error::StreamSealed,
-                "{marker}"
-            );
+            assert_eq!(st.protect(&hold).unwrap_err(), want_err, "{marker}");
             let res = st.release(&serve(), None).unwrap();
             assert_eq!(res.outcome, ReleaseOutcome::Refused, "{marker}");
             fs::remove_file(&p).unwrap();
@@ -2418,4 +2446,641 @@ fn test_owned_stream_survives_store_drop_and_respects_close() {
         .unwrap();
     assert_eq!(ret.outcome, crate::RetireOutcome::Retired);
     drop(owned);
+}
+
+mod compaction_tests {
+    use super::*;
+    use crate::store::stream_dir;
+    use crate::{
+        is_indeterminate, Authorization, CompactedRecord, CompactionFaultPhase, CompactionOutcome,
+        CompactionRefusalReason, CompactionRequest, Continues, Mode, Pin, ProtectionRequest,
+        ReclaimOutcome, ReclaimRefusalReason, ReclaimRequest, ReleaseOutcome, RemoveBodyOutcome,
+        RemoveBodyReason, RemoveBodyRequest, RestrictionReview, RestrictionReviewOutcome,
+        RetireReason, SealOutcome, SealRefusalReason, SealStreamRequest, SourcePin, UseClosure,
+        UsePurpose, UseRequest, Write, WriteOutcome,
+    };
+    use std::io::Cursor;
+
+    fn op_prov() -> Provenance {
+        Provenance {
+            actor_kind: "human".into(),
+            actor: "ops-1".into(),
+            supervisor: String::new(),
+            model: String::new(),
+            tool: "cli".into(),
+        }
+    }
+
+    fn op_auth() -> Authorization {
+        Authorization {
+            r#ref: "ticket-2026-001".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+        }
+    }
+
+    fn rec_json(
+        stream: &str,
+        id: &str,
+        rev: u64,
+        payload: &str,
+        body: Option<&BodyRef>,
+    ) -> Vec<u8> {
+        let mut s = format!(
+            r#"{{"v":1,"stream":"{stream}","record_id":"{id}","revision":{rev},"provenance":{{"actor_kind":"process","actor":"writer"}},"classification":{{"retention":"standard","sensitivity":"0-public"}},"payload_contract":"contract: test/v1","#
+        );
+        if let Some(b) = body {
+            s.push_str(&format!(
+                r#""body":{{"digest":"{}","length":{},"media_type":"{}"}}"#,
+                b.digest, b.length, b.media_type
+            ));
+        } else {
+            s.push_str(&format!(r#""payload":{payload}"#));
+        }
+        s.push('}');
+        s.into_bytes()
+    }
+
+    fn prot_hold(stream: &str, key: &str, pin: &Pin) -> ProtectionRequest {
+        let raw = format!(
+            r#"{{"v":1,"stream":"{stream}","idempotency_key":"{key}","action":"tombstone","scope":"revision","target":{{"stream":"{}","record_id":"{}","revision":{},"digest":"{}"}},"reason":"security_hold","evidence":{{"ref":"ticket-hold","digest":"sha256:{}"}},"observed_at":"2026-10-25T12:00:00.000000Z","provenance":{{"actor_kind":"human","actor":"ops-1"}}}}"#,
+            pin.stream,
+            pin.record_id,
+            pin.revision,
+            pin.digest,
+            "b".repeat(64)
+        );
+        ProtectionRequest {
+            raw: raw.into_bytes(),
+        }
+    }
+
+    fn setup_store() -> (Store, TempStoreDir, Arc<StepClock>) {
+        open_body_store()
+    }
+
+    #[test]
+    fn seal_stream_fences_writes_and_refuses_holds_or_obligations() {
+        let (s, td, clk) = setup_store();
+        let st = s.open_stream("s.src", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let r1 = st
+            .append(&Write {
+                record: rec_json("s.src", "r-1", 1, r#"{"k":1}"#, None),
+                idempotency_key: "k-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r1.outcome, WriteOutcome::Appended);
+        let pin1 = r1.pin.clone().unwrap();
+
+        // Pending obligations refuse sealing.
+        let ob_res = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: vec!["audit-pending".into()],
+            })
+            .unwrap();
+        assert_eq!(ob_res.outcome, SealOutcome::Refused);
+        assert_eq!(
+            ob_res.refusal_reason,
+            Some(SealRefusalReason::ObligationPending)
+        );
+
+        // Active hold refuses sealing.
+        clk.advance(Duration::from_secs(1));
+        let pr = st.protect(&prot_hold("s.src", "k-hold", &pin1)).unwrap();
+        assert_eq!(pr.outcome, "tombstoned");
+        let held_res = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(held_res.outcome, SealOutcome::Refused);
+        assert_eq!(held_res.refusal_reason, Some(SealRefusalReason::SourceHeld));
+
+        // Restore hold, then seal succeeds.
+        let hold_seq = pr.seq.unwrap();
+        clk.advance(Duration::from_secs(1));
+        let restore_raw = format!(
+            r#"{{"v":1,"stream":"s.src","idempotency_key":"k-rest","action":"restore","restores":{hold_seq},"scope":"revision","target":{{"stream":"{}","record_id":"{}","revision":{},"digest":"{}"}},"reason":"hold_released","evidence":{{"ref":"ticket-rest","digest":"sha256:{}"}},"observed_at":"2026-10-25T12:00:00.000000Z","provenance":{{"actor_kind":"human","actor":"ops-1"}}}}"#,
+            pin1.stream,
+            pin1.record_id,
+            pin1.revision,
+            pin1.digest,
+            "c".repeat(64)
+        );
+        let rr = st
+            .protect(&ProtectionRequest {
+                raw: restore_raw.into_bytes(),
+            })
+            .unwrap();
+        assert_eq!(rr.outcome, "untombstoned");
+
+        clk.advance(Duration::from_secs(1));
+        let sealed = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(sealed.outcome, SealOutcome::Sealed);
+        let seal = sealed.seal.expect("seal doc");
+        assert_eq!(seal.stream, "s.src");
+        assert_eq!(seal.cut_seq, 4);
+
+        // Idempotent retry returns AlreadySealed with identical seal digest.
+        let again = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(again.outcome, SealOutcome::AlreadySealed);
+        assert_eq!(again.seal.unwrap().seal_digest, seal.seal_digest);
+
+        // VerifyStreamSeal succeeds.
+        let verified = s.verify_stream_seal("s.src").unwrap().expect("seal found");
+        assert_eq!(verified.seal_digest, seal.seal_digest);
+
+        // Writes are fenced, reads still work on a live sealed stream.
+        clk.advance(Duration::from_secs(1));
+        assert_eq!(
+            st.append(&Write {
+                record: rec_json("s.src", "r-2", 1, r#"{"k":2}"#, None),
+                idempotency_key: "k-2".into(),
+                ..Default::default()
+            })
+            .unwrap_err(),
+            Error::StreamSealed
+        );
+        assert_eq!(
+            st.retire("r-1", RetireReason::Operator, None).unwrap_err(),
+            Error::StreamSealed
+        );
+        assert!(st.head("r-1").unwrap().is_some());
+        let rel = st
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: Vec::new(),
+                    closure: UseClosure::MetadataOnly,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel.outcome, ReleaseOutcome::Released);
+
+        // Tampering stream-seal.json fails verification.
+        let seal_path = td.path().join(stream_dir("s.src")).join("stream-seal.json");
+        let mut bytes = fs::read(&seal_path).unwrap();
+        bytes[0] = b' ';
+        fs::write(&seal_path, &bytes).unwrap();
+        assert!(matches!(
+            s.verify_stream_seal("s.src"),
+            Err(Error::JournalInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn continuation_review_and_inherited_retirement() {
+        let (s, _td, clk) = setup_store();
+        let src = s.open_stream("s.v1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let r1 = src
+            .append(&Write {
+                record: rec_json("s.v1", "keep", 1, r#"{"v":1}"#, None),
+                idempotency_key: "k-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let _r2 = src
+            .append(&Write {
+                record: rec_json("s.v1", "gone", 1, r#"{"v":2}"#, None),
+                idempotency_key: "k-2".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        src.retire("gone", RetireReason::Withdrawn, None).unwrap();
+
+        clk.advance(Duration::from_secs(1));
+        let sealed = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.v1".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        let seal = sealed.seal.unwrap();
+
+        clk.advance(Duration::from_secs(1));
+        let cont = Continues {
+            capability: "contract: durable-record/v1".into(),
+            stream: "s.v1".into(),
+            cut_seq: seal.cut_seq,
+            cut_digest: seal.cut_digest.clone(),
+        };
+        let dst = s
+            .open_stream_owned("s.v2", Mode::Revisioned, Some(cont.clone()))
+            .unwrap();
+
+        // Inherited retirement refuses appending `gone` on continuation.
+        clk.advance(Duration::from_secs(1));
+        let ret_append = dst
+            .append(&Write {
+                record: rec_json("s.v2", "gone", 1, r#"{"v":9}"#, None),
+                idempotency_key: "k-gone".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ret_append.outcome, WriteOutcome::RetiredRecord);
+
+        // Import `keep` with imported_from.
+        let src_pin = r1.pin.clone().unwrap();
+        clk.advance(Duration::from_secs(1));
+        let imp_rc = dst
+            .append(&Write {
+                record: rec_json("s.v2", "keep", 1, r#"{"v":1}"#, None),
+                idempotency_key: "k-imp".into(),
+                imported_from: Some(SourcePin {
+                    capability: "contract: durable-record/v1".into(),
+                    pin: src_pin.clone(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(imp_rc.outcome, WriteOutcome::Appended);
+        let dst_pin = imp_rc.pin.clone().unwrap();
+
+        // Head & revisions carry imported_from.
+        let h = dst.head("keep").unwrap().unwrap();
+        assert_eq!(h.imported_from.as_ref().unwrap().pin, src_pin);
+        let revs = dst.revisions("keep").unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].imported_from.as_ref().unwrap().pin, src_pin);
+
+        // Before review: review_pending == true and release refused.
+        let cs = dst.continuation_state().unwrap();
+        assert!(cs.is_continuation);
+        assert!(cs.review_pending);
+        assert!(cs.source_sealed);
+        assert_eq!(
+            cs.source_seal_digest.as_deref(),
+            Some(seal.seal_digest.as_str())
+        );
+        let rel_before = dst
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: Vec::new(),
+                    closure: UseClosure::MetadataOnly,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel_before.outcome, ReleaseOutcome::Refused);
+        assert_eq!(
+            rel_before.refusal_reason.as_deref(),
+            Some("restrictions_pending")
+        );
+
+        // Stale destination cut is rejected with StaleReview.
+        let bad_rev = RestrictionReview {
+            source_cut_seq: seal.cut_seq,
+            source_cut_digest: seal.cut_digest.clone(),
+            source_state_digest: cs.source_state_digest.clone().unwrap(),
+            destination_cut_seq: cs.destination_cut_seq + 1,
+            destination_applied_state_digest: cs.destination_applied_state_digest.clone(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+        };
+        assert_eq!(
+            dst.establish_restrictions(&bad_rev).unwrap_err(),
+            Error::StaleReview
+        );
+
+        // Valid review completes and idempotent retry returns AlreadyCompleted.
+        let rev = RestrictionReview {
+            source_cut_seq: seal.cut_seq,
+            source_cut_digest: seal.cut_digest.clone(),
+            source_state_digest: cs.source_state_digest.unwrap(),
+            destination_cut_seq: cs.destination_cut_seq,
+            destination_applied_state_digest: cs.destination_applied_state_digest,
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: "reviewed".into(),
+        };
+        clk.advance(Duration::from_secs(1));
+        let r_res = dst.establish_restrictions(&rev).unwrap();
+        assert_eq!(r_res.outcome, RestrictionReviewOutcome::Completed);
+        let r_again = dst.establish_restrictions(&rev).unwrap();
+        assert_eq!(r_again.outcome, RestrictionReviewOutcome::AlreadyCompleted);
+        assert_eq!(r_again.seq, r_res.seq);
+
+        // Release now succeeds and resolve_source_pin maps src_pin -> dst_pin.
+        let rel_after = dst
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: Vec::new(),
+                    closure: UseClosure::MetadataOnly,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel_after.outcome, ReleaseOutcome::Released);
+        assert_eq!(dst.resolve_source_pin(&src_pin).unwrap(), Some(dst_pin));
+    }
+
+    #[test]
+    fn compaction_fault_resume_reclaim_archive_multihop_and_body_removal() {
+        let (s, td, clk) = setup_store();
+
+        // Publish two bodies: one preserved across compaction, one on a retired record.
+        let (b_keep, lease_keep) = s.put_body(Cursor::new(b"keep-body"), "text/plain").unwrap();
+        let (b_drop, lease_drop) = s.put_body(Cursor::new(b"drop-body"), "text/plain").unwrap();
+
+        let s1 = s.open_stream("s.1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let p1_keep = s1
+            .append(&Write {
+                record: rec_json("s.1", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                idempotency_key: "k-1".into(),
+                lease: Some(lease_keep),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let _p1_drop = s1
+            .append(&Write {
+                record: rec_json("s.1", "r-drop", 1, r#"{"n":2}"#, Some(&b_drop)),
+                idempotency_key: "k-2".into(),
+                lease: Some(lease_drop),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+
+        // Compaction without dropping or retiring r-drop refuses with UnretiredRecordDropped.
+        clk.advance(Duration::from_secs(1));
+        let dropped_refusal = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.1".into(),
+                destination_stream: "s.2".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.2", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                    source_pin: p1_keep.clone(),
+                    idempotency_key: "imp-1".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: false,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        assert_eq!(dropped_refusal.outcome, CompactionOutcome::Refused);
+        assert_eq!(
+            dropped_refusal.refusal_reason,
+            Some(CompactionRefusalReason::UnretiredRecordDropped)
+        );
+
+        // Even with allow_drop_unretired, dropping an unretired body refuses with ExternalBodyUnpreserved.
+        let body_refusal = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.1".into(),
+                destination_stream: "s.2".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.2", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                    source_pin: p1_keep.clone(),
+                    idempotency_key: "imp-1".into(),
+                }],
+                allow_drop_unretired: true,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: false,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        assert_eq!(body_refusal.outcome, CompactionOutcome::Refused);
+        assert_eq!(
+            body_refusal.refusal_reason,
+            Some(CompactionRefusalReason::ExternalBodyUnpreserved)
+        );
+
+        // Retire r-drop so only r-keep + b_keep need preservation.
+        clk.advance(Duration::from_secs(1));
+        s1.retire("r-drop", RetireReason::Retention, None).unwrap();
+
+        // Exercise crash-resume across all 4 fault phases, then succeed with reclaim + archive.
+        let archive_dir = td.path().join("cold-archive");
+        let base_req = CompactionRequest {
+            source_stream: "s.1".into(),
+            destination_stream: "s.2".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.2", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                source_pin: p1_keep.clone(),
+                idempotency_key: "imp-1".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: "compact-1-to-2".into(),
+            reclaim_predecessor: true,
+            archive_dir: archive_dir.to_string_lossy().into_owned(),
+            fault_hook: None,
+        };
+
+        for (fault_phase, want_phase_name) in [
+            (CompactionFaultPhase::AfterSourceSeal, "sealing_source"),
+            (
+                CompactionFaultPhase::AfterDestinationOpen,
+                "opening_destination",
+            ),
+            (
+                CompactionFaultPhase::AfterRecordImports,
+                "importing_records",
+            ),
+            (
+                CompactionFaultPhase::AfterRestrictionReview,
+                "reviewing_restrictions",
+            ),
+        ] {
+            clk.advance(Duration::from_secs(1));
+            let mut req = base_req.clone();
+            req.fault_hook = Some(Arc::new(move |p| {
+                if p == fault_phase {
+                    Err(Error::io(
+                        "write",
+                        &std::io::Error::other("simulated fault"),
+                        true,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }));
+            let err = s.seal_and_compact_stream(&req).unwrap_err();
+            assert!(is_indeterminate(&err), "fault at {fault_phase:?}");
+            assert!(
+                matches!(err, Error::CompactionIncomplete { ref phase, .. } if phase == want_phase_name),
+                "unexpected err for {fault_phase:?}: {err:?}"
+            );
+        }
+
+        // Final resume completes compaction + reclamation + cold archive.
+        clk.advance(Duration::from_secs(1));
+        let c12 = s.seal_and_compact_stream(&base_req).unwrap();
+        assert_eq!(c12.outcome, CompactionOutcome::Compacted);
+        let rec12 = c12.reclaimed.expect("reclaim result");
+        assert_eq!(rec12.outcome, ReclaimOutcome::Reclaimed);
+        assert!(rec12.reclaimed_journal_bytes > 0);
+        assert!(Path::new(rec12.archived_journal_path.as_ref().unwrap()).exists());
+        assert!(Path::new(rec12.archived_seal_path.as_ref().unwrap()).exists());
+        assert!(!td
+            .path()
+            .join(stream_dir("s.1"))
+            .join("journal.ndjson")
+            .exists());
+        assert!(td
+            .path()
+            .join(stream_dir("s.1"))
+            .join("reclaimed.json")
+            .exists());
+
+        // Idempotent compaction retry reports AlreadyCompacted + AlreadyReclaimed.
+        let c12_again = s.seal_and_compact_stream(&base_req).unwrap();
+        assert_eq!(c12_again.outcome, CompactionOutcome::AlreadyCompacted);
+        assert_eq!(
+            c12_again.reclaimed.unwrap().outcome,
+            ReclaimOutcome::AlreadyReclaimed
+        );
+
+        // VerifyStreamSeal still succeeds on reclaimed predecessor s.1!
+        assert!(s.verify_stream_seal("s.1").unwrap().is_some());
+
+        // Body removal: b_keep is still referenced (by s.1 reclaimed summary AND s.2),
+        // while b_drop was retired before s.1 reclamation and can now be removed!
+        clk.advance(Duration::from_secs(1));
+        let rem_keep = s
+            .remove_body(&RemoveBodyRequest {
+                digest: b_keep.digest.clone(),
+                length: b_keep.length,
+                complete_incarnation: None,
+                reason: RemoveBodyReason::Retention,
+                provenance: op_prov(),
+                authorization: None,
+            })
+            .unwrap();
+        assert_eq!(rem_keep.outcome, RemoveBodyOutcome::StillReferenced);
+        clk.advance(Duration::from_secs(1));
+        let rem_drop = s
+            .remove_body(&RemoveBodyRequest {
+                digest: b_drop.digest.clone(),
+                length: b_drop.length,
+                complete_incarnation: None,
+                reason: RemoveBodyReason::Retention,
+                provenance: op_prov(),
+                authorization: None,
+            })
+            .unwrap();
+        assert_eq!(rem_drop.outcome, RemoveBodyOutcome::Removed);
+
+        // Multi-hop compaction: s.2 -> s.3 with s.2 also reclaimed!
+        let p2_keep = c12.imported_pins[0].destination_pin.clone();
+        clk.advance(Duration::from_secs(1));
+        let c23 = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.2".into(),
+                destination_stream: "s.3".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.3", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                    source_pin: p2_keep.clone(),
+                    idempotency_key: "imp-2".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: "compact-2-to-3".into(),
+                reclaim_predecessor: true,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        assert_eq!(c23.outcome, CompactionOutcome::Compacted);
+        let p3_keep = c23.imported_pins[0].destination_pin.clone();
+
+        // Transitive ResolveSourcePin across two reclaimed hops: s.1 -> s.3, s.2 -> s.3, s.3 -> s.3!
+        let s3 = s
+            .open_existing_stream_owned("s.3", Mode::Revisioned, c23.continues)
+            .unwrap();
+        assert_eq!(
+            s3.resolve_source_pin(&p1_keep).unwrap(),
+            Some(p3_keep.clone())
+        );
+        assert_eq!(
+            s3.resolve_source_pin(&p2_keep).unwrap(),
+            Some(p3_keep.clone())
+        );
+        assert_eq!(s3.resolve_source_pin(&p3_keep).unwrap(), Some(p3_keep));
+
+        // StorageUsage reflects reclaimed predecessors, active s.3, and remaining body.
+        let s3_usage = s3.storage_usage().unwrap();
+        assert_eq!(s3_usage.stream, "s.3");
+        assert!(!s3_usage.sealed);
+        assert!(!s3_usage.reclaimed);
+        assert!(s3_usage.logical_journal_bytes > 0);
+
+        let store_usage = s.storage_usage().unwrap();
+        assert_eq!(store_usage.body_bytes, b_keep.length);
+        assert!(store_usage.seal_metadata_bytes > 0);
+        assert!(store_usage
+            .streams
+            .iter()
+            .any(|u| u.stream == "s.1" && u.sealed && u.reclaimed && u.logical_journal_bytes == 0));
+        assert!(store_usage
+            .streams
+            .iter()
+            .any(|u| u.stream == "s.2" && u.sealed && u.reclaimed && u.logical_journal_bytes == 0));
+
+        // Reclaim refusal on unsealed stream s.3.
+        let unsealed_rec = s
+            .reclaim_sealed_ancestor(&ReclaimRequest {
+                predecessor_stream: "s.3".into(),
+                successor_stream: "s.4".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unsealed_rec.outcome, ReclaimOutcome::Refused);
+        assert_eq!(
+            unsealed_rec.refusal_reason,
+            Some(ReclaimRefusalReason::SourceNotSealed)
+        );
+    }
 }

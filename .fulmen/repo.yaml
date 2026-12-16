@@ -4,7 +4,7 @@
 schema: "contract:taxonomy/v0/repo-declaration.schema.json"
 class: prims
 profile: B  # locked parallel pure-Go and Rust implementations
-profile_status: bootstrapping  # operating tree: Go (named in README)
+profile_status: locked  # Go and Rust local-store implementations at parity under make check + make byte-exact
 leaf: false  # depends on sibling prims (allow-listed in scripts/deps-check.sh)
 category: library
 env_prefix: RECORDPRIMS_
@@ -12,7 +12,7 @@ umbrella_prefix: null
 surfaces: [library]
 bindings:
   go: shipped  # supported pure-Go implementation (0.1.x+)
-  rust: planned  # preview crate on crates.io; operating once full parity lands
+  rust: shipped  # supported Rust local-store implementation at parity with Go (collection remains Go-only experimental)
   typescript: planned  # from the Rust tree (napi-rs); docs/decisions/ADR-0001
   python: planned  # from the Rust tree (PyO3/maturin); docs/decisions/ADR-0001
 target_registries: [go_proxy, crates_io, npm, pypi]

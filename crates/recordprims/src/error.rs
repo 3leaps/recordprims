@@ -29,6 +29,8 @@ pub enum ErrorCode {
     JournalInvalid,
     /// A body publication or removal stopped between durable steps (`body_incomplete`).
     BodyIncomplete,
+    /// A compaction or predecessor reclamation stopped between durable steps (`compaction_incomplete`).
+    CompactionIncomplete,
     /// The clock returned an instant earlier than a stream's latest entry (`clock_regression`).
     ClockRegression,
     /// The stream has a `SEALED` marker and refuses ordinary opens (`stream_sealed`).
@@ -65,6 +67,7 @@ impl ErrorCode {
             Self::Unauthorized => "unauthorized",
             Self::JournalInvalid => "journal_invalid",
             Self::BodyIncomplete => "body_incomplete",
+            Self::CompactionIncomplete => "compaction_incomplete",
             Self::ClockRegression => "clock_regression",
             Self::StreamSealed => "stream_sealed",
             Self::ContinuationUnsupported => "continuation_unsupported",
@@ -185,6 +188,13 @@ pub enum Error {
         /// Observed reader state after the failure (`unpublished`, `publishing`, `available`, `removal_pending`, `removed`, `integrity_loss`, `corrupt`, or `unknown`).
         state: String,
     },
+    /// A sealed-continuation compaction or predecessor reclamation stopped between durable steps.
+    CompactionIncomplete {
+        /// Durable step phase after which the failure occurred (for example `sealing_source`, `opening_destination`, `importing_records`, `reviewing_restrictions`, `reclaiming_predecessor`).
+        phase: String,
+        /// Underlying error that interrupted compaction.
+        cause: Box<Error>,
+    },
     /// The clock returned an instant earlier than the stream's latest entry.
     ClockRegression,
     /// The stream has a `SEALED` marker and refuses ordinary opens.
@@ -281,6 +291,7 @@ impl Error {
             Self::Unauthorized => ErrorCode::Unauthorized,
             Self::JournalInvalid { .. } => ErrorCode::JournalInvalid,
             Self::BodyIncomplete { .. } => ErrorCode::BodyIncomplete,
+            Self::CompactionIncomplete { .. } => ErrorCode::CompactionIncomplete,
             Self::ClockRegression => ErrorCode::ClockRegression,
             Self::StreamSealed => ErrorCode::StreamSealed,
             Self::ContinuationUnsupported => ErrorCode::ContinuationUnsupported,
@@ -302,7 +313,9 @@ impl Error {
     pub fn is_indeterminate(&self) -> bool {
         match self {
             Self::Io { indeterminate, .. } => *indeterminate,
-            Self::BodyIncomplete { .. } | Self::StoreInvalidAfterProgress(_) => true,
+            Self::BodyIncomplete { .. }
+            | Self::CompactionIncomplete { .. }
+            | Self::StoreInvalidAfterProgress(_) => true,
             Self::WithCleanupIo { primary, .. } => primary.is_indeterminate(),
             _ => false,
         }
@@ -363,6 +376,12 @@ impl fmt::Display for Error {
                     "recordprims: body operation incomplete (state {state}); retry the same call"
                 )
             }
+            Self::CompactionIncomplete { phase, .. } => {
+                write!(
+                    f,
+                    "recordprims: compaction incomplete (phase {phase}); retry the same call"
+                )
+            }
             Self::ClockRegression => write!(f, "recordprims: clock regression"),
             Self::StreamSealed => write!(f, "recordprims: stream is sealed"),
             Self::ContinuationUnsupported => {
@@ -402,6 +421,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::WithCleanupIo { primary, .. } => Some(primary.as_ref()),
+            Self::CompactionIncomplete { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
     }

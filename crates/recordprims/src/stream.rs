@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Content streams: open, append, read-back and release.
-//!
-//! This is the Rust twin of `stream.go`, for plain (non-continuation)
-//! streams. Continuation streams and streams carrying compaction state (a
-//! seal or a reclaimed-predecessor summary) are refused until compaction is
-//! ported: opening one returns [`Error::ContinuationUnsupported`], and
-//! replaying a sealed or reclaimed stream returns [`Error::StreamSealed`].
+//! Content streams: open, append, read-back, continuation handling, and release
+//! (`stream.go` parity).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
@@ -21,7 +16,7 @@ use crate::instant::{format_instant, parse_instant, Instant};
 use crate::journal::{self, pin_node, State};
 use crate::shape;
 use crate::store::{
-    create_stream_journal, hex_encode, map_jfile_err, read_file_verified, stream_dir,
+    create_stream_journal, hex_encode, map_jfile_err, read_file_verified, stream_dir, stream_hash,
     stream_journal_file, valid_digest, valid_stream_id, Pin, Store, StoreInner,
 };
 use crate::wire::{self, Kind, Member, Node, MAX_SAFE_INTEGER};
@@ -277,6 +272,9 @@ pub struct HeadInfo {
     pub pin: Pin,
     /// Whether the record is retired.
     pub retired: bool,
+    /// For a continuation stream record imported from a source stream, the
+    /// exact source revision.
+    pub imported_from: Option<SourcePin>,
 }
 
 /// Redacted metadata of one record revision.
@@ -294,6 +292,8 @@ pub struct RevisionView {
     pub retired: bool,
     /// Journal instant of the revision.
     pub at: String,
+    /// For an imported continuation revision, the exact source revision.
+    pub imported_from: Option<SourcePin>,
 }
 
 /// The purpose of a [`Stream::release`] call.
@@ -445,8 +445,8 @@ impl Read for FrameReader<'_> {
 
 /// A handle to one content stream inside a [`Store`].
 pub struct Stream<'s> {
-    store: &'s Store,
-    id: String,
+    pub(crate) store: &'s Store,
+    pub(crate) id: String,
     mode: Mode,
 }
 
@@ -488,12 +488,14 @@ impl std::fmt::Debug for OwnedStream {
 
 pub(crate) struct Replayed {
     pub(crate) st: State,
-    jpath: String,
-    sdir: String,
-    raw: Vec<u8>,
-    last_seq: i64,
-    last_at: Option<Instant>,
-    mode: Option<Mode>,
+    pub(crate) jpath: String,
+    pub(crate) sdir: String,
+    pub(crate) raw: Vec<u8>,
+    pub(crate) last_seq: i64,
+    pub(crate) last_at: Option<Instant>,
+    pub(crate) mode: Option<Mode>,
+    pub(crate) continues: Option<Continues>,
+    pub(crate) sealed: bool,
 }
 
 fn reject_reason(r: &wire::Reject) -> String {
@@ -505,7 +507,7 @@ fn valid_wire_string(s: &str, min: usize, max: usize) -> bool {
     n >= min && n <= max
 }
 
-fn valid_record_id(s: &str) -> bool {
+pub(crate) fn valid_record_id(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 128
@@ -720,8 +722,9 @@ fn parse_stream_prefix(raw: &[u8]) -> Result<(Vec<Node>, Option<Error>), Error> 
 }
 
 impl Store {
-    /// Opens or creates the content stream `id` in `mode`. Continuations
-    /// are not supported yet. The designated body-removal stream is refused.
+    /// Opens or creates the content stream `id` in `mode`. When `continues` is
+    /// `Some`, binds the stream as a continuation of the named source cut. The
+    /// designated body-removal stream is refused.
     pub fn open_stream(
         &self,
         id: &str,
@@ -788,14 +791,37 @@ impl Store {
                 "{id} is the designated body-removal stream"
             )));
         }
-        if continues.is_some() {
-            return Err(Error::ContinuationUnsupported);
-        }
+        let cont_node = if let Some(c) = &continues {
+            if c.capability != "contract: durable-record/v1" {
+                return Err(Error::ContinuationUnsupported);
+            }
+            if !valid_stream_id(&c.stream)
+                || c.cut_seq < 1
+                || c.cut_seq > MAX_SAFE_INTEGER as u64
+                || !valid_digest(&c.cut_digest)
+            {
+                return Err(Error::schema("invalid continues specification"));
+            }
+            if c.stream == id || c.stream == self.inner.profile.runtime.body_removal_stream {
+                return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+            }
+            Some(Node::object(vec![
+                m("capability", s(&c.capability)),
+                m("stream", s(&c.stream)),
+                m("cut_seq", Node::uint(c.cut_seq)),
+                m("cut_digest", s(&c.cut_digest)),
+            ]))
+        } else {
+            None
+        };
         self.inner.with_lock(|| {
             let sdir = stream_dir(id);
             if !self.inner.dir_exists(&sdir)? {
                 if !create {
                     return Err(Error::StreamNotFound);
+                }
+                if let Some(c) = &continues {
+                    self.inner.verify_continuation_source(id, c)?;
                 }
                 let now = format_instant(self.inner.clock.now());
                 return create_stream_journal(
@@ -806,13 +832,16 @@ impl Store {
                     mode.as_str(),
                     &self.inner.profile.runtime.failure_model,
                     &now,
-                    None,
+                    cont_node,
                     false,
                 );
             }
             let rep = self.inner.replay_stream_mode(id, create)?;
             if rep.mode != Some(mode) {
                 return Err(Error::schema("stream mode mismatch"));
+            }
+            if rep.continues != continues {
+                return Err(Error::schema("stream continuation mismatch"));
             }
             Ok(())
         })?;
@@ -825,6 +854,39 @@ impl Store {
 }
 
 impl StoreInner {
+    pub(crate) fn verify_continuation_source(
+        &self,
+        dst_id: &str,
+        c: &Continues,
+    ) -> Result<(), Error> {
+        if !self.dir_exists(&stream_dir(&c.stream))? {
+            return Err(Error::ContinuationUnsupported);
+        }
+        let mut st = State::new(&self.window_node())
+            .map_err(|_| Error::journal_invalid(journal::REASON_CONTINUATION))?;
+        st.set_profile(&self.profile_node);
+        let cont_node = Node::object(vec![
+            m("capability", s(&c.capability)),
+            m("stream", s(&c.stream)),
+            m("cut_seq", Node::uint(c.cut_seq)),
+            m("cut_digest", s(&c.cut_digest)),
+        ]);
+        let mut seen = HashSet::new();
+        seen.insert(stream_hash(dst_id));
+        if !self.attach_continuation_chain(&mut st, &cont_node, &seen) {
+            return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+        }
+        let cut_i64 = i64::try_from(c.cut_seq)
+            .map_err(|_| Error::journal_invalid(journal::REASON_CONTINUATION))?;
+        let got_dig = st
+            .source_cut_digest_at(cut_i64)
+            .map_err(|_| Error::journal_invalid(journal::REASON_CONTINUATION))?;
+        if got_dig != c.cut_digest {
+            return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+        }
+        Ok(())
+    }
+
     /// Reads and validates a content stream's journal under the store lock.
     pub(crate) fn replay_stream(&self, id: &str) -> Result<Replayed, Error> {
         self.replay_stream_mode(id, true)
@@ -836,10 +898,17 @@ impl StoreInner {
         sync_indexes: bool,
     ) -> Result<Replayed, Error> {
         let sdir = stream_dir(id);
-        for marker in ["SEALED", "reclaimed.json", "stream-seal.json"] {
-            if self.exists(&format!("{sdir}/{marker}"))? {
-                return Err(Error::StreamSealed);
+        if self.exists(&format!("{sdir}/SEALED"))? {
+            return Err(Error::StreamSealed);
+        }
+        if self.exists(&format!("{sdir}/reclaimed.json"))? {
+            if self
+                .verify_reclaimed_predecessor_dir(id, &HashSet::new())
+                .is_none()
+            {
+                return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
             }
+            return Err(Error::StreamSealed);
         }
         let jpath = stream_journal_file(id);
         let raw = match read_file_verified(&self.root, &jpath, self.fso, MAX_JOURNAL_BYTES) {
@@ -867,14 +936,30 @@ impl StoreInner {
             .map_err(|r| Error::journal_invalid(reject_reason(&r)))?;
         st.set_profile(&self.profile_node);
         let mut mode = None;
+        let mut continues = None;
         let mut last_at = None;
         for (i, node) in nodes.into_iter().enumerate() {
             shape::validate("v1/journal-entry.schema.json", &node)
                 .map_err(|_| Error::journal_invalid(shape::REASON_SHAPE))?;
             if i == 0 {
                 mode = node.get("mode").and_then(|v| Mode::parse(&v.str_val));
-                if node.get("continues").is_some() {
-                    return Err(Error::ContinuationUnsupported);
+                if let Some(cn) = node.get("continues").filter(|n| n.kind == Kind::Object) {
+                    let mut seen = HashSet::new();
+                    seen.insert(stream_hash(id));
+                    if !self.attach_continuation_chain(&mut st, cn, &seen) {
+                        return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+                    }
+                    let cut_seq = cn
+                        .get("cut_seq")
+                        .filter(|v| v.is_int)
+                        .and_then(|v| u64::try_from(v.int_val).ok())
+                        .unwrap_or(0);
+                    continues = Some(Continues {
+                        capability: str_at(cn, "capability").to_owned(),
+                        stream: str_at(cn, "stream").to_owned(),
+                        cut_seq,
+                        cut_digest: str_at(cn, "cut_digest").to_owned(),
+                    });
                 }
             }
             if let Some(a) = node.get("at").filter(|a| a.kind == Kind::String) {
@@ -888,21 +973,35 @@ impl StoreInner {
         if st.stream() != id {
             return Err(Error::journal_invalid("stream_mismatch"));
         }
+        let last_seq = i64::try_from(st.len()).unwrap_or(i64::MAX);
+        let mut sealed = false;
+        if self.exists(&format!("{sdir}/stream-seal.json"))? {
+            if !self.verify_sealed_stream_state(id, &st, last_seq) {
+                return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+            }
+            sealed = true;
+        }
         if sync_indexes {
             self.sync_stream_indexes(&sdir, &st, &raw)?;
         }
         Ok(Replayed {
-            last_seq: i64::try_from(st.len()).unwrap_or(i64::MAX),
+            last_seq,
             st,
             jpath,
             sdir,
             raw,
             last_at,
             mode,
+            continues,
+            sealed,
         })
     }
 
-    fn append_line(&self, rep: &mut Replayed, line: &[u8]) -> Result<(), Error> {
+    pub(crate) fn append_line_no_index_sync(
+        &self,
+        rep: &mut Replayed,
+        line: &[u8],
+    ) -> Result<(), Error> {
         let raw_entry = line.strip_suffix(b"\n").unwrap_or(line);
         let ingested = wire::ingest(raw_entry, wire::KIND_JOURNAL_ENTRY)
             .map_err(|r| Error::schema(format!("entry wire invalid: {}", r.reason)))?;
@@ -913,6 +1012,11 @@ impl StoreInner {
             .map_err(map_jfile_err)?;
         rep.raw.extend_from_slice(line);
         rep.last_seq = i64::try_from(rep.st.len()).unwrap_or(i64::MAX);
+        Ok(())
+    }
+
+    pub(crate) fn append_line(&self, rep: &mut Replayed, line: &[u8]) -> Result<(), Error> {
+        self.append_line_no_index_sync(rep, line)?;
         self.sync_stream_indexes(&rep.sdir, &rep.st, &rep.raw)
             .map_err(|e| match e {
                 Error::Io { op, class, .. } => Error::Io {
@@ -981,6 +1085,9 @@ impl Stream<'_> {
         let store = &*self.store.inner;
         let out = store.with_lock(|| {
             let mut rep = store.replay_stream(&self.id)?;
+            if rep.sealed {
+                return Err(Error::StreamSealed);
+            }
             if rep.last_seq >= MAX_SAFE_INTEGER {
                 return Err(Error::schema("stream seq exhausted"));
             }
@@ -1031,6 +1138,16 @@ impl Stream<'_> {
             }
             if rep.st.is_retired(&rid) {
                 return Ok(simple_receipt(&self.id, key, WriteOutcome::RetiredRecord));
+            }
+            if let Some(cont) = &rep.continues {
+                let mut seen = HashSet::new();
+                seen.insert(stream_hash(&self.id));
+                let Some(src_retired) = store.source_retired_record_ids(&cont.stream, &seen) else {
+                    return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+                };
+                if src_retired.contains(&rid) {
+                    return Ok(simple_receipt(&self.id, key, WriteOutcome::RetiredRecord));
+                }
             }
             let head = rep.st.head_pin(&rid);
             if rev > 1 && rep.mode == Some(Mode::SingleRevision) {
@@ -1182,6 +1299,9 @@ impl Stream<'_> {
         let store = &*self.store.inner;
         store.with_lock(|| {
             let mut rep = store.replay_stream(&self.id)?;
+            if rep.sealed {
+                return Err(Error::StreamSealed);
+            }
             if rep.last_seq >= MAX_SAFE_INTEGER {
                 return Err(Error::schema("stream seq exhausted"));
             }
@@ -1286,6 +1406,9 @@ impl Stream<'_> {
         let store = &*self.store.inner;
         store.with_lock(|| {
             let mut rep = store.replay_stream(&self.id)?;
+            if rep.sealed {
+                return Err(Error::StreamSealed);
+            }
             if rep.last_seq >= MAX_SAFE_INTEGER {
                 return Err(Error::schema("stream seq exhausted"));
             }
@@ -1334,9 +1457,27 @@ impl Stream<'_> {
         let store = &*self.store.inner;
         store.with_lock(|| {
             let rep = store.replay_stream(&self.id)?;
-            Ok(rep.st.head_pin(record_id).map(|hp| HeadInfo {
+            let Some(hp) = rep.st.head_pin(record_id) else {
+                return Ok(None);
+            };
+            let imported_from = rep.st.imported_from_for_pin(&hp).map(|b| SourcePin {
+                capability: b.source_capability,
+                pin: to_pin(&b.source_pin),
+            });
+            let src_retired = if let Some(cont) = &rep.continues {
+                let mut seen = HashSet::new();
+                seen.insert(stream_hash(&self.id));
+                let Some(sr) = store.source_retired_record_ids(&cont.stream, &seen) else {
+                    return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+                };
+                sr.contains(record_id)
+            } else {
+                false
+            };
+            Ok(Some(HeadInfo {
                 pin: to_pin(&hp),
-                retired: rep.st.is_retired(record_id),
+                retired: rep.st.is_retired(record_id) || src_retired,
+                imported_from,
             }))
         })
     }
@@ -1349,7 +1490,17 @@ impl Stream<'_> {
         let store = &*self.store.inner;
         store.with_lock(|| {
             let rep = store.replay_stream(&self.id)?;
-            let retired = rep.st.is_retired(record_id);
+            let src_retired = if let Some(cont) = &rep.continues {
+                let mut seen = HashSet::new();
+                seen.insert(stream_hash(&self.id));
+                let Some(sr) = store.source_retired_record_ids(&cont.stream, &seen) else {
+                    return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+                };
+                sr.contains(record_id)
+            } else {
+                false
+            };
+            let retired = rep.st.is_retired(record_id) || src_retired;
             let mut out = Vec::new();
             for e in rep.st.journal() {
                 if !matches!(str_at(e, "type"), "appended" | "revised") {
@@ -1368,6 +1519,18 @@ impl Stream<'_> {
                         revision: u64::try_from(int_at(sup, "revision")).unwrap_or(0),
                         digest: str_at(sup, "digest").to_owned(),
                     });
+                let imported_from = e
+                    .get("imported_from")
+                    .and_then(|imp| Some((str_at(imp, "capability"), imp.get("pin")?)))
+                    .map(|(cap, p)| SourcePin {
+                        capability: cap.to_owned(),
+                        pin: Pin {
+                            stream: str_at(p, "stream").to_owned(),
+                            record_id: str_at(p, "record_id").to_owned(),
+                            revision: u64::try_from(int_at(p, "revision")).unwrap_or(0),
+                            digest: str_at(p, "digest").to_owned(),
+                        },
+                    });
                 out.push(RevisionView {
                     pin: Pin {
                         stream: self.id.clone(),
@@ -1380,6 +1543,7 @@ impl Stream<'_> {
                     has_body: rec.get("body").is_some(),
                     retired,
                     at: str_at(e, "at").to_owned(),
+                    imported_from,
                 });
             }
             Ok(out)
@@ -1437,6 +1601,18 @@ impl Stream<'_> {
             };
             let cut = u64::try_from(rep.last_seq).unwrap_or(0);
             let records = rep.st.records();
+            if let Some(cont) = &rep.continues {
+                let mut seen = HashSet::new();
+                seen.insert(stream_hash(&self.id));
+                let Some(src_retired) = store.source_retired_record_ids(&cont.stream, &seen) else {
+                    return Ok(refused(journal::REASON_PROTECTION_UNAVAILABLE, cut));
+                };
+                for pk in records.keys() {
+                    if src_retired.contains(&pk.record_id) && !rep.st.is_retired(&pk.record_id) {
+                        return Ok(refused(journal::REASON_RESTRICTIONS_PENDING, cut));
+                    }
+                }
+            }
             let mut all: Vec<&journal::Pin> = records.keys().collect();
             all.sort_by(|a, b| {
                 a.record_id
@@ -1472,13 +1648,13 @@ impl Stream<'_> {
 
             let cut_node = Node::int(rep.last_seq);
             let use_step = |closure: &str, body_nodes: Vec<Node>| {
-                Node::object(vec![
+                let mut fields = vec![
                     m("stream", s(&self.id)),
                     m("purpose", s(req.purpose.as_str())),
                     m("protection_state", s("verified")),
                     m("protection_cut", cut_node.clone()),
                     m("current_cut", cut_node.clone()),
-                    m("inherited_block", Node::boolean(false)),
+                    m("inherited_block", Node::boolean(rep.st.has_ancestor_hold())),
                     m("selection", Node::array(sel.iter().map(pin_node).collect())),
                     m(
                         "omitted",
@@ -1486,7 +1662,15 @@ impl Stream<'_> {
                     ),
                     m("closure", s(closure)),
                     m("bodies", Node::array(body_nodes)),
-                ])
+                ];
+                if rep.continues.is_some() {
+                    if let Ok(src_dig) = rep.st.source_manifest_digest() {
+                        if !src_dig.is_empty() {
+                            fields.push(m("source_state_digest", s(&src_dig)));
+                        }
+                    }
+                }
+                Node::object(fields)
             };
             // The refusal, if any, of a use step.
             let refusal = |step: &Node| -> Option<ReleaseResult> {

@@ -56,40 +56,75 @@ type authInput struct {
 	Digest string `json:"digest"`
 }
 
+type continuesInput struct {
+	Capability string `json:"capability"`
+	Stream     string `json:"stream"`
+	CutSeq     uint64 `json:"cut_seq"`
+	CutDigest  string `json:"cut_digest"`
+}
+
+type sourcePinInput struct {
+	Capability string          `json:"capability"`
+	Pin        recordprims.Pin `json:"pin"`
+}
+
+type compactedRecordInput struct {
+	Record         json.RawMessage `json:"record"`
+	SourcePin      recordprims.Pin `json:"source_pin"`
+	IdempotencyKey string          `json:"idempotency_key"`
+}
+
 type stepInput struct {
-	Op                  string            `json:"op"`
-	Handle              string            `json:"handle,omitempty"`
-	Subdir              string            `json:"subdir,omitempty"`
-	At                  string            `json:"at,omitempty"`
-	WindowMS            *int64            `json:"window_ms,omitempty"`
-	BodyRemovalStream   string            `json:"body_removal_stream,omitempty"`
-	PendingBodyTTLMS    *int64            `json:"pending_body_ttl_ms,omitempty"`
-	LockTimeoutMS       *int64            `json:"lock_timeout_ms,omitempty"`
-	DataUTF8            string            `json:"data_utf8,omitempty"`
-	DataHex             string            `json:"data_hex,omitempty"`
-	MediaType           string            `json:"media_type,omitempty"`
-	Digest              string            `json:"digest,omitempty"`
-	Length              int64             `json:"length,omitempty"`
-	CompleteIncarnation *uint64           `json:"complete_incarnation,omitempty"`
-	Reason              string            `json:"reason,omitempty"`
-	Provenance          *provInput        `json:"provenance,omitempty"`
-	Authorization       *authInput        `json:"authorization,omitempty"`
-	Input               string            `json:"input,omitempty"`
-	Rel                 string            `json:"rel,omitempty"`
-	Mode                *uint32           `json:"mode,omitempty"`
-	Stream              string            `json:"stream,omitempty"`
-	StreamMode          string            `json:"stream_mode,omitempty"`
-	Record              json.RawMessage   `json:"record,omitempty"`
-	Key                 string            `json:"key,omitempty"`
-	RecordID            string            `json:"record_id,omitempty"`
-	AttemptedAt         string            `json:"attempted_at,omitempty"`
-	Purpose             string            `json:"purpose,omitempty"`
-	Closure             string            `json:"closure,omitempty"`
-	Request             json.RawMessage   `json:"request,omitempty"`
-	RetireWithEmptyKey  bool              `json:"retire_with_empty_key,omitempty"`
-	Selection           []recordprims.Pin `json:"selection,omitempty"`
-	Pin                 *recordprims.Pin  `json:"pin,omitempty"`
-	NoSink              bool              `json:"no_sink,omitempty"`
+	Op                            string                 `json:"op"`
+	Handle                        string                 `json:"handle,omitempty"`
+	Subdir                        string                 `json:"subdir,omitempty"`
+	At                            string                 `json:"at,omitempty"`
+	WindowMS                      *int64                 `json:"window_ms,omitempty"`
+	BodyRemovalStream             string                 `json:"body_removal_stream,omitempty"`
+	PendingBodyTTLMS              *int64                 `json:"pending_body_ttl_ms,omitempty"`
+	LockTimeoutMS                 *int64                 `json:"lock_timeout_ms,omitempty"`
+	DataUTF8                      string                 `json:"data_utf8,omitempty"`
+	DataHex                       string                 `json:"data_hex,omitempty"`
+	MediaType                     string                 `json:"media_type,omitempty"`
+	Digest                        string                 `json:"digest,omitempty"`
+	Length                        int64                  `json:"length,omitempty"`
+	CompleteIncarnation           *uint64                `json:"complete_incarnation,omitempty"`
+	Reason                        string                 `json:"reason,omitempty"`
+	Provenance                    *provInput             `json:"provenance,omitempty"`
+	Authorization                 *authInput             `json:"authorization,omitempty"`
+	Input                         string                 `json:"input,omitempty"`
+	Rel                           string                 `json:"rel,omitempty"`
+	Mode                          *uint32                `json:"mode,omitempty"`
+	Stream                        string                 `json:"stream,omitempty"`
+	StreamMode                    string                 `json:"stream_mode,omitempty"`
+	Continues                     *continuesInput        `json:"continues,omitempty"`
+	ImportedFrom                  *sourcePinInput        `json:"imported_from,omitempty"`
+	Record                        json.RawMessage        `json:"record,omitempty"`
+	Key                           string                 `json:"key,omitempty"`
+	RecordID                      string                 `json:"record_id,omitempty"`
+	AttemptedAt                   string                 `json:"attempted_at,omitempty"`
+	Purpose                       string                 `json:"purpose,omitempty"`
+	Closure                       string                 `json:"closure,omitempty"`
+	Request                       json.RawMessage        `json:"request,omitempty"`
+	RetireWithEmptyKey            bool                   `json:"retire_with_empty_key,omitempty"`
+	Selection                     []recordprims.Pin      `json:"selection,omitempty"`
+	Pin                           *recordprims.Pin       `json:"pin,omitempty"`
+	NoSink                        bool                   `json:"no_sink,omitempty"`
+	SourceStream                  string                 `json:"source_stream,omitempty"`
+	DestinationStream             string                 `json:"destination_stream,omitempty"`
+	PredecessorStream             string                 `json:"predecessor_stream,omitempty"`
+	SuccessorStream               string                 `json:"successor_stream,omitempty"`
+	Records                       []compactedRecordInput `json:"records,omitempty"`
+	AllowDropUnretired            bool                   `json:"allow_drop_unretired,omitempty"`
+	PendingObligations            []string               `json:"pending_obligations,omitempty"`
+	Note                          string                 `json:"note,omitempty"`
+	ReclaimPredecessor            bool                   `json:"reclaim_predecessor,omitempty"`
+	ArchiveSubdir                 string                 `json:"archive_subdir,omitempty"`
+	SourceCutSeq                  uint64                 `json:"source_cut_seq,omitempty"`
+	SourceCutDigest               string                 `json:"source_cut_digest,omitempty"`
+	SourceStateDigest             string                 `json:"source_state_digest,omitempty"`
+	DestinationCutSeq             uint64                 `json:"destination_cut_seq,omitempty"`
+	DestinationAppliedStateDigest string                 `json:"destination_applied_state_digest,omitempty"`
 }
 
 type stepOutput struct {
@@ -131,6 +166,7 @@ func classifyErr(op string, err error) stepOutput {
 	}
 	var ji *recordprims.ErrJournalInvalid
 	var bi *recordprims.ErrBodyIncomplete
+	var ci *recordprims.ErrCompactionIncomplete
 	var dt *recordprims.ErrDamagedTail
 	var ioe *recordprims.IOError
 	switch {
@@ -152,6 +188,9 @@ func classifyErr(op string, err error) stepOutput {
 	case errors.As(err, &bi):
 		out.ErrorCode = "body_incomplete"
 		out.State = bi.State
+	case errors.As(err, &ci):
+		out.ErrorCode = "compaction_incomplete"
+		out.State = ci.Phase
 	case errors.Is(err, recordprims.ErrClockRegression):
 		out.ErrorCode = "clock_regression"
 	case errors.Is(err, recordprims.ErrStreamSealed):
@@ -494,12 +533,14 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			cleanErr := fmt.Errorf("recordprims: discarding staged body after %w: %w", recordprims.ErrSchema, &recordprims.IOError{Op: "unlink", Class: "permission"})
 			results = append(results, classifyErr(st.Op, cleanErr))
 
-		case "open_stream", "open_existing_stream", "append", "retire", "protect", "head", "revisions", "reconcile", "release", "read_served":
+		case "open_stream", "open_existing_stream", "append", "retire", "protect", "head", "revisions", "reconcile", "release", "read_served",
+			"continuation_state", "establish_restrictions", "resolve_source_pin", "stream_storage_usage",
+			"seal_stream", "verify_stream_seal", "seal_and_compact_stream", "reclaim_sealed_ancestor", "store_storage_usage":
 			he, ok := handles[hname]
 			if !ok {
 				return scenarioOutput{}, fmt.Errorf("unknown handle %q", hname)
 			}
-			data, err := runStreamOp(ctx, he, st)
+			data, err := runStreamOp(ctx, storeDir, he, st)
 			if err != nil {
 				results = append(results, classifyErr(st.Op, err))
 				continue
@@ -581,16 +622,263 @@ func (c *collectSink) Frame(_ context.Context, h recordprims.FrameHeader, r io.R
 	return nil
 }
 
-func runStreamOp(ctx context.Context, he *handleEntry, st stepInput) (any, error) {
+func provFromInput(p *provInput) recordprims.Provenance {
+	if p == nil {
+		return recordprims.Provenance{}
+	}
+	return recordprims.Provenance{
+		ActorKind:  p.ActorKind,
+		Actor:      p.Actor,
+		Supervisor: p.Supervisor,
+		Model:      p.Model,
+		Tool:       p.Tool,
+	}
+}
+
+func authFromInput(a *authInput) recordprims.Authorization {
+	if a == nil {
+		return recordprims.Authorization{}
+	}
+	return recordprims.Authorization{Ref: a.Ref, Digest: a.Digest}
+}
+
+func sourcePinData(sp recordprims.SourcePin) map[string]any {
+	return map[string]any{"capability": sp.Capability, "pin": pinData(sp.Pin)}
+}
+
+func continuesData(c recordprims.Continues) map[string]any {
+	return map[string]any{
+		"capability": c.Capability,
+		"stream":     c.Stream,
+		"cut_seq":    c.CutSeq,
+		"cut_digest": c.CutDigest,
+	}
+}
+
+func provData(p recordprims.Provenance) map[string]any {
+	out := map[string]any{"actor_kind": p.ActorKind, "actor": p.Actor}
+	if p.Supervisor != "" {
+		out["supervisor"] = p.Supervisor
+	}
+	if p.Model != "" {
+		out["model"] = p.Model
+	}
+	if p.Tool != "" {
+		out["tool"] = p.Tool
+	}
+	return out
+}
+
+func sealData(s recordprims.StreamSeal) map[string]any {
+	anc := make([]map[string]any, 0, len(s.AncestorSeals))
+	for _, a := range s.AncestorSeals {
+		anc = append(anc, map[string]any{
+			"store":       a.Store,
+			"capability":  a.Capability,
+			"stream":      a.Stream,
+			"cut_seq":     a.CutSeq,
+			"seal_digest": a.SealDigest,
+		})
+	}
+	return map[string]any{
+		"v":                                     s.V,
+		"store":                                 s.Store,
+		"capability":                            s.Capability,
+		"stream":                                s.Stream,
+		"cut_seq":                               s.CutSeq,
+		"cut_digest":                            s.CutDigest,
+		"effective_restriction_manifest_digest": s.EffectiveRestrictionManifestDigest,
+		"ancestor_seals":                        anc,
+		"trust_profile":                         map[string]any{"id": s.TrustProfile.ID, "version": s.TrustProfile.Version},
+		"sealed_at":                             s.SealedAt,
+		"provenance":                            provData(s.Provenance),
+		"authorization":                         map[string]any{"ref": s.Authorization.Ref, "digest": s.Authorization.Digest},
+		"seal_digest":                           s.SealDigest,
+	}
+}
+
+func reclaimData(r recordprims.ReclaimResult) map[string]any {
+	out := map[string]any{
+		"outcome":                 string(r.Outcome),
+		"predecessor_stream":      r.PredecessorStream,
+		"successor_stream":        r.SuccessorStream,
+		"reclaimed_journal_bytes": r.ReclaimedJournalBytes,
+		"reclaimed_index_bytes":   r.ReclaimedIndexBytes,
+	}
+	if r.RefusalReason != "" {
+		out["refusal_reason"] = string(r.RefusalReason)
+	}
+	if r.SealDigest != "" {
+		out["seal_digest"] = r.SealDigest
+	}
+	if r.ArchivedJournalPath != "" {
+		out["archived_journal_name"] = filepath.Base(r.ArchivedJournalPath)
+	}
+	if r.ArchivedSealPath != "" {
+		out["archived_seal_name"] = filepath.Base(r.ArchivedSealPath)
+	}
+	return out
+}
+
+func streamUsageData(u recordprims.StreamStorageUsage) map[string]any {
+	return map[string]any{
+		"stream":                         u.Stream,
+		"sealed":                         u.Sealed,
+		"reclaimed":                      u.Reclaimed,
+		"logical_journal_bytes":          u.LogicalJournalBytes,
+		"derived_index_bytes":            u.DerivedIndexBytes,
+		"seal_metadata_bytes":            u.SealMetadataBytes,
+		"temp_rewrite_bytes":             u.TempRewriteBytes,
+		"max_single_index_rewrite_bytes": u.MaxSingleIndexRewriteBytes,
+		"physical_allocated_bytes":       u.PhysicalAllocatedBytes,
+	}
+}
+
+func runStreamOp(ctx context.Context, storeDir string, he *handleEntry, st stepInput) (any, error) {
+	switch st.Op {
+	case "seal_stream":
+		res, err := he.store.SealStream(ctx, recordprims.SealStreamRequest{
+			Stream:             st.Stream,
+			Provenance:         provFromInput(st.Provenance),
+			Authorization:      authFromInput(st.Authorization),
+			PendingObligations: st.PendingObligations,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"outcome": string(res.Outcome)}
+		if res.RefusalReason != "" {
+			out["refusal_reason"] = string(res.RefusalReason)
+		}
+		if res.Seal != nil {
+			out["seal"] = sealData(*res.Seal)
+		}
+		return out, nil
+
+	case "verify_stream_seal":
+		seal, found, err := he.store.VerifyStreamSeal(st.Stream)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return map[string]any{"found": false}, nil
+		}
+		return map[string]any{"found": true, "seal": sealData(seal)}, nil
+
+	case "seal_and_compact_stream":
+		recs := make([]recordprims.CompactedRecord, 0, len(st.Records))
+		for _, cr := range st.Records {
+			recs = append(recs, recordprims.CompactedRecord{
+				Record:         cr.Record,
+				SourcePin:      cr.SourcePin,
+				IdempotencyKey: cr.IdempotencyKey,
+			})
+		}
+		archDir := ""
+		if st.ArchiveSubdir != "" {
+			archDir = resolveDir(storeDir, st.ArchiveSubdir)
+		}
+		res, err := he.store.SealAndCompactStream(ctx, recordprims.CompactionRequest{
+			SourceStream:       st.SourceStream,
+			DestinationStream:  st.DestinationStream,
+			Mode:               recordprims.Mode(st.StreamMode),
+			Records:            recs,
+			AllowDropUnretired: st.AllowDropUnretired,
+			PendingObligations: st.PendingObligations,
+			Reviewer:           provFromInput(st.Provenance),
+			Authorization:      authFromInput(st.Authorization),
+			Note:               st.Note,
+			ReclaimPredecessor: st.ReclaimPredecessor,
+			ArchiveDir:         archDir,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"outcome": string(res.Outcome)}
+		if res.RefusalReason != "" {
+			out["refusal_reason"] = string(res.RefusalReason)
+		}
+		if res.Seal != nil {
+			out["seal"] = sealData(*res.Seal)
+		}
+		if res.Continues != nil {
+			out["continues"] = continuesData(*res.Continues)
+		}
+		if len(res.ImportedPins) > 0 {
+			imps := make([]map[string]any, 0, len(res.ImportedPins))
+			for _, m := range res.ImportedPins {
+				imps = append(imps, map[string]any{
+					"source_pin":      pinData(m.SourcePin),
+					"destination_pin": pinData(m.DestinationPin),
+				})
+			}
+			out["imported_pins"] = imps
+		}
+		if res.ReviewSeq != 0 {
+			out["review_seq"] = res.ReviewSeq
+		}
+		if res.Reclaimed != nil {
+			out["reclaimed"] = reclaimData(*res.Reclaimed)
+		}
+		return out, nil
+
+	case "reclaim_sealed_ancestor":
+		archDir := ""
+		if st.ArchiveSubdir != "" {
+			archDir = resolveDir(storeDir, st.ArchiveSubdir)
+		}
+		res, err := he.store.ReclaimSealedAncestor(ctx, recordprims.ReclaimRequest{
+			PredecessorStream:  st.PredecessorStream,
+			SuccessorStream:    st.SuccessorStream,
+			ArchiveDir:         archDir,
+			PendingObligations: st.PendingObligations,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return reclaimData(res), nil
+
+	case "store_storage_usage":
+		u, err := he.store.StorageUsage()
+		if err != nil {
+			return nil, err
+		}
+		streams := make([]map[string]any, 0, len(u.Streams))
+		for _, su := range u.Streams {
+			streams = append(streams, streamUsageData(su))
+		}
+		return map[string]any{
+			"logical_journal_bytes":          u.LogicalJournalBytes,
+			"active_logical_journal_bytes":   u.ActiveLogicalJournalBytes,
+			"sealed_logical_journal_bytes":   u.SealedLogicalJournalBytes,
+			"derived_index_bytes":            u.DerivedIndexBytes,
+			"seal_metadata_bytes":            u.SealMetadataBytes,
+			"body_bytes":                     u.BodyBytes,
+			"temp_rewrite_bytes":             u.TempRewriteBytes,
+			"max_single_index_rewrite_bytes": u.MaxSingleIndexRewriteBytes,
+			"physical_allocated_bytes":       u.PhysicalAllocatedBytes,
+			"streams":                        streams,
+		}, nil
+	}
+
 	if st.Op == "open_stream" || st.Op == "open_existing_stream" {
+		var opts []recordprims.StreamOption
+		if st.Continues != nil {
+			opts = append(opts, recordprims.WithContinues(recordprims.Continues{
+				Capability: st.Continues.Capability,
+				Stream:     st.Continues.Stream,
+				CutSeq:     st.Continues.CutSeq,
+				CutDigest:  st.Continues.CutDigest,
+			}))
+		}
 		var (
 			s   *recordprims.Stream
 			err error
 		)
 		if st.Op == "open_existing_stream" {
-			s, err = he.store.OpenExistingStream(st.Stream, recordprims.Mode(st.StreamMode))
+			s, err = he.store.OpenExistingStream(st.Stream, recordprims.Mode(st.StreamMode), opts...)
 		} else {
-			s, err = he.store.OpenStream(st.Stream, recordprims.Mode(st.StreamMode))
+			s, err = he.store.OpenStream(st.Stream, recordprims.Mode(st.StreamMode), opts...)
 		}
 		if err != nil {
 			return nil, err
@@ -604,7 +892,14 @@ func runStreamOp(ctx context.Context, he *handleEntry, st stepInput) (any, error
 	}
 	switch st.Op {
 	case "append":
-		r, err := s.Append(ctx, recordprims.Write{Record: st.Record, IdempotencyKey: st.Key})
+		w := recordprims.Write{Record: st.Record, IdempotencyKey: st.Key}
+		if st.ImportedFrom != nil {
+			w.ImportedFrom = &recordprims.SourcePin{
+				Capability: st.ImportedFrom.Capability,
+				Pin:        st.ImportedFrom.Pin,
+			}
+		}
+		r, err := s.Append(ctx, w)
 		if err != nil {
 			return nil, err
 		}
@@ -653,7 +948,11 @@ func runStreamOp(ctx context.Context, he *handleEntry, st stepInput) (any, error
 		if !found {
 			return map[string]any{"found": false}, nil
 		}
-		return map[string]any{"found": true, "pin": pinData(info.Pin), "retired": info.Retired}, nil
+		out := map[string]any{"found": true, "pin": pinData(info.Pin), "retired": info.Retired}
+		if info.ImportedFrom != nil {
+			out["imported_from"] = sourcePinData(*info.ImportedFrom)
+		}
+		return out, nil
 	case "revisions":
 		revs, err := s.Revisions(st.RecordID)
 		if err != nil {
@@ -667,6 +966,9 @@ func runStreamOp(ctx context.Context, he *handleEntry, st stepInput) (any, error
 			}
 			if rv.Supersedes != nil {
 				m["supersedes"] = pinData(*rv.Supersedes)
+			}
+			if rv.ImportedFrom != nil {
+				m["imported_from"] = sourcePinData(*rv.ImportedFrom)
 			}
 			out = append(out, m)
 		}
@@ -741,6 +1043,72 @@ func runStreamOp(ctx context.Context, he *handleEntry, st stepInput) (any, error
 			out["frame_in_flight"] = *res.FrameInFlight
 		}
 		return out, nil
+	case "continuation_state":
+		cs, err := s.ContinuationState()
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{
+			"is_continuation":                  cs.IsContinuation,
+			"review_pending":                   cs.ReviewPending,
+			"destination_applied_state_digest": cs.DestinationAppliedStateDigest,
+			"destination_cut_seq":              cs.DestinationCutSeq,
+			"source_sealed":                    cs.SourceSealed,
+		}
+		if cs.Continues != nil {
+			out["continues"] = continuesData(*cs.Continues)
+		}
+		if cs.SourceStateDigest != "" {
+			out["source_state_digest"] = cs.SourceStateDigest
+		}
+		if cs.SourceSealDigest != "" {
+			out["source_seal_digest"] = cs.SourceSealDigest
+		}
+		if cs.LastReviewSeq != 0 {
+			out["last_review_seq"] = cs.LastReviewSeq
+		}
+		if cs.LastReviewAt != "" {
+			out["last_review_at"] = cs.LastReviewAt
+		}
+		return out, nil
+	case "establish_restrictions":
+		res, err := s.EstablishRestrictions(ctx, recordprims.RestrictionReview{
+			SourceCutSeq:                  st.SourceCutSeq,
+			SourceCutDigest:               st.SourceCutDigest,
+			SourceStateDigest:             st.SourceStateDigest,
+			DestinationCutSeq:             st.DestinationCutSeq,
+			DestinationAppliedStateDigest: st.DestinationAppliedStateDigest,
+			Reviewer:                      provFromInput(st.Provenance),
+			Authorization:                 authFromInput(st.Authorization),
+			Note:                          st.Note,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"outcome": string(res.Outcome),
+			"seq":     res.Seq,
+			"at":      res.At,
+		}, nil
+	case "resolve_source_pin":
+		var pin recordprims.Pin
+		if st.Pin != nil {
+			pin = *st.Pin
+		}
+		resolved, found, err := s.ResolveSourcePin(pin)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return map[string]any{"found": false}, nil
+		}
+		return map[string]any{"found": true, "pin": pinData(resolved)}, nil
+	case "stream_storage_usage":
+		u, err := s.StorageUsage()
+		if err != nil {
+			return nil, err
+		}
+		return streamUsageData(u), nil
 	}
 	return nil, fmt.Errorf("unsupported stream op %q", st.Op)
 }

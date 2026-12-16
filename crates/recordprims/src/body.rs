@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{DamagedTailKind, Error, IoClass};
 use crate::instant::{format_instant, parse_instant, Instant};
-use crate::journal::{self, BodyKey, SourceInput};
+use crate::journal::{self, BodyKey};
 use crate::shape::{self, REASON_SHAPE};
 use crate::store::{
     fill_random, hex_encode, map_jfile_err, read_file_verified, stream_hash, stream_journal_file,
@@ -921,37 +921,9 @@ impl StoreInner {
                     name: "reason".into(),
                     value: Node::string(r.reason.as_str()),
                 });
-                let mut prov_fields = vec![
-                    Member {
-                        name: "actor_kind".into(),
-                        value: Node::string(r.provenance.actor_kind.clone()),
-                    },
-                    Member {
-                        name: "actor".into(),
-                        value: Node::string(r.provenance.actor.clone()),
-                    },
-                ];
-                if !r.provenance.supervisor.is_empty() {
-                    prov_fields.push(Member {
-                        name: "supervisor".into(),
-                        value: Node::string(r.provenance.supervisor.clone()),
-                    });
-                }
-                if !r.provenance.model.is_empty() {
-                    prov_fields.push(Member {
-                        name: "model".into(),
-                        value: Node::string(r.provenance.model.clone()),
-                    });
-                }
-                if !r.provenance.tool.is_empty() {
-                    prov_fields.push(Member {
-                        name: "tool".into(),
-                        value: Node::string(r.provenance.tool.clone()),
-                    });
-                }
                 fields.push(Member {
                     name: "provenance".into(),
-                    value: Node::object(prov_fields),
+                    value: provenance_node(&r.provenance),
                 });
                 if let Some(ref auth) = r.authorization {
                     fields.push(Member {
@@ -1033,7 +1005,26 @@ impl StoreInner {
             if sh == desig_hash {
                 continue;
             }
-            let Some(st) = self.replay_sharing_stream_dir(&sh, &mut HashSet::new()) else {
+            let sdir = format!("{DIR_STREAMS}/{sh}");
+            match self.exists(&format!("{sdir}/reclaimed.json")) {
+                Err(_) => return Ok(Some(RemoveBodyOutcome::ProtectionUnknown)),
+                Ok(true) => {
+                    let Some((held, refd)) =
+                        self.check_reclaimed_stream_dir_for_removal(&sh, &target)
+                    else {
+                        return Ok(Some(RemoveBodyOutcome::ProtectionUnknown));
+                    };
+                    if held {
+                        any_held = true;
+                    }
+                    if refd {
+                        any_referenced = true;
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            let Some(st) = self.replay_sharing_stream_dir(&sh) else {
                 return Ok(Some(RemoveBodyOutcome::ProtectionUnknown));
             };
             if st.body_held(&target) {
@@ -1057,14 +1048,11 @@ impl StoreInner {
         Ok(None)
     }
 
-    fn replay_sharing_stream_dir(
+    pub(crate) fn replay_source_stream_dir(
         &self,
         sh: &str,
-        seen: &mut HashSet<String>,
-    ) -> Option<journal::State> {
-        if seen.len() > 16 || !seen.insert(sh.to_owned()) {
-            return None;
-        }
+        seen: &HashSet<String>,
+    ) -> Option<(journal::State, bool)> {
         let sdir = format!("{DIR_STREAMS}/{sh}");
         if self.exists(&format!("{sdir}/SEALED")).unwrap_or(true) {
             return None;
@@ -1095,17 +1083,36 @@ impl StoreInner {
         if stream_hash(st.stream()) != sh {
             return None;
         }
+        let mut sealed_final = false;
+        match self.exists(&format!("{sdir}/stream-seal.json")) {
+            Err(_) => return None,
+            Ok(true) => {
+                let last_seq = i64::try_from(st.len()).ok()?;
+                if !self.verify_sealed_stream_state(st.stream(), &st, last_seq) {
+                    return None;
+                }
+                sealed_final = true;
+            }
+            Ok(false) => {}
+        }
+        Some((st, sealed_final))
+    }
+
+    pub(crate) fn replay_sharing_stream_dir(&self, sh: &str) -> Option<journal::State> {
+        let mut seen = HashSet::new();
+        seen.insert(sh.to_owned());
+        let (st, _) = self.replay_source_stream_dir(sh, &seen)?;
         if st.review_pending() {
             return None;
         }
         Some(st)
     }
 
-    fn attach_continuation_chain(
+    pub(crate) fn attach_continuation_chain(
         &self,
         dst: &mut journal::State,
         cont: &Node,
-        seen: &mut HashSet<String>,
+        seen: &HashSet<String>,
     ) -> bool {
         if cont.kind != Kind::Object || seen.len() > 16 {
             return false;
@@ -1121,21 +1128,35 @@ impl StoreInner {
             return false;
         }
         let src_hash = stream_hash(&stream_node.str_val);
-        if src_hash == stream_hash(&self.profile.runtime.body_removal_stream) {
+        if seen.contains(&src_hash)
+            || src_hash == stream_hash(&self.profile.runtime.body_removal_stream)
+        {
             return false;
         }
-        let Some(src_st) = self.replay_sharing_stream_dir(&src_hash, seen) else {
+        let mut next_seen = seen.clone();
+        next_seen.insert(src_hash.clone());
+        let sdir = format!("{DIR_STREAMS}/{src_hash}");
+        match self.exists(&format!("{sdir}/reclaimed.json")) {
+            Err(_) => return false,
+            Ok(true) => {
+                let Some(summary) =
+                    self.verify_reclaimed_predecessor_dir(&stream_node.str_val, &next_seen)
+                else {
+                    return false;
+                };
+                return dst.set_sealed_source(summary).is_ok();
+            }
+            Ok(false) => {}
+        }
+        let Some((src_st, sealed_final)) = self.replay_source_stream_dir(&src_hash, &next_seen)
+        else {
             return false;
         };
         if src_st.stream() != stream_node.str_val {
             return false;
         }
-        let src_arr = Node::array(src_st.journal().to_vec());
-        dst.set_source_chain(SourceInput {
-            source_journal: Some(src_arr),
-            ..SourceInput::default()
-        })
-        .is_ok()
+        dst.attach_verified_source_state(src_st, sealed_final)
+            .is_ok()
     }
 
     fn unexpired_lease(&self, h: &str) -> Result<bool, ()> {
@@ -1241,12 +1262,44 @@ fn valid_media_token(tok: &str) -> bool {
     })
 }
 
-fn valid_wire_string(s: &str, min_cp: usize, max_cp: usize) -> bool {
+pub(crate) fn provenance_node(p: &Provenance) -> Node {
+    let mut fields = vec![
+        Member {
+            name: "actor_kind".into(),
+            value: Node::string(p.actor_kind.clone()),
+        },
+        Member {
+            name: "actor".into(),
+            value: Node::string(p.actor.clone()),
+        },
+    ];
+    if !p.supervisor.is_empty() {
+        fields.push(Member {
+            name: "supervisor".into(),
+            value: Node::string(p.supervisor.clone()),
+        });
+    }
+    if !p.model.is_empty() {
+        fields.push(Member {
+            name: "model".into(),
+            value: Node::string(p.model.clone()),
+        });
+    }
+    if !p.tool.is_empty() {
+        fields.push(Member {
+            name: "tool".into(),
+            value: Node::string(p.tool.clone()),
+        });
+    }
+    Node::object(fields)
+}
+
+pub(crate) fn valid_wire_string(s: &str, min_cp: usize, max_cp: usize) -> bool {
     let n = s.chars().count();
     n >= min_cp && n <= max_cp
 }
 
-fn valid_provenance(p: &Provenance) -> bool {
+pub(crate) fn valid_provenance(p: &Provenance) -> bool {
     if !matches!(p.actor_kind.as_str(), "human" | "agent" | "process") {
         return false;
     }
@@ -1273,7 +1326,7 @@ fn valid_auth_ref(s: &str) -> bool {
         .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'-'))
 }
 
-fn valid_authorization(a: Option<&Authorization>) -> bool {
+pub(crate) fn valid_authorization(a: Option<&Authorization>) -> bool {
     let Some(auth) = a else {
         return true;
     };

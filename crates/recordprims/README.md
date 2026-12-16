@@ -8,13 +8,20 @@ stable record identity, exact revisions bound to digests, keyed idempotent
 writes, typed receipts, and use restrictions (holds) that block serving,
 export and reuse while keeping records readable for authorized audit.
 
-The crate is a preview. It implements the verified store root, the store
-lock, content-addressed bodies and plain streams: `open` and `open_existing`,
-`open_stream` and `open_existing_stream` (borrowed `Stream` and `Arc`-backed
-`OwnedStream`), `append`, `retire`, `protect`, `head`, `revisions`,
-`reconcile`, `release` and `read_served`. Continuations and compaction are
-implemented in the Go module and come to this crate in later releases. Stores
-written by either implementation open in the other.
+The crate implements the full local-filesystem `recordprims-fs/v2` store at
+parity with the pure-Go implementation, passing all 400 vectors of the pinned
+`durable-record/v1` conformance suite: verified store root, store lock,
+content-addressed bodies with designated-stream lifecycle and removal
+eligibility, plain and continuation streams (`open`, `open_existing`,
+`open_stream`, `open_existing_stream`, borrowed `Stream` and `Arc`-backed
+`OwnedStream`, `append`, `retire`, `protect`, `head`, `revisions`, `reconcile`,
+`release`, `read_served`), restriction review (`continuation_state`,
+`establish_restrictions`), detached stream seals (`seal_stream`,
+`verify_stream_seal`), sealed-continuation compaction with predecessor
+reclamation (`seal_and_compact_stream`, `reclaim_sealed_ancestor`,
+`resolve_source_pin`), and storage usage accounting (`storage_usage`). Stores
+written by either implementation open in the other without rewriting indexes.
+The experimental `collection` package remains Go-only.
 
 The project home, the Go module, the changelog and the design records are at
 <https://github.com/3leaps/recordprims>.

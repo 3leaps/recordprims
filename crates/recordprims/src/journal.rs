@@ -11,6 +11,7 @@ mod seal;
 
 #[cfg(test)]
 pub(crate) use recovery::RecoveryInput;
+pub(crate) use seal::verify_manifest_preimage_has_holds;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -600,6 +601,55 @@ pub(crate) struct LiveKey {
     pub receipt: Node,
 }
 
+/// Prefix digest and effective restriction manifest digest of one complete
+/// cut on a sealed-and-reclaimed predecessor stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SealedCutInfo {
+    pub cut_seq: i64,
+    pub cut_digest: String,
+    pub manifest_digest: String,
+}
+
+/// Verified sealed predecessor summary used when the predecessor's raw journal
+/// has been reclaimed after restriction review.
+#[derive(Debug, Clone)]
+pub(crate) struct SealedSourceSummary {
+    pub capability: String,
+    pub stream: String,
+    pub cut_seq: i64,
+    pub cut_digest: String,
+    pub effective_restriction_manifest_digest: String,
+    pub known_pins: HashSet<Pin>,
+    pub known_pin_seq: HashMap<Pin, i64>,
+    pub historical_cuts: Vec<SealedCutInfo>,
+    pub has_ancestor_hold: bool,
+}
+
+impl SealedSourceSummary {
+    fn cut_at(&self, cut_seq: i64) -> Option<SealedCutInfo> {
+        if cut_seq == self.cut_seq {
+            return Some(SealedCutInfo {
+                cut_seq: self.cut_seq,
+                cut_digest: self.cut_digest.clone(),
+                manifest_digest: self.effective_restriction_manifest_digest.clone(),
+            });
+        }
+        self.historical_cuts
+            .iter()
+            .find(|ci| ci.cut_seq == cut_seq)
+            .cloned()
+    }
+}
+
+/// Imported source revision pin paired with its destination revision pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImportedPinBinding {
+    pub source_capability: String,
+    pub source_pin: Pin,
+    pub destination_pin: Pin,
+    pub seq: i64,
+}
+
 #[derive(Debug, Clone)]
 struct ImportItem {
     seq: i64,
@@ -636,6 +686,7 @@ pub(crate) struct State {
     retired: HashSet<String>,
     restricted_at: Vec<i64>,
     source: Vec<Node>,
+    sealed_source: Option<SealedSourceSummary>,
     continues: Option<Node>,
     imports: Vec<ImportItem>,
     review: Option<Node>,
@@ -709,6 +760,7 @@ impl State {
             retired: HashSet::new(),
             restricted_at: Vec::new(),
             source: Vec::new(),
+            sealed_source: None,
             continues: None,
             imports: Vec::new(),
             review: None,
@@ -1139,7 +1191,11 @@ impl State {
         if self.upstream_unobserved {
             return Ok(true);
         }
-        let sm_dig = source_manifest(&self.source)?;
+        let sm_dig = if let Some(ref ss) = self.sealed_source {
+            ss.effective_restriction_manifest_digest.clone()
+        } else {
+            source_manifest(&self.source)?
+        };
         if !present(r, "source_state_digest") {
             return Ok(true);
         }
@@ -1826,6 +1882,15 @@ impl State {
                 return Ok(false);
             }
         }
+        if let Some(ref ss) = self.sealed_source {
+            let rev_src_dig = str_of(review, "source_state_digest")?;
+            if rev_src_dig != ss.effective_restriction_manifest_digest {
+                return Ok(false);
+            }
+            return Ok(self.source_seal_final
+                && !self.upstream_unobserved
+                && !self.upstream_uncurrent_sealed);
+        }
         let sm_dig = source_manifest(&self.source)?;
         let rev_src_dig = str_of(review, "source_state_digest")?;
         if sm_dig != rev_src_dig {
@@ -1844,7 +1909,64 @@ impl State {
     }
 
     fn source_cut(&self, cut: &Node) -> Result<Vec<Node>, Reject> {
-        if self.source.is_empty() || cut.kind != Kind::Object {
+        if cut.kind != Kind::Object {
+            return Err(reject(
+                REASON_CONTINUATION,
+                "missing source journal or invalid cut",
+            ));
+        }
+        if let Some(ref ss) = self.sealed_source {
+            let cut_cap = str_of(cut, "capability").map_err(|_| {
+                reject(
+                    REASON_CONTINUATION,
+                    "cut capability mismatch against sealed source",
+                )
+            })?;
+            if cut_cap != ss.capability {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    "cut capability mismatch against sealed source",
+                ));
+            }
+            let cut_stream = str_of(cut, "stream").map_err(|_| {
+                reject(
+                    REASON_CONTINUATION,
+                    "cut stream mismatch against sealed source",
+                )
+            })?;
+            if cut_stream != ss.stream {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    "cut stream mismatch against sealed source",
+                ));
+            }
+            let cut_seq = int_of(cut, "cut_seq").map_err(|_| {
+                reject(REASON_CONTINUATION, "cut_seq invalid against sealed source")
+            })?;
+            let Some(ci) = ss.cut_at(cut_seq) else {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    format!(
+                        "cut_seq {cut_seq} not found in sealed source (final cut_seq {})",
+                        ss.cut_seq
+                    ),
+                ));
+            };
+            let want_dig = str_of(cut, "cut_digest").map_err(|_| {
+                reject(
+                    REASON_CONTINUATION,
+                    "cut_digest mismatch against sealed source",
+                )
+            })?;
+            if want_dig != ci.cut_digest {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    "cut_digest mismatch against sealed source",
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        if self.source.is_empty() {
             return Err(reject(
                 REASON_CONTINUATION,
                 "missing source journal or invalid cut",
@@ -2004,24 +2126,57 @@ impl State {
                 "review cut_seq precedes opening cut",
             ));
         }
-        let open_dig = slice_digest(&prefix[..(cont_cut_seq as usize)])
-            .map_err(|_| reject(REASON_CONTINUATION, "opening prefix digest failed"))?;
-        let cont_dig = str_of(&continues, "cut_digest").unwrap_or("");
-        if open_dig != cont_dig {
-            return Err(reject(
-                REASON_CONTINUATION,
-                "opening prefix digest mismatch",
-            ));
-        }
-        let sm_dig = source_manifest(&prefix)
-            .map_err(|_| reject(REASON_CONTINUATION, "source manifest calculation failed"))?;
+        let (sm_dig, known): (String, HashSet<Pin>) = if let Some(ref ss) = self.sealed_source {
+            let cont_dig = str_of(&continues, "cut_digest").unwrap_or("");
+            let Some(open_ci) = ss.cut_at(cont_cut_seq) else {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    "opening prefix digest mismatch against sealed source",
+                ));
+            };
+            if cont_dig != open_ci.cut_digest {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    "opening prefix digest mismatch against sealed source",
+                ));
+            }
+            let Some(rev_ci) = ss.cut_at(src_cut_seq) else {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    "review cut_seq not found in sealed source",
+                ));
+            };
+            let known = if !ss.known_pin_seq.is_empty() {
+                ss.known_pin_seq
+                    .iter()
+                    .filter(|(p, &pseq)| ss.known_pins.contains(*p) && pseq <= src_cut_seq)
+                    .map(|(p, _)| p.clone())
+                    .collect()
+            } else {
+                ss.known_pins.clone()
+            };
+            (rev_ci.manifest_digest, known)
+        } else {
+            let open_dig = slice_digest(&prefix[..(cont_cut_seq as usize)])
+                .map_err(|_| reject(REASON_CONTINUATION, "opening prefix digest failed"))?;
+            let cont_dig = str_of(&continues, "cut_digest").unwrap_or("");
+            if open_dig != cont_dig {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    "opening prefix digest mismatch",
+                ));
+            }
+            let sm_dig = source_manifest(&prefix)
+                .map_err(|_| reject(REASON_CONTINUATION, "source manifest calculation failed"))?;
+            let known = source_pins(&prefix)
+                .map_err(|_| reject(REASON_CONTINUATION, "source pins failed"))?;
+            (sm_dig, known)
+        };
         let want_src_dig = str_of(e, "source_state_digest")
             .map_err(|_| reject(REASON_CONTINUATION, "source_state_digest mismatch"))?;
         if sm_dig != want_src_dig {
             return Err(reject(REASON_CONTINUATION, "source_state_digest mismatch"));
         }
-        let known =
-            source_pins(&prefix).map_err(|_| reject(REASON_CONTINUATION, "source pins failed"))?;
         for imp in &self.imports {
             if !known.contains(&imp.pin) {
                 return Err(reject(
@@ -2048,6 +2203,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_source_chain(&mut self, input: SourceInput) -> Result<(), Reject> {
         let first_spec = input
             .raw_source_journal
@@ -2059,6 +2215,7 @@ impl State {
         let anc_specs = input.raw_ancestors.as_ref().or(input.ancestors.as_ref());
         let (src, up, unobs, _) = chain_with_journals(first_spec, anc_specs, self.window)?;
         self.source = src;
+        self.sealed_source = None;
         self.upstream = up.map(Box::new);
         self.upstream_unobserved = unobs;
         self.upstream_uncurrent_sealed = false;
@@ -2068,6 +2225,218 @@ impl State {
             self.apply_case_source_seal(ss)?;
         }
         Ok(())
+    }
+
+    /// Attaches a verified sealed-and-reclaimed predecessor summary.
+    pub(crate) fn set_sealed_source(&mut self, ss: SealedSourceSummary) -> Result<(), Reject> {
+        if ss.capability != "contract: durable-record/v1"
+            || ss.stream.is_empty()
+            || ss.cut_seq < 1
+            || ss.cut_digest.is_empty()
+            || ss.effective_restriction_manifest_digest.is_empty()
+        {
+            return Err(reject(REASON_CONTINUATION, "invalid sealed source summary"));
+        }
+        let has_hold = ss.has_ancestor_hold;
+        self.sealed_source = Some(ss);
+        self.source.clear();
+        self.upstream = None;
+        self.upstream_unobserved = false;
+        self.upstream_uncurrent_sealed = false;
+        self.source_seal_final = true;
+        self.sealed_ancestor_hold = has_hold;
+        Ok(())
+    }
+
+    /// Attaches an already-replayed and verified source stream state.
+    pub(crate) fn attach_verified_source_state(
+        &mut self,
+        src_st: State,
+        sealed_final: bool,
+    ) -> Result<(), Reject> {
+        if src_st.journal.is_empty() {
+            return Err(reject(REASON_CONTINUATION, "empty verified source state"));
+        }
+        let upstream_uncurrent_sealed = sealed_final && src_st.review_pending();
+        let anc_hold = src_st.has_ancestor_hold();
+        self.source = src_st.journal.clone();
+        self.upstream = if src_st.continues.is_some() {
+            Some(Box::new(src_st))
+        } else {
+            None
+        };
+        self.upstream_unobserved = false;
+        self.upstream_uncurrent_sealed = upstream_uncurrent_sealed;
+        self.source_seal_final = sealed_final;
+        self.sealed_source = None;
+        self.sealed_ancestor_hold = anc_hold;
+        Ok(())
+    }
+
+    /// Stream's `{holds, retired, inherited}` manifest object and its digest.
+    pub(crate) fn effective_restriction_manifest(&self) -> Result<(Node, String), Reject> {
+        source_manifest_doc(&self.journal)
+    }
+
+    /// Stream's effective restriction manifest digest at the current journal tail.
+    pub(crate) fn effective_restriction_manifest_digest(&self) -> Result<String, Reject> {
+        source_manifest(&self.journal)
+    }
+
+    /// Destination applied restriction manifest digest (`{holds, retired}`).
+    pub(crate) fn applied_restriction_manifest_digest(&self) -> Result<String, Reject> {
+        applied_manifest(&self.journal)
+    }
+
+    /// Attached source stream's current effective restriction manifest digest.
+    pub(crate) fn source_manifest_digest(&self) -> Result<String, Reject> {
+        if let Some(ref ss) = self.sealed_source {
+            return Ok(ss.effective_restriction_manifest_digest.clone());
+        }
+        if self.source.is_empty() {
+            return Err(reject(REASON_CONTINUATION, "no source attached"));
+        }
+        source_manifest(&self.source)
+    }
+
+    /// Attached source stream's effective restriction manifest digest at `1..=cut_seq`.
+    pub(crate) fn source_manifest_digest_at(&self, cut_seq: i64) -> Result<String, Reject> {
+        if let Some(ref ss) = self.sealed_source {
+            let Some(ci) = ss.cut_at(cut_seq) else {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    format!("cut_seq {cut_seq} != sealed source cut_seq {}", ss.cut_seq),
+                ));
+            };
+            return Ok(ci.manifest_digest);
+        }
+        if !complete_cut(&self.source, cut_seq) {
+            return Err(reject(
+                REASON_CONTINUATION,
+                format!("cut_seq {cut_seq} is not a complete cut"),
+            ));
+        }
+        source_manifest(&self.source[..(cut_seq as usize)])
+    }
+
+    /// Attached source stream's prefix digest at `1..=cut_seq`.
+    pub(crate) fn source_cut_digest_at(&self, cut_seq: i64) -> Result<String, Reject> {
+        if let Some(ref ss) = self.sealed_source {
+            let Some(ci) = ss.cut_at(cut_seq) else {
+                return Err(reject(
+                    REASON_CONTINUATION,
+                    format!("cut_seq {cut_seq} != sealed source cut_seq {}", ss.cut_seq),
+                ));
+            };
+            return Ok(ci.cut_digest);
+        }
+        if !complete_cut(&self.source, cut_seq) {
+            return Err(reject(
+                REASON_CONTINUATION,
+                format!("cut_seq {cut_seq} is not a complete cut"),
+            ));
+        }
+        slice_digest(&self.source[..(cut_seq as usize)])
+    }
+
+    /// Prefix digest of `self.journal[..cut_seq]`.
+    pub(crate) fn cut_digest(&self, cut_seq: i64) -> Result<String, Reject> {
+        if cut_seq < 1 || cut_seq > (self.journal.len() as i64) {
+            return Err(reject(
+                REASON_CONTINUATION,
+                format!("cut_seq {cut_seq} out of range"),
+            ));
+        }
+        slice_digest(&self.journal[..(cut_seq as usize)])
+    }
+
+    /// Own effective restriction manifest digest at `1..=cut_seq` if complete.
+    pub(crate) fn manifest_digest_at(&self, cut_seq: i64) -> Result<String, Reject> {
+        if !complete_cut(&self.journal, cut_seq) {
+            return Err(reject(
+                REASON_CONTINUATION,
+                format!("cut_seq {cut_seq} is not a complete cut"),
+            ));
+        }
+        source_manifest(&self.journal[..(cut_seq as usize)])
+    }
+
+    /// Journal sequence number at which each accepted revision pin was recorded.
+    pub(crate) fn pin_seqs(&self) -> HashMap<Pin, i64> {
+        let mut out = HashMap::with_capacity(self.records.len());
+        for e in &self.journal {
+            let typ = str_of(e, "type").unwrap_or("");
+            if typ == "appended" || typ == "revised" {
+                if let (Ok(p), Ok(seq)) = (pin_of(e, "source"), int_of(e, "seq")) {
+                    out.insert(p, seq);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the attached source or any upstream ancestor has an active hold.
+    pub(crate) fn has_ancestor_hold(&self) -> bool {
+        if self.sealed_ancestor_hold {
+            return true;
+        }
+        if !self.source.is_empty() {
+            if let Ok((holds, _, _)) = restriction_state(&self.source) {
+                if !holds.is_empty() {
+                    return true;
+                }
+            }
+        }
+        if let Some(ref up) = self.upstream {
+            if !up.active_holds().is_empty() || up.has_ancestor_hold() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clone of the latest `restrictions_reviewed` entry, if any.
+    pub(crate) fn review_node(&self) -> Option<Node> {
+        self.review.clone()
+    }
+
+    /// Clone of the opening `continues` object, if any.
+    pub(crate) fn continues_node(&self) -> Option<Node> {
+        self.continues.clone()
+    }
+
+    /// All `imported_from` bindings on the stream in ascending journal seq order.
+    pub(crate) fn imported_pin_bindings(&self) -> Vec<ImportedPinBinding> {
+        let mut out = Vec::new();
+        for e in &self.journal {
+            let typ = str_of(e, "type").unwrap_or("");
+            if (typ == "appended" || typ == "revised") && present(e, "imported_from") {
+                let Some(imp) = e.get("imported_from") else {
+                    continue;
+                };
+                let cap_str = str_of(imp, "capability").unwrap_or("").to_owned();
+                if let (Ok(src_pin), Ok(dst_pin)) = (
+                    pin_from_node(imp.get("pin"), "imported_from.pin"),
+                    pin_of(e, "entry"),
+                ) {
+                    let seq = int_of(e, "seq").unwrap_or(0);
+                    out.push(ImportedPinBinding {
+                        source_capability: cap_str,
+                        source_pin: src_pin,
+                        destination_pin: dst_pin,
+                        seq,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The `imported_from` binding for `dst_pin`, if any.
+    pub(crate) fn imported_from_for_pin(&self, dst_pin: &Pin) -> Option<ImportedPinBinding> {
+        self.imported_pin_bindings()
+            .into_iter()
+            .find(|b| b.destination_pin == *dst_pin)
     }
 }
 
@@ -2174,7 +2543,7 @@ fn restriction_state(journal: &[Node]) -> Result<RestrictionTuple, Reject> {
     Ok((holds, retired, review))
 }
 
-fn source_manifest(journal: &[Node]) -> Result<String, Reject> {
+fn source_manifest_doc(journal: &[Node]) -> Result<(Node, String), Reject> {
     if journal.is_empty() {
         return Err(reject(REASON_CONTINUATION, "empty source journal"));
     }
@@ -2257,7 +2626,29 @@ fn source_manifest(journal: &[Node]) -> Result<String, Reject> {
             },
         ]));
     }
-    manifest_digest(&hold_nodes, &ret_nodes, &inherited, true)
+    let oh = sort_by_jcs(&hold_nodes)?;
+    let or = sort_by_jcs(&ret_nodes)?;
+    let oi = sort_by_jcs(&inherited)?;
+    let doc = Node::object(vec![
+        Member {
+            name: "holds".to_owned(),
+            value: Node::array(oh),
+        },
+        Member {
+            name: "retired".to_owned(),
+            value: Node::array(or),
+        },
+        Member {
+            name: "inherited".to_owned(),
+            value: Node::array(oi),
+        },
+    ]);
+    let dig = record_digest(&doc)?;
+    Ok((doc, dig))
+}
+
+fn source_manifest(journal: &[Node]) -> Result<String, Reject> {
+    source_manifest_doc(journal).map(|(_, dig)| dig)
 }
 
 fn applied_manifest(journal: &[Node]) -> Result<String, Reject> {

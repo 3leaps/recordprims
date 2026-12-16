@@ -14,11 +14,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use recordprims::wire::{self, Kind, Member, Node};
 use recordprims::{
     format_instant, init, is_indeterminate, normalize_producer_instant, open, open_existing,
-    parse_instant, Authorization, Clock, Error, FileLock, FrameHeader, FrameKind, FrameReader,
-    FsOptions, InitOptions, Instant, Mode, OpenOptions, OwnedStream, Pin, ProtectionRequest,
-    Provenance, Receipt, ReleaseOutcome, ReleaseSink, RemoveBodyReason, RemoveBodyRequest,
-    RetireReason, ServedReadOutcome, Store, UseClosure, UsePurpose, UseRequest,
-    Write as RecordWrite,
+    parse_instant, Authorization, Clock, CompactedRecord, CompactionRequest, Continues, Error,
+    FileLock, FrameHeader, FrameKind, FrameReader, FsOptions, InitOptions, Instant, Mode,
+    OpenOptions, OwnedStream, Pin, ProtectionRequest, Provenance, Receipt, ReclaimRequest,
+    ReclaimResult, ReleaseOutcome, ReleaseSink, RemoveBodyReason, RemoveBodyRequest,
+    RestrictionReview, RetireReason, SealStreamRequest, ServedReadOutcome, SourcePin, Store,
+    StreamSeal, StreamStorageUsage, UseClosure, UsePurpose, UseRequest, Write as RecordWrite,
 };
 
 struct StepClock {
@@ -148,6 +149,9 @@ fn classify_err(op: &str, err: &Error) -> Node {
         Error::Unauthorized => ("unauthorized", None, None),
         Error::JournalInvalid { reason } => ("journal_invalid", Some(reason.as_str()), None),
         Error::BodyIncomplete { state } => ("body_incomplete", None, Some(state.as_str())),
+        Error::CompactionIncomplete { phase, .. } => {
+            ("compaction_incomplete", None, Some(phase.as_str()))
+        }
         Error::ClockRegression => ("clock_regression", None, None),
         Error::StreamSealed => ("stream_sealed", None, None),
         Error::ContinuationUnsupported => ("continuation_unsupported", None, None),
@@ -623,11 +627,20 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                 | "revisions"
                 | "reconcile"
                 | "release"
-                | "read_served" => {
+                | "read_served"
+                | "continuation_state"
+                | "establish_restrictions"
+                | "resolve_source_pin"
+                | "stream_storage_usage"
+                | "seal_stream"
+                | "verify_stream_seal"
+                | "seal_and_compact_stream"
+                | "reclaim_sealed_ancestor"
+                | "store_storage_usage" => {
                     let he = handles
                         .get_mut(&hname)
                         .ok_or_else(|| format!("unknown handle {hname:?}"))?;
-                    match run_stream_op(he, &op, st) {
+                    match run_stream_op(&store_dir, he, &op, st) {
                         Ok(data) => results.push(ok_node(
                             &op,
                             vec![Member {
@@ -821,7 +834,333 @@ impl ReleaseSink for CollectSink {
     }
 }
 
-fn run_stream_op(he: &mut HandleEntry, op: &str, st: &Node) -> Result<Node, Error> {
+fn opt_bool(node: &Node, key: &str) -> bool {
+    node.get(key)
+        .is_some_and(|b| b.kind == Kind::Bool && b.bool_val)
+}
+
+fn opt_str_vec(node: &Node, key: &str) -> Vec<String> {
+    node.get(key)
+        .filter(|n| n.kind == Kind::Array)
+        .map(|a| {
+            a.elems
+                .iter()
+                .filter(|e| e.kind == Kind::String)
+                .map(|e| e.str_val.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn prov_of(node: &Node) -> Provenance {
+    node.get("provenance")
+        .filter(|n| n.kind == Kind::Object)
+        .map(|p| Provenance {
+            actor_kind: opt_str(p, "actor_kind").unwrap_or_default(),
+            actor: opt_str(p, "actor").unwrap_or_default(),
+            supervisor: opt_str(p, "supervisor").unwrap_or_default(),
+            model: opt_str(p, "model").unwrap_or_default(),
+            tool: opt_str(p, "tool").unwrap_or_default(),
+        })
+        .unwrap_or_default()
+}
+
+fn auth_of(node: &Node) -> Authorization {
+    node.get("authorization")
+        .filter(|n| n.kind == Kind::Object)
+        .map(|a| Authorization {
+            r#ref: opt_str(a, "ref").unwrap_or_default(),
+            digest: opt_str(a, "digest").unwrap_or_default(),
+        })
+        .unwrap_or_default()
+}
+
+fn source_pin_data(sp: &SourcePin) -> Node {
+    obj(vec![
+        ("capability", Node::string(&sp.capability)),
+        ("pin", pin_data(&sp.pin)),
+    ])
+}
+
+fn continues_data(c: &Continues) -> Node {
+    obj(vec![
+        ("capability", Node::string(&c.capability)),
+        ("stream", Node::string(&c.stream)),
+        ("cut_seq", Node::uint(c.cut_seq)),
+        ("cut_digest", Node::string(&c.cut_digest)),
+    ])
+}
+
+fn prov_data(p: &Provenance) -> Node {
+    let mut f = vec![
+        ("actor_kind", Node::string(&p.actor_kind)),
+        ("actor", Node::string(&p.actor)),
+    ];
+    if !p.supervisor.is_empty() {
+        f.push(("supervisor", Node::string(&p.supervisor)));
+    }
+    if !p.model.is_empty() {
+        f.push(("model", Node::string(&p.model)));
+    }
+    if !p.tool.is_empty() {
+        f.push(("tool", Node::string(&p.tool)));
+    }
+    obj(f)
+}
+
+fn seal_data(s: &StreamSeal) -> Node {
+    let anc: Vec<Node> = s
+        .ancestor_seals
+        .iter()
+        .map(|a| {
+            obj(vec![
+                ("store", Node::string(&a.store)),
+                ("capability", Node::string(&a.capability)),
+                ("stream", Node::string(&a.stream)),
+                ("cut_seq", Node::uint(a.cut_seq)),
+                ("seal_digest", Node::string(&a.seal_digest)),
+            ])
+        })
+        .collect();
+    obj(vec![
+        ("v", Node::int(s.v)),
+        ("store", Node::string(&s.store)),
+        ("capability", Node::string(&s.capability)),
+        ("stream", Node::string(&s.stream)),
+        ("cut_seq", Node::uint(s.cut_seq)),
+        ("cut_digest", Node::string(&s.cut_digest)),
+        (
+            "effective_restriction_manifest_digest",
+            Node::string(&s.effective_restriction_manifest_digest),
+        ),
+        ("ancestor_seals", Node::array(anc)),
+        (
+            "trust_profile",
+            obj(vec![
+                ("id", Node::string(&s.trust_profile.id)),
+                ("version", Node::string(&s.trust_profile.version)),
+            ]),
+        ),
+        ("sealed_at", Node::string(&s.sealed_at)),
+        ("provenance", prov_data(&s.provenance)),
+        (
+            "authorization",
+            obj(vec![
+                ("ref", Node::string(&s.authorization.r#ref)),
+                ("digest", Node::string(&s.authorization.digest)),
+            ]),
+        ),
+        ("seal_digest", Node::string(&s.seal_digest)),
+    ])
+}
+
+fn reclaim_data(r: &ReclaimResult) -> Node {
+    let mut f = vec![
+        ("outcome", Node::string(r.outcome.as_str())),
+        ("predecessor_stream", Node::string(&r.predecessor_stream)),
+        ("successor_stream", Node::string(&r.successor_stream)),
+        (
+            "reclaimed_journal_bytes",
+            Node::int(r.reclaimed_journal_bytes),
+        ),
+        ("reclaimed_index_bytes", Node::int(r.reclaimed_index_bytes)),
+    ];
+    if let Some(reason) = r.refusal_reason {
+        f.push(("refusal_reason", Node::string(reason.as_str())));
+    }
+    if let Some(sd) = &r.seal_digest {
+        f.push(("seal_digest", Node::string(sd)));
+    }
+    if let Some(p) = &r.archived_journal_path {
+        if let Some(name) = Path::new(p).file_name().and_then(|n| n.to_str()) {
+            f.push(("archived_journal_name", Node::string(name)));
+        }
+    }
+    if let Some(p) = &r.archived_seal_path {
+        if let Some(name) = Path::new(p).file_name().and_then(|n| n.to_str()) {
+            f.push(("archived_seal_name", Node::string(name)));
+        }
+    }
+    obj(f)
+}
+
+fn stream_usage_data(u: &StreamStorageUsage) -> Node {
+    obj(vec![
+        ("stream", Node::string(&u.stream)),
+        ("sealed", Node::boolean(u.sealed)),
+        ("reclaimed", Node::boolean(u.reclaimed)),
+        ("logical_journal_bytes", Node::int(u.logical_journal_bytes)),
+        ("derived_index_bytes", Node::int(u.derived_index_bytes)),
+        ("seal_metadata_bytes", Node::int(u.seal_metadata_bytes)),
+        ("temp_rewrite_bytes", Node::int(u.temp_rewrite_bytes)),
+        (
+            "max_single_index_rewrite_bytes",
+            Node::int(u.max_single_index_rewrite_bytes),
+        ),
+        (
+            "physical_allocated_bytes",
+            Node::int(u.physical_allocated_bytes),
+        ),
+    ])
+}
+
+fn run_stream_op(
+    store_dir: &Path,
+    he: &mut HandleEntry,
+    op: &str,
+    st: &Node,
+) -> Result<Node, Error> {
+    match op {
+        "seal_stream" => {
+            let res = he.store.seal_stream(&SealStreamRequest {
+                stream: opt_str(st, "stream").unwrap_or_default(),
+                provenance: prov_of(st),
+                authorization: auth_of(st),
+                pending_obligations: opt_str_vec(st, "pending_obligations"),
+            })?;
+            let mut f = vec![("outcome", Node::string(res.outcome.as_str()))];
+            if let Some(r) = res.refusal_reason {
+                f.push(("refusal_reason", Node::string(r.as_str())));
+            }
+            if let Some(s) = &res.seal {
+                f.push(("seal", seal_data(s)));
+            }
+            return Ok(obj(f));
+        }
+        "verify_stream_seal" => {
+            let sid = opt_str(st, "stream").unwrap_or_default();
+            return Ok(match he.store.verify_stream_seal(&sid)? {
+                None => obj(vec![("found", Node::boolean(false))]),
+                Some(s) => obj(vec![
+                    ("found", Node::boolean(true)),
+                    ("seal", seal_data(&s)),
+                ]),
+            });
+        }
+        "seal_and_compact_stream" => {
+            let mode = match opt_str(st, "stream_mode").as_deref() {
+                Some("single_revision") => Mode::SingleRevision,
+                Some("revisioned") => Mode::Revisioned,
+                _ => return Err(Error::Schema("invalid stream mode".to_owned())),
+            };
+            let mut records = Vec::new();
+            if let Some(arr) = st.get("records").filter(|n| n.kind == Kind::Array) {
+                for el in &arr.elems {
+                    let rec = el.get("record").map(wire::encode).unwrap_or_default();
+                    let sp = el.get("source_pin").map(pin_of).unwrap_or(Pin {
+                        stream: String::new(),
+                        record_id: String::new(),
+                        revision: 0,
+                        digest: String::new(),
+                    });
+                    records.push(CompactedRecord {
+                        record: rec,
+                        source_pin: sp,
+                        idempotency_key: opt_str(el, "idempotency_key").unwrap_or_default(),
+                    });
+                }
+            }
+            let archive_dir = opt_str(st, "archive_subdir")
+                .filter(|s| !s.is_empty())
+                .map(|sub| {
+                    resolve_dir(store_dir, Some(&sub))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            let res = he.store.seal_and_compact_stream(&CompactionRequest {
+                source_stream: opt_str(st, "source_stream").unwrap_or_default(),
+                destination_stream: opt_str(st, "destination_stream").unwrap_or_default(),
+                mode,
+                records,
+                allow_drop_unretired: opt_bool(st, "allow_drop_unretired"),
+                pending_obligations: opt_str_vec(st, "pending_obligations"),
+                reviewer: prov_of(st),
+                authorization: auth_of(st),
+                note: opt_str(st, "note").unwrap_or_default(),
+                reclaim_predecessor: opt_bool(st, "reclaim_predecessor"),
+                archive_dir,
+                fault_hook: None,
+            })?;
+            let mut f = vec![("outcome", Node::string(res.outcome.as_str()))];
+            if let Some(r) = res.refusal_reason {
+                f.push(("refusal_reason", Node::string(r.as_str())));
+            }
+            if let Some(s) = &res.seal {
+                f.push(("seal", seal_data(s)));
+            }
+            if let Some(c) = &res.continues {
+                f.push(("continues", continues_data(c)));
+            }
+            if !res.imported_pins.is_empty() {
+                let imps: Vec<Node> = res
+                    .imported_pins
+                    .iter()
+                    .map(|m| {
+                        obj(vec![
+                            ("source_pin", pin_data(&m.source_pin)),
+                            ("destination_pin", pin_data(&m.destination_pin)),
+                        ])
+                    })
+                    .collect();
+                f.push(("imported_pins", Node::array(imps)));
+            }
+            if let Some(seq) = res.review_seq.filter(|&v| v != 0) {
+                f.push(("review_seq", Node::uint(seq)));
+            }
+            if let Some(rec) = &res.reclaimed {
+                f.push(("reclaimed", reclaim_data(rec)));
+            }
+            return Ok(obj(f));
+        }
+        "reclaim_sealed_ancestor" => {
+            let archive_dir = opt_str(st, "archive_subdir")
+                .filter(|s| !s.is_empty())
+                .map(|sub| {
+                    resolve_dir(store_dir, Some(&sub))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            let res = he.store.reclaim_sealed_ancestor(&ReclaimRequest {
+                predecessor_stream: opt_str(st, "predecessor_stream").unwrap_or_default(),
+                successor_stream: opt_str(st, "successor_stream").unwrap_or_default(),
+                archive_dir,
+                pending_obligations: opt_str_vec(st, "pending_obligations"),
+            })?;
+            return Ok(reclaim_data(&res));
+        }
+        "store_storage_usage" => {
+            let u = he.store.storage_usage()?;
+            let streams: Vec<Node> = u.streams.iter().map(stream_usage_data).collect();
+            return Ok(obj(vec![
+                ("logical_journal_bytes", Node::int(u.logical_journal_bytes)),
+                (
+                    "active_logical_journal_bytes",
+                    Node::int(u.active_logical_journal_bytes),
+                ),
+                (
+                    "sealed_logical_journal_bytes",
+                    Node::int(u.sealed_logical_journal_bytes),
+                ),
+                ("derived_index_bytes", Node::int(u.derived_index_bytes)),
+                ("seal_metadata_bytes", Node::int(u.seal_metadata_bytes)),
+                ("body_bytes", Node::int(u.body_bytes)),
+                ("temp_rewrite_bytes", Node::int(u.temp_rewrite_bytes)),
+                (
+                    "max_single_index_rewrite_bytes",
+                    Node::int(u.max_single_index_rewrite_bytes),
+                ),
+                (
+                    "physical_allocated_bytes",
+                    Node::int(u.physical_allocated_bytes),
+                ),
+                ("streams", Node::array(streams)),
+            ]));
+        }
+        _ => {}
+    }
+
     let stream = opt_str(st, "stream").unwrap_or_default();
     if op == "open_stream" || op == "open_existing_stream" {
         let mode = match opt_str(st, "stream_mode").as_deref() {
@@ -829,10 +1168,20 @@ fn run_stream_op(he: &mut HandleEntry, op: &str, st: &Node) -> Result<Node, Erro
             Some("revisioned") => Mode::Revisioned,
             _ => return Err(Error::Schema("invalid stream mode".to_owned())),
         };
+        let continues = st
+            .get("continues")
+            .filter(|n| n.kind == Kind::Object)
+            .map(|c| Continues {
+                capability: opt_str(c, "capability").unwrap_or_default(),
+                stream: opt_str(c, "stream").unwrap_or_default(),
+                cut_seq: opt_u64(c, "cut_seq").unwrap_or(0),
+                cut_digest: opt_str(c, "cut_digest").unwrap_or_default(),
+            });
         let s = if op == "open_existing_stream" {
-            he.store.open_existing_stream_owned(&stream, mode, None)?
+            he.store
+                .open_existing_stream_owned(&stream, mode, continues)?
         } else {
-            he.store.open_stream_owned(&stream, mode, None)?
+            he.store.open_stream_owned(&stream, mode, continues)?
         };
         let out = obj(vec![
             ("id", Node::string(s.id())),
@@ -849,9 +1198,22 @@ fn run_stream_op(he: &mut HandleEntry, op: &str, st: &Node) -> Result<Node, Erro
     match op {
         "append" => {
             let record = st.get("record").map(wire::encode).unwrap_or_default();
+            let imported_from = st
+                .get("imported_from")
+                .filter(|n| n.kind == Kind::Object)
+                .map(|imp| SourcePin {
+                    capability: opt_str(imp, "capability").unwrap_or_default(),
+                    pin: imp.get("pin").map(pin_of).unwrap_or(Pin {
+                        stream: String::new(),
+                        record_id: String::new(),
+                        revision: 0,
+                        digest: String::new(),
+                    }),
+                });
             let w = RecordWrite {
                 record,
                 idempotency_key: opt_str(st, "key").unwrap_or_default(),
+                imported_from,
                 ..RecordWrite::default()
             };
             Ok(receipt_data(&s.append(&w)?))
@@ -903,11 +1265,17 @@ fn run_stream_op(he: &mut HandleEntry, op: &str, st: &Node) -> Result<Node, Erro
             let rid = opt_str(st, "record_id").unwrap_or_default();
             Ok(match s.head(&rid)? {
                 None => obj(vec![("found", Node::boolean(false))]),
-                Some(h) => obj(vec![
-                    ("found", Node::boolean(true)),
-                    ("pin", pin_data(&h.pin)),
-                    ("retired", Node::boolean(h.retired)),
-                ]),
+                Some(h) => {
+                    let mut f = vec![
+                        ("found", Node::boolean(true)),
+                        ("pin", pin_data(&h.pin)),
+                        ("retired", Node::boolean(h.retired)),
+                    ];
+                    if let Some(imp) = &h.imported_from {
+                        f.push(("imported_from", source_pin_data(imp)));
+                    }
+                    obj(f)
+                }
             })
         }
         "revisions" => {
@@ -925,6 +1293,9 @@ fn run_stream_op(he: &mut HandleEntry, op: &str, st: &Node) -> Result<Node, Erro
                     ];
                     if let Some(sup) = &rv.supersedes {
                         f.push(("supersedes", pin_data(sup)));
+                    }
+                    if let Some(imp) = &rv.imported_from {
+                        f.push(("imported_from", source_pin_data(imp)));
                     }
                     obj(f)
                 })
@@ -1064,6 +1435,66 @@ fn run_stream_op(he: &mut HandleEntry, op: &str, st: &Node) -> Result<Node, Erro
             }
             Ok(obj(f))
         }
+        "continuation_state" => {
+            let cs = s.continuation_state()?;
+            let mut f = vec![
+                ("is_continuation", Node::boolean(cs.is_continuation)),
+                ("review_pending", Node::boolean(cs.review_pending)),
+                (
+                    "destination_applied_state_digest",
+                    Node::string(&cs.destination_applied_state_digest),
+                ),
+                ("destination_cut_seq", Node::uint(cs.destination_cut_seq)),
+                ("source_sealed", Node::boolean(cs.source_sealed)),
+            ];
+            if let Some(c) = &cs.continues {
+                f.push(("continues", continues_data(c)));
+            }
+            if let Some(sd) = cs.source_state_digest.as_deref().filter(|v| !v.is_empty()) {
+                f.push(("source_state_digest", Node::string(sd)));
+            }
+            if let Some(sd) = cs.source_seal_digest.as_deref().filter(|v| !v.is_empty()) {
+                f.push(("source_seal_digest", Node::string(sd)));
+            }
+            if let Some(seq) = cs.last_review_seq.filter(|&v| v != 0) {
+                f.push(("last_review_seq", Node::uint(seq)));
+            }
+            if let Some(at) = cs.last_review_at.as_deref().filter(|v| !v.is_empty()) {
+                f.push(("last_review_at", Node::string(at)));
+            }
+            Ok(obj(f))
+        }
+        "establish_restrictions" => {
+            let res = s.establish_restrictions(&RestrictionReview {
+                source_cut_seq: opt_u64(st, "source_cut_seq").unwrap_or(0),
+                source_cut_digest: opt_str(st, "source_cut_digest").unwrap_or_default(),
+                source_state_digest: opt_str(st, "source_state_digest").unwrap_or_default(),
+                destination_cut_seq: opt_u64(st, "destination_cut_seq").unwrap_or(0),
+                destination_applied_state_digest: opt_str(st, "destination_applied_state_digest")
+                    .unwrap_or_default(),
+                reviewer: prov_of(st),
+                authorization: auth_of(st),
+                note: opt_str(st, "note").unwrap_or_default(),
+            })?;
+            Ok(obj(vec![
+                ("outcome", Node::string(res.outcome.as_str())),
+                ("seq", Node::uint(res.seq)),
+                ("at", Node::string(&res.at)),
+            ]))
+        }
+        "resolve_source_pin" => {
+            let pin = st.get("pin").map(pin_of).unwrap_or(Pin {
+                stream: String::new(),
+                record_id: String::new(),
+                revision: 0,
+                digest: String::new(),
+            });
+            Ok(match s.resolve_source_pin(&pin)? {
+                None => obj(vec![("found", Node::boolean(false))]),
+                Some(p) => obj(vec![("found", Node::boolean(true)), ("pin", pin_data(&p))]),
+            })
+        }
+        "stream_storage_usage" => Ok(stream_usage_data(&s.storage_usage()?)),
         other => Err(Error::Schema(format!("unsupported stream op {other:?}"))),
     }
 }
