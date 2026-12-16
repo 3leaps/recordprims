@@ -5,6 +5,13 @@
 //! chain & restriction-review manifests, protection holds, and body lifecycle
 //! state, matching `internal/journal` in the Go implementation.
 
+mod recovery;
+mod removal;
+mod seal;
+
+#[cfg(test)]
+pub(crate) use recovery::RecoveryInput;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::canon;
@@ -45,6 +52,10 @@ pub(crate) const REASON_HOLD_NOT_ACTIVE: &str = "hold_not_active";
 pub(crate) const REASON_HOLD_MISMATCH: &str = "hold_mismatch";
 pub(crate) const REASON_OBSERVATION_ORDER: &str = "observation_order";
 pub(crate) const REASON_BODY_LIFECYCLE: &str = "body_lifecycle";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REASON_BODY_OBSERVATION: &str = "body_observation";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REASON_RECOVERY_INCOMPLETE: &str = "recovery_incomplete";
 pub(crate) const REASON_CONTINUATION: &str = "continuation";
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const REASON_RECEIPT_MISMATCH: &str = "receipt_mismatch";
@@ -56,6 +67,10 @@ pub(crate) const REASON_RESTRICTIONS_PENDING: &str = "restrictions_pending";
 pub(crate) const REASON_EXPORT_SELECTION: &str = "export_selection";
 pub(crate) const REASON_PROTECTED_USE: &str = "protected_use";
 pub(crate) const REASON_BODY_CLOSURE: &str = "body_closure";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REASON_STILL_REFERENCED: &str = "still_referenced";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REASON_REMOVAL_AUTHORIZATION: &str = "removal_authorization";
 
 /// Identifies a content-addressed body by its digest and byte length.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -604,6 +619,7 @@ pub(crate) struct SourceInput {
     pub raw_source_journal: Option<Node>,
     pub ancestors: Option<Node>,
     pub raw_ancestors: Option<Node>,
+    pub source_seal: Option<Node>,
 }
 
 /// Replays one v1 stream entry by entry in the reference interpreter's order.
@@ -625,10 +641,14 @@ pub(crate) struct State {
     review: Option<Node>,
     upstream: Option<Box<State>>,
     upstream_unobserved: bool,
+    upstream_uncurrent_sealed: bool,
+    source_seal_final: bool,
+    sealed_ancestor_hold: bool,
     removal_stream: String,
     has_removal: bool,
     incarnation_allocation: String,
     quarantined_designated: Vec<String>,
+    expected_quarantined: Vec<String>,
     referenced_bodies: HashSet<BodyKey>,
     bodies: HashMap<BodyKey, BodyState>,
     open_starts: HashMap<BodyKey, HashSet<i64>>,
@@ -694,10 +714,14 @@ impl State {
             review: None,
             upstream: None,
             upstream_unobserved: false,
+            upstream_uncurrent_sealed: false,
+            source_seal_final: false,
+            sealed_ancestor_hold: false,
             removal_stream: String::new(),
             has_removal: false,
             incarnation_allocation: String::new(),
             quarantined_designated: Vec::new(),
+            expected_quarantined: Vec::new(),
             referenced_bodies: HashSet::new(),
             bodies: HashMap::new(),
             open_starts: HashMap::new(),
@@ -1807,7 +1831,10 @@ impl State {
         if sm_dig != rev_src_dig {
             return Ok(false);
         }
-        if self.upstream_unobserved {
+        if self.source_seal_final {
+            return Ok(true);
+        }
+        if self.upstream_unobserved || self.upstream_uncurrent_sealed {
             return Ok(false);
         }
         let Some(upstream) = &self.upstream else {
@@ -2030,10 +2057,16 @@ impl State {
             return Ok(());
         };
         let anc_specs = input.raw_ancestors.as_ref().or(input.ancestors.as_ref());
-        let (src, up, unobs) = chain_with_journals(first_spec, anc_specs, self.window)?;
+        let (src, up, unobs, _) = chain_with_journals(first_spec, anc_specs, self.window)?;
         self.source = src;
         self.upstream = up.map(Box::new);
         self.upstream_unobserved = unobs;
+        self.upstream_uncurrent_sealed = false;
+        self.source_seal_final = false;
+        self.sealed_ancestor_hold = false;
+        if let Some(ref ss) = input.source_seal {
+            self.apply_case_source_seal(ss)?;
+        }
         Ok(())
     }
 }
@@ -2396,11 +2429,13 @@ fn observed(
     Ok(Some(st))
 }
 
+type ChainWithJournalsResult = (Vec<Node>, Option<State>, bool, Vec<Vec<Node>>);
+
 fn chain_with_journals(
     first_spec: &Node,
     anc_specs: Option<&Node>,
     window: i64,
-) -> Result<(Vec<Node>, Option<State>, bool), Reject> {
+) -> Result<ChainWithJournalsResult, Reject> {
     let mut specs = vec![first_spec];
     if let Some(anc) = anc_specs {
         if anc.kind != Kind::Array {
@@ -2414,13 +2449,14 @@ fn chain_with_journals(
     let mut cur_upstream: Option<State> = None;
     let mut cur_unobs = false;
     let mut has_upstream = false;
+    let mut validated_rev: Vec<Vec<Node>> = Vec::new();
 
     for i in (0..specs.len()).rev() {
         let journal = parse_source_spec(specs[i])?;
         let has_continues = journal[0].get("continues").is_some();
         if has_continues && !has_upstream {
             let first_journal = parse_source_spec(specs[0])?;
-            return Ok((first_journal, None, true));
+            return Ok((first_journal, None, true, Vec::new()));
         }
         if !has_continues && has_upstream {
             return Err(reject(
@@ -2430,12 +2466,14 @@ fn chain_with_journals(
         }
         let st = observed(&journal, window, cur_source, cur_upstream, cur_unobs)?;
         let is_cont = st.as_ref().is_some_and(|s| s.continues.is_some());
-        cur_source = journal;
+        cur_source = journal.clone();
         cur_upstream = if is_cont { st } else { None };
         cur_unobs = false;
         has_upstream = true;
+        validated_rev.push(journal);
     }
-    Ok((cur_source, cur_upstream, cur_unobs))
+    validated_rev.reverse();
+    Ok((cur_source, cur_upstream, cur_unobs, validated_rev))
 }
 
 fn pin_from_node(n: Option<&Node>, where_ctx: &str) -> Result<Pin, Reject> {

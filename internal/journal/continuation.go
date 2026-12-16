@@ -15,7 +15,10 @@ var capabilityByFamily = map[int64]string{
 	1: "contract: durable-record/v1",
 }
 
-const emptyManifestDigest = "sha256:5cb72fd9337154074dc353b97f04c8dc84bba51bf1aa1f73db49a14dd890b93c"
+const (
+	emptyManifestDigest  = "sha256:5cb72fd9337154074dc353b97f04c8dc84bba51bf1aa1f73db49a14dd890b93c"
+	maxAncestorSealDepth = 512
+)
 
 type importItem struct {
 	seq int64
@@ -609,9 +612,6 @@ func (s *State) reviewCurrent() (bool, error) {
 		}
 		return s.sourceSealFinal && !s.upstreamUnobserved && !s.upstreamUncurrentSealed, nil
 	}
-	if s.sourceSealFinal {
-		return true, nil
-	}
 	smDig, err := sourceManifest(s.source)
 	if err != nil {
 		return false, err
@@ -619,6 +619,9 @@ func (s *State) reviewCurrent() (bool, error) {
 	revSrcDig, err := strOf(s.review, "source_state_digest")
 	if err != nil || smDig != revSrcDig {
 		return false, nil
+	}
+	if s.sourceSealFinal {
+		return true, nil
 	}
 	if s.upstreamUnobserved || s.upstreamUncurrentSealed {
 		return false, nil
@@ -1043,6 +1046,9 @@ func (s *State) SetSourceChain(in SourceInput) error {
 	s.source = src
 	s.upstream = up
 	s.upstreamUnobserved = unobs
+	s.upstreamUncurrentSealed = false
+	s.sourceSealFinal = false
+	s.sealedAncestorHold = false
 	if in.SourceSeal != nil {
 		if err := s.applyCaseSourceSeal(in.SourceSeal); err != nil {
 			return err
@@ -1489,7 +1495,10 @@ func evaluateSealContext(sealCtx *wire.Node, sourceJournal []*wire.Node, windowM
 		if err != nil || acV != 1 {
 			return "", false, nil, reject(ReasonContinuation, "ancestor seal.v != 1")
 		}
-		acStore, _ := strOf(acSeal, "store")
+		acStore, err := strOf(acSeal, "store")
+		if err != nil {
+			return "", false, nil, reject(ReasonContinuation, "ancestor seal.store invalid")
+		}
 		acExpStore, err := strOf(ac, "expected_store")
 		if err != nil || acStore != acExpStore {
 			return "", false, nil, reject(ReasonContinuation, "ancestor seal.store != expected_store")
@@ -1699,20 +1708,42 @@ func evaluateSealContext(sealCtx *wire.Node, sourceJournal []*wire.Node, windowM
 		return nil
 	}
 
-	var walkAncestor func(key streamKey, expectedEntry *wire.Node, visiting map[streamKey]bool) error
-	walkAncestor = func(key streamKey, expectedEntry *wire.Node, visiting map[streamKey]bool) error {
-		if visiting[key] {
-			return reject(ReasonContinuation, "cycle in ancestor seals")
+	type walkFrame struct {
+		key           streamKey
+		expectedEntry *wire.Node
+		exit          bool
+	}
+	visiting := map[streamKey]bool{sealKey: true}
+	finished := map[streamKey]bool{}
+	stack := []walkFrame{{key: neededKey}}
+
+	for len(stack) > 0 {
+		frame := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if frame.exit {
+			delete(visiting, frame.key)
+			finished[frame.key] = true
+			continue
 		}
-		if expectedEntry != nil {
-			st, _ := strOf(expectedEntry, "store")
-			cp, _ := strOf(expectedEntry, "capability")
-			sm, _ := strOf(expectedEntry, "stream")
-			cs, _ := intOf(expectedEntry, "cut_seq")
-			sd, _ := strOf(expectedEntry, "seal_digest")
+		key := frame.key
+		if visiting[key] {
+			return "", false, nil, reject(ReasonContinuation, "cycle in ancestor seals")
+		}
+		if frame.expectedEntry != nil {
+			st, _ := strOf(frame.expectedEntry, "store")
+			cp, _ := strOf(frame.expectedEntry, "capability")
+			sm, _ := strOf(frame.expectedEntry, "stream")
+			cs, _ := intOf(frame.expectedEntry, "cut_seq")
+			sd, _ := strOf(frame.expectedEntry, "seal_digest")
 			if err := bindEdge(key, edgeTuple{store: st, capability: cp, stream: sm, cutSeq: cs, sealDigest: sd}); err != nil {
-				return err
+				return "", false, nil, err
 			}
+		}
+		if finished[key] {
+			continue
+		}
+		if len(visiting) > maxAncestorSealDepth {
+			return "", false, nil, reject(wire.ReasonLocalLimit, "ancestor seal depth exceeds %d", maxAncestorSealDepth)
 		}
 		reachableKeys[key] = true
 		if topE, ok := topAncByKey[key]; ok {
@@ -1722,7 +1753,7 @@ func evaluateSealContext(sealCtx *wire.Node, sourceJournal []*wire.Node, windowM
 			cs, _ := intOf(topE, "cut_seq")
 			sd, _ := strOf(topE, "seal_digest")
 			if err := bindEdge(key, edgeTuple{store: st, capability: cp, stream: sm, cutSeq: cs, sealDigest: sd}); err != nil {
-				return err
+				return "", false, nil, err
 			}
 		} else {
 			ancestorsFinal = false
@@ -1732,19 +1763,20 @@ func evaluateSealContext(sealCtx *wire.Node, sourceJournal []*wire.Node, windowM
 		if ac == nil {
 			ancestorsFinal = false
 			unobservedAncHold = true
-			return nil
+			finished[key] = true
+			continue
 		}
 		acSeal := sealByKey[key]
 		acDig, err := recordDigest(acSeal)
 		if err != nil {
-			return err
+			return "", false, nil, err
 		}
 		st, _ := strOf(acSeal, "store")
 		cp, _ := strOf(acSeal, "capability")
 		sm, _ := strOf(acSeal, "stream")
 		cs, _ := intOf(acSeal, "cut_seq")
 		if err := bindEdge(key, edgeTuple{store: st, capability: cp, stream: sm, cutSeq: cs, sealDigest: acDig}); err != nil {
-			return err
+			return "", false, nil, err
 		}
 		ca := ac.Get("closer_authenticated")
 		swf := ac.Get("source_write_fenced")
@@ -1759,31 +1791,23 @@ func evaluateSealContext(sealCtx *wire.Node, sourceJournal []*wire.Node, windowM
 		} else if mDigest != emptyManifestDigest {
 			unobservedAncHold = true
 		}
-		nextVisiting := make(map[streamKey]bool, len(visiting)+1)
-		for k, v := range visiting {
-			nextVisiting[k] = v
-		}
-		nextVisiting[key] = true
+		visiting[key] = true
+		stack = append(stack, walkFrame{key: key, exit: true})
+		var children []walkFrame
 		subKeysPresent := map[streamKey]bool{}
 		for _, subE := range acSeal.Get("ancestor_seals").Elems {
 			sc, _ := strOf(subE, "capability")
 			ss, _ := strOf(subE, "stream")
 			subK := streamKey{capability: sc, stream: ss}
 			subKeysPresent[subK] = true
-			if err := walkAncestor(subK, subE, nextVisiting); err != nil {
-				return err
-			}
+			children = append(children, walkFrame{key: subK, expectedEntry: subE})
 		}
 		if upK, ok := ancJournalUpstreams[key]; ok && !subKeysPresent[upK] {
-			if err := walkAncestor(upK, nil, nextVisiting); err != nil {
-				return err
-			}
+			children = append(children, walkFrame{key: upK})
 		}
-		return nil
-	}
-
-	if err := walkAncestor(neededKey, nil, map[streamKey]bool{sealKey: true}); err != nil {
-		return "", false, nil, err
+		for i := len(children) - 1; i >= 0; i-- {
+			stack = append(stack, children[i])
+		}
 	}
 	for k := range topAncByKey {
 		if !reachableKeys[k] {
@@ -1821,7 +1845,9 @@ func (s *State) applyCaseSourceSeal(sealCtx *wire.Node) error {
 		s.sourceSealFinal = true
 		s.sealedAncestorHold = ancHold
 	default:
+		s.upstreamUncurrentSealed = false
 		s.sourceSealFinal = false
+		s.sealedAncestorHold = false
 		if lsu := sealCtx.Get("live_source_unobservable"); lsu != nil && lsu.Kind == wire.Bool && lsu.Bool {
 			s.upstream = nil
 			s.upstreamUnobserved = true
