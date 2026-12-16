@@ -64,7 +64,7 @@ continuation streams (`open`, `open_existing`, `open_stream`,
 `establish_restrictions`, `resolve_source_pin`), detached stream seals
 (`seal_stream`, `verify_stream_seal`), sealed-continuation compaction with
 predecessor reclamation (`seal_and_compact_stream`, `reclaim_sealed_ancestor`),
-and storage usage (`storage_usage`). A differential check (`make byte-exact`)
+and storage usage (`storage_usage`). A differential check (`make crosscheck`)
 runs the same operations through both implementations and requires identical
 bytes, and each opens stores the other wrote without rewriting indexes. The
 TypeScript and Python bindings come in later releases.

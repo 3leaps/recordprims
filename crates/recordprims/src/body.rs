@@ -1010,7 +1010,7 @@ impl StoreInner {
                 Err(_) => return Ok(Some(RemoveBodyOutcome::ProtectionUnknown)),
                 Ok(true) => {
                     let Some((held, refd)) =
-                        self.check_reclaimed_stream_dir_for_removal(&sh, &target)
+                        self.check_reclaimed_stream_dir_for_removal(&sh, &target, &HashSet::new())
                     else {
                         return Ok(Some(RemoveBodyOutcome::ProtectionUnknown));
                     };
@@ -1088,7 +1088,7 @@ impl StoreInner {
             Err(_) => return None,
             Ok(true) => {
                 let last_seq = i64::try_from(st.len()).ok()?;
-                if !self.verify_sealed_stream_state(st.stream(), &st, last_seq) {
+                if !self.verify_sealed_stream_state(st.stream(), &st, last_seq, seen) {
                     return None;
                 }
                 sealed_final = true;

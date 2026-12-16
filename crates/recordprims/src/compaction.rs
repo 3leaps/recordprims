@@ -5,7 +5,7 @@
 //! (`compaction.go` parity).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -2244,7 +2244,7 @@ impl StoreInner {
         let mut seal_data = canon_seal.clone();
         seal_data.push(b'\n');
         self.write_index_file_atomic(&sdir, "stream-seal.json", &seal_data)?;
-        if !self.verify_sealed_stream_state(&req.stream, &rep.st, rep.last_seq) {
+        if !self.verify_sealed_stream_state(&req.stream, &rep.st, rep.last_seq, &HashSet::new()) {
             let _ = self
                 .root
                 .remove(&format!("{sdir}/stream-seal.json"), self.fso);
@@ -2432,7 +2432,13 @@ impl StoreInner {
         stream_id: &str,
         st: &journal::State,
         last_seq: i64,
+        seen: &HashSet<String>,
     ) -> bool {
+        if seen.len() > 16 {
+            return false;
+        }
+        let mut next_seen = seen.clone();
+        next_seen.insert(stream_hash(stream_id));
         let sdir = stream_dir(stream_id);
         let Ok(raw_seal) = read_file_verified(
             &self.root,
@@ -2482,8 +2488,6 @@ impl StoreInner {
             else {
                 return false;
             };
-            let mut seen = HashSet::new();
-            seen.insert(stream_hash(stream_id));
             for el in &anc_arr.elems {
                 let anc_stream = str_at(el, "stream");
                 let anc_store = str_at(el, "store");
@@ -2495,6 +2499,10 @@ impl StoreInner {
                 if anc_store != self.meta.store_id || anc_cap != "contract: durable-record/v1" {
                     return false;
                 }
+                let anc_hash = stream_hash(anc_stream);
+                if next_seen.contains(&anc_hash) {
+                    return false;
+                }
                 let Some(anc_seal) = self.load_and_verify_seal_doc(anc_stream) else {
                     return false;
                 };
@@ -2504,12 +2512,14 @@ impl StoreInner {
                 let Ok(anc_seal_node) = wire::ingest(&anc_seal.raw, wire::KIND_STREAM_SEAL) else {
                     return false;
                 };
+                let mut anc_seen = next_seen.clone();
+                anc_seen.insert(anc_hash.clone());
                 let anc_dir = stream_dir(anc_stream);
                 let anc_manifest = match self.exists(&format!("{anc_dir}/reclaimed.json")) {
                     Err(_) => return false,
                     Ok(true) => {
                         let Some((rec_doc, _)) =
-                            self.load_and_verify_reclaimed_doc(anc_stream, &seen)
+                            self.load_and_verify_reclaimed_doc(anc_stream, &anc_seen)
                         else {
                             return false;
                         };
@@ -2517,7 +2527,7 @@ impl StoreInner {
                     }
                     Ok(false) => {
                         let Some((anc_st, anc_sealed)) =
-                            self.replay_source_stream_dir(&stream_hash(anc_stream), &seen)
+                            self.replay_source_stream_dir(&anc_hash, &anc_seen)
                         else {
                             return false;
                         };
@@ -2586,6 +2596,7 @@ impl StoreInner {
         if doc.v != 1
             || doc.predecessor_stream != stream_id
             || !valid_stream_id(&doc.successor_stream)
+            || doc.successor_stream == stream_id
             || doc.cut_seq != seal.cut_seq
             || doc.cut_digest != seal.cut_digest
             || doc.seal_digest != seal.seal_digest
@@ -2610,10 +2621,14 @@ impl StoreInner {
         if doc.continues_stream.is_empty() && !seal.ancestor_seals.is_empty() {
             return None;
         }
+        let mut anc_streams: HashSet<&str> = HashSet::with_capacity(seal.ancestor_seals.len());
         let mut upstream_of: HashMap<String, String> =
             HashMap::with_capacity(seal.ancestor_seals.len());
         for ar in &seal.ancestor_seals {
             if ar.store != self.meta.store_id || ar.capability != "contract: durable-record/v1" {
+                return None;
+            }
+            if !anc_streams.insert(ar.stream.as_str()) {
                 return None;
             }
             let ar_hash = stream_hash(&ar.stream);
@@ -2651,7 +2666,7 @@ impl StoreInner {
             let mut reachable = HashSet::with_capacity(seal.ancestor_seals.len());
             let mut cur = doc.continues_stream.clone();
             while !cur.is_empty() {
-                if !reachable.insert(cur.clone()) {
+                if !anc_streams.contains(cur.as_str()) || !reachable.insert(cur.clone()) {
                     return None;
                 }
                 cur = upstream_of.get(&cur).cloned().unwrap_or_default();
@@ -2706,7 +2721,13 @@ impl StoreInner {
         &self,
         sh: &str,
         target: &BodyKey,
+        seen: &HashSet<String>,
     ) -> Option<(bool, bool)> {
+        if seen.contains(sh) || seen.len() > 16 {
+            return None;
+        }
+        let mut next_seen = seen.clone();
+        next_seen.insert(sh.to_owned());
         let sdir = format!("{DIR_STREAMS}/{sh}");
         let raw_seal = read_file_verified(
             &self.root,
@@ -2735,7 +2756,7 @@ impl StoreInner {
             Err(_) => return None,
             Ok(true) => {
                 let (succ_held, succ_refd) =
-                    self.check_reclaimed_stream_dir_for_removal(&succ_hash, target)?;
+                    self.check_reclaimed_stream_dir_for_removal(&succ_hash, target, &next_seen)?;
                 return Some((succ_held, refd || succ_refd));
             }
             Ok(false) => {}
@@ -2866,20 +2887,7 @@ impl StoreInner {
         let mut archived_seal_path = String::new();
         if !req.archive_dir.is_empty() {
             let archive_path = Path::new(&req.archive_dir);
-            if let Err(e) = std::fs::symlink_metadata(archive_path) {
-                if e.kind() == io::ErrorKind::NotFound {
-                    let mut builder = std::fs::DirBuilder::new();
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::DirBuilderExt;
-                        builder.mode(0o700);
-                    }
-                    builder
-                        .create(archive_path)
-                        .map_err(|me| Error::io("mkdir", &me, false))?;
-                }
-            }
-            let arch_root = Root::open(archive_path, self.fso).map_err(|e| match e {
+            let map_arch_open_err = |e: FsRootError| match e {
                 FsRootError::Symlink
                 | FsRootError::NotRegular
                 | FsRootError::NotDir
@@ -2889,7 +2897,23 @@ impl StoreInner {
                 | FsRootError::FsType
                 | FsRootError::Path => Error::store_invalid("invalid archive directory"),
                 FsRootError::Io(_, ioe) => Error::io("open", &ioe, false),
-            })?;
+            };
+            let arch_root = match Root::open(archive_path, self.fso) {
+                Ok(r) => r,
+                Err(e) if e.is_not_found() => {
+                    let mut builder = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    builder
+                        .create(archive_path)
+                        .map_err(|me| Error::io("mkdir", &me, false))?;
+                    Root::open(archive_path, self.fso).map_err(map_arch_open_err)?
+                }
+                Err(e) => return Err(map_arch_open_err(e)),
+            };
             let sh = stream_hash(&req.predecessor_stream);
             let aj_name = format!("{sh}-journal.ndjson");
             let as_name = format!("{sh}-stream-seal.json");

@@ -976,7 +976,7 @@ impl StoreInner {
         let last_seq = i64::try_from(st.len()).unwrap_or(i64::MAX);
         let mut sealed = false;
         if self.exists(&format!("{sdir}/stream-seal.json"))? {
-            if !self.verify_sealed_stream_state(id, &st, last_seq) {
+            if !self.verify_sealed_stream_state(id, &st, last_seq, &HashSet::new()) {
                 return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
             }
             sealed = true;
