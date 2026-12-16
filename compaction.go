@@ -625,6 +625,9 @@ func (s *Store) sealStreamLocked(req SealStreamRequest, res *SealStreamResult) e
 	if reclaimed, err := s.exists(sdir + "/reclaimed.json"); err != nil {
 		return err
 	} else if reclaimed {
+		if _, ok := s.verifyReclaimedPredecessorDir(req.Stream, map[string]bool{}); !ok {
+			return &ErrJournalInvalid{Reason: journal.ReasonContinuation}
+		}
 		seal, ok := s.loadAndVerifySealDoc(req.Stream)
 		if !ok {
 			return &ErrJournalInvalid{Reason: journal.ReasonContinuation}

@@ -3556,4 +3556,137 @@ mod compaction_tests {
             "want StoreInvalid for dangling symlink archive_dir with trailing slash, got {err:?}"
         );
     }
+
+    #[test]
+    fn seal_stream_reclaimed_fast_path_authenticates_reclaimed_state() {
+        // Verifies SealStream on an already-reclaimed stream rejects:
+        // (1) invalid reclaimed.json MAC, (2) shape-valid substituted stream-seal.json,
+        // and (3) invalidated ancestor seal/reclaimed state.
+        let (s, td, clk) = setup_store();
+        let s1 = s.open_stream("s.rs1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let p1 = s1
+            .append(&Write {
+                record: rec_json("s.rs1", "r-1", 1, r#"{"n":1}"#, None),
+                idempotency_key: "k-1".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let c12 = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.rs1".into(),
+                destination_stream: "s.rs2".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.rs2", "r-1", 1, r#"{"n":1}"#, None),
+                    source_pin: p1,
+                    idempotency_key: "imp-1".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: true,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        let p2 = c12.imported_pins[0].destination_pin.clone();
+        clk.advance(Duration::from_secs(1));
+        s.seal_and_compact_stream(&CompactionRequest {
+            source_stream: "s.rs2".into(),
+            destination_stream: "s.rs3".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.rs3", "r-1", 1, r#"{"n":1}"#, None),
+                source_pin: p2,
+                idempotency_key: "imp-2".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+            reclaim_predecessor: true,
+            archive_dir: String::new(),
+            fault_hook: None,
+        })
+        .unwrap();
+
+        let seal_req = |sid: &str| SealStreamRequest {
+            stream: sid.into(),
+            provenance: op_prov(),
+            authorization: op_auth(),
+            pending_obligations: Vec::new(),
+        };
+
+        // Baseline: valid reclaimed stream returns AlreadySealed.
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap().outcome,
+            SealOutcome::AlreadySealed
+        );
+
+        let r2_path = td.path().join(stream_dir("s.rs2")).join("reclaimed.json");
+        let s2_path = td.path().join(stream_dir("s.rs2")).join("stream-seal.json");
+        let r1_path = td.path().join(stream_dir("s.rs1")).join("reclaimed.json");
+        let orig_r2 = fs::read(&r2_path).unwrap();
+        let orig_s2 = fs::read(&s2_path).unwrap();
+        let orig_r1 = fs::read(&r1_path).unwrap();
+
+        // Case 1: invalid MAC on s.rs2/reclaimed.json must fail closed.
+        let mut bad_mac = crate::wire::parse_json(&orig_r2).unwrap();
+        for m in &mut bad_mac.fields {
+            if m.name == "mac" {
+                m.value = crate::wire::Node::string(format!("hmac-sha256:{}", "0".repeat(64)));
+            }
+        }
+        let mut bad_mac_bytes = crate::canon::canonicalize(&crate::wire::encode(&bad_mac)).unwrap();
+        bad_mac_bytes.push(b'\n');
+        fs::write(&r2_path, &bad_mac_bytes).unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+        fs::write(&r2_path, &orig_r2).unwrap();
+
+        // Case 2: shape-valid substituted stream-seal.json (different sealed_at -> different seal_digest)
+        // must fail closed because it no longer matches reclaimed.json's authenticated seal_digest.
+        let mut alt_seal = crate::wire::parse_json(&orig_s2).unwrap();
+        for m in &mut alt_seal.fields {
+            if m.name == "sealed_at" {
+                m.value = crate::wire::Node::string("2026-10-25T12:59:59.000000Z");
+            }
+        }
+        let mut alt_seal_bytes =
+            crate::canon::canonicalize(&crate::wire::encode(&alt_seal)).unwrap();
+        alt_seal_bytes.push(b'\n');
+        fs::write(&s2_path, &alt_seal_bytes).unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+        fs::write(&s2_path, &orig_s2).unwrap();
+
+        // Case 3: invalidated ancestor (s.rs1/reclaimed.json corrupted) must fail closed on s.rs2.
+        fs::write(&r1_path, b"{}\n").unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+        fs::write(&r1_path, &orig_r1).unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap().outcome,
+            SealOutcome::AlreadySealed
+        );
+    }
 }

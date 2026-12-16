@@ -2152,6 +2152,12 @@ impl StoreInner {
         }
         let sdir = stream_dir(&req.stream);
         if self.exists(&format!("{sdir}/reclaimed.json"))? {
+            if self
+                .verify_reclaimed_predecessor_dir(&req.stream, &HashSet::new())
+                .is_none()
+            {
+                return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
+            }
             let Some(seal) = self.load_and_verify_seal_doc(&req.stream) else {
                 return Err(Error::journal_invalid(journal::REASON_CONTINUATION));
             };
