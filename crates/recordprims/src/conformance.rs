@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::journal::{self, SourceInput, State};
+use crate::journal::{self, RecoveryInput, SourceInput, State};
 use crate::wire::{self, Kind, Member, Node, Reject, REASON_INGEST, REASON_NUMERIC_DOMAIN};
 
 const STATUS_PASS: &str = "pass";
@@ -146,28 +146,6 @@ fn journaled() -> Node {
     }])
 }
 
-/// Whether a parsed stratum profile names quarantined designated streams
-/// (present at all, even empty: the check stays conservative).
-fn profile_lists_quarantined(prof: &Node) -> bool {
-    prof.get("runtime")
-        .and_then(|r| r.get("quarantined_designated_streams"))
-        .is_some()
-}
-
-/// Vector inputs whose checks the Rust state does not implement yet.
-fn has_unported_input(v: &Node) -> bool {
-    [
-        "sharing_streams",
-        "quarantined_streams",
-        "candidate_streams",
-        "expected_store",
-        "recovery_contexts",
-        "source_seal",
-    ]
-    .iter()
-    .any(|k| v.get(k).is_some())
-}
-
 /// Replays a vector whose raw inputs passed the wire stages, in the reference
 /// interpreter's order, and returns the first refusal.
 fn semantic_result(v: &Node) -> Semantic {
@@ -187,10 +165,6 @@ fn semantic_result(v: &Node) -> Semantic {
         v.get("profile")
             .map(|p| typed(p, wire::KIND_STRATUM_PROFILE))
     };
-    // Recovery validation runs on a profile that lists quarantined
-    // designated streams. Read the member from the parsed runtime, so every
-    // JSON spelling of the same profile gets the same coverage claim.
-    let mut quarantined = false;
     if let Some(prof) = prof {
         let prof = match prof {
             Ok(p) => p,
@@ -199,7 +173,6 @@ fn semantic_result(v: &Node) -> Semantic {
         if let Err(r) = journal::check_profile(&prof) {
             return Semantic::refused(r.reason, true);
         }
-        quarantined = profile_lists_quarantined(&prof);
         st.set_profile(&prof);
     }
     let mut entries = Vec::new();
@@ -223,25 +196,43 @@ fn semantic_result(v: &Node) -> Semantic {
             }
         }
     }
-    // Sharing-stream observation, recovery validation and source seals are
-    // not ported: a vector carrying them can never be complete.
-    // Recovery validation also runs on a first entry with a `recovery`
-    // header.
-    let recovery_header = entries.first().is_some_and(|e| e.get("recovery").is_some());
-    let unported = has_unported_input(v) || recovery_header || quarantined;
-    let complete = |st: &State| !unported && !st.partial();
+    if let Some(sh) = v.get("sharing_streams").filter(|n| n.kind == Kind::Array) {
+        for sj in &sh.elems {
+            let mut sh_entries = Vec::with_capacity(sj.elems.len());
+            for se in &sj.elems {
+                match typed(se, wire::KIND_JOURNAL_ENTRY) {
+                    Ok(n) => sh_entries.push(n),
+                    Err(r) => return Semantic::refused(r.reason, true),
+                }
+            }
+            if let Err(r) = st.observe_sharing_stream(&sh_entries) {
+                return Semantic::refused(r.reason, true);
+            }
+        }
+    }
+    if let Err(r) = st.validate_recovery(RecoveryInput {
+        first_entry: entries.first(),
+        quarantined_streams: v.get("quarantined_streams"),
+        candidate_streams: v.get("candidate_streams"),
+        expected_store: v.get("expected_store"),
+        recovery_contexts: v.get("recovery_contexts"),
+    }) {
+        return Semantic::refused(r.reason, true);
+    }
+    let complete = |st: &State| !st.partial();
 
     let mut src_in = SourceInput {
         source_journal: clone_list(v.get("source_journal")),
         raw_source_journal: clone_list(v.get("raw_source_journal")),
         ancestors: clone_list(v.get("ancestors")),
         raw_ancestors: clone_list(v.get("raw_ancestors")),
+        source_seal: v.get("source_seal").cloned(),
     };
     if let Err(r) = st.set_source_chain(src_in.clone()) {
-        return Semantic::refused(r.reason, !unported);
+        return Semantic::refused(r.reason, true);
     }
     if let Err(r) = journal::check_journal(&entries) {
-        return Semantic::refused(r.reason, !unported);
+        return Semantic::refused(r.reason, true);
     }
     for e in entries {
         if let Err(r) = st.ingest(e) {
@@ -306,7 +297,9 @@ fn semantic_result(v: &Node) -> Semantic {
                     return Semantic::incomplete();
                 };
                 anc.elems.push(entry);
-                if let Err(r) = st.set_source_chain(src_in.clone()) {
+                let mut src_in_no_seal = src_in.clone();
+                src_in_no_seal.source_seal = None;
+                if let Err(r) = st.set_source_chain(src_in_no_seal) {
                     return Semantic::refused(r.reason, complete(&st));
                 }
                 results.push(journaled());
@@ -356,9 +349,50 @@ fn semantic_result(v: &Node) -> Semantic {
                     Ok(res) => results.push(res),
                     Err(r) => return Semantic::refused(r.reason, complete(&st)),
                 }
+            } else if s.get("raw_body_state").is_some() || s.get("body_state").is_some() {
+                let bs = match s.get("raw_body_state") {
+                    Some(raw) => match wire::ingest(raw.str_val.as_bytes(), "body_state_request") {
+                        Ok(n) => n,
+                        Err(r) => return Semantic::refused(r.reason, complete(&st)),
+                    },
+                    None => s.get("body_state").expect("body_state step").clone(),
+                };
+                match st.body_state(&bs) {
+                    Ok(res) => results.push(res),
+                    Err(r) => return Semantic::refused(r.reason, complete(&st)),
+                }
+            } else if s.get("raw_removal_eligibility").is_some()
+                || s.get("removal_eligibility").is_some()
+            {
+                let re = match s.get("raw_removal_eligibility") {
+                    Some(raw) => {
+                        match wire::ingest(raw.str_val.as_bytes(), "removal_eligibility") {
+                            Ok(n) => n,
+                            Err(r) => return Semantic::refused(r.reason, complete(&st)),
+                        }
+                    }
+                    None => s
+                        .get("removal_eligibility")
+                        .expect("removal_eligibility step")
+                        .clone(),
+                };
+                match st.removal_eligibility(&re) {
+                    Ok(res) => results.push(res),
+                    Err(r) => return Semantic::refused(r.reason, complete(&st)),
+                }
+            } else if s.get("raw_verify_seal").is_some() || s.get("verify_seal").is_some() {
+                let vs = match s.get("raw_verify_seal") {
+                    Some(raw) => match wire::ingest(raw.str_val.as_bytes(), "seal_context") {
+                        Ok(n) => n,
+                        Err(r) => return Semantic::refused(r.reason, complete(&st)),
+                    },
+                    None => s.get("verify_seal").expect("verify_seal step").clone(),
+                };
+                match st.verify_seal_step(&vs) {
+                    Ok(res) => results.push(res),
+                    Err(r) => return Semantic::refused(r.reason, complete(&st)),
+                }
             } else {
-                // body_state, removal_eligibility and verify_seal are not
-                // ported.
                 return Semantic::incomplete();
             }
         }
@@ -560,9 +594,19 @@ fn v1_vectors() {
         got.len() - pass - partial
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+    assert_eq!(
+        pass,
+        got.len(),
+        "every durable-record/v1 vector must pass ({pass}/{} pass, {partial} pass:partial)",
+        got.len()
+    );
+    assert_eq!(
+        partial, 0,
+        "no durable-record/v1 vector may remain pass:partial"
+    );
 }
 
-/// Equivalent JSON spellings of a profile get the same coverage claim: an
+/// Equivalent JSON spellings of a profile get the same semantic decision: an
 /// escaped member name must not hide quarantined designated streams.
 #[test]
 fn quarantined_detection_ignores_member_spelling() {
@@ -590,7 +634,7 @@ fn quarantined_detection_ignores_member_spelling() {
         "\"quarantined\\u005fdesignated_streams\"",
     );
     assert_ne!(literal, escaped, "the escape was applied");
-    let mut statuses = Vec::new();
+    let mut decisions = Vec::new();
     for text in [literal, escaped] {
         let mut v = base.clone();
         v.fields.retain(|f| f.name != "profile");
@@ -602,11 +646,15 @@ fn quarantined_detection_ignores_member_spelling() {
             stage_result(&v).is_none(),
             "wire stages accept both spellings"
         );
-        statuses.push(semantic_result(&v).complete);
+        let sem = semantic_result(&v);
+        decisions.push((sem.complete, sem.refusal));
     }
     assert_eq!(
-        statuses,
-        vec![false, false],
-        "both spellings stay incomplete"
+        decisions,
+        vec![
+            (true, Some("body_removal_stream".to_owned())),
+            (true, Some("body_removal_stream".to_owned())),
+        ],
+        "both spellings reach the same complete refusal"
     );
 }
