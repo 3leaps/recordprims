@@ -2907,15 +2907,19 @@ impl StoreInner {
             let arch_root = match Root::open(archive_path, self.fso) {
                 Ok(r) => r,
                 Err(e) if e.is_not_found() => {
-                    let mut builder = std::fs::DirBuilder::new();
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::DirBuilderExt;
-                        builder.mode(0o700);
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(archive_path)
+                            .map_err(|me| Error::io("mkdir", &me, false))?;
                     }
-                    builder
-                        .create(archive_path)
-                        .map_err(|me| Error::io("mkdir", &me, false))?;
+                    #[cfg(not(unix))]
+                    {
+                        std::fs::create_dir(archive_path)
+                            .map_err(|me| Error::io("mkdir", &me, false))?;
+                    }
                     Root::open(archive_path, self.fso).map_err(map_arch_open_err)?
                 }
                 Err(e) => return Err(map_arch_open_err(e)),
