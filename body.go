@@ -1011,7 +1011,7 @@ func (s *Store) checkRemovalEligibility(h string, length int64) (RemoveBodyOutco
 		if reclaimed, rerr := s.exists(sdir + "/reclaimed.json"); rerr != nil {
 			return BodyProtectionUnknown, nil
 		} else if reclaimed {
-			held, refd, ok := s.checkReclaimedStreamDirForRemoval(sh, target)
+			held, refd, ok := s.checkReclaimedStreamDirForRemoval(sh, target, map[string]bool{})
 			if !ok {
 				return BodyProtectionUnknown, nil
 			}
@@ -1105,7 +1105,7 @@ func (s *Store) replaySourceStreamDir(sh string, seen map[string]bool) (*journal
 			raw:     raw,
 			lastSeq: int64(st.Len()),
 		}
-		if !s.verifySealedStreamState(st.Stream(), rep) {
+		if !s.verifySealedStreamState(st.Stream(), rep, seen) {
 			return nil, false, false
 		}
 		sealedFinal = true

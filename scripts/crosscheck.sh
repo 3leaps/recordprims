@@ -623,9 +623,312 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
     if accepted < 10 or accepted == len(inputs):
         raise SystemExit(f"crosscheck: producer instant inputs not discriminating ({accepted}/{len(inputs)} accepted)")
 
+    # 6. Continuations, detached seals, multi-hop compaction, predecessor
+    # reclamation, storage usage, and bidirectional zero-rewrite cross-open.
+    go_cdir = os.path.join(work_dir, "c-go")
+    rs_cdir = os.path.join(work_dir, "c-rs")
+    for d in (go_cdir, rs_cdir):
+        os.mkdir(d, 0o700)
+        os.chmod(d, 0o700)
+
+    OP_PROV = {"actor_kind": "human", "actor": "ops-crosscheck", "tool": "cli"}
+    OP_AUTH = {"ref": "ticket-compact-1", "digest": "sha256:" + "a" * 64}
+    KEEP_BYTES = b"keep-body-1"
+    DROP_BYTES = b"drop-body-1"
+    KEEP_DIG = "sha256:" + hashlib.sha256(KEEP_BYTES).hexdigest()
+    DROP_DIG = "sha256:" + hashlib.sha256(DROP_BYTES).hexdigest()
+
+    def crec(stream, rid, rev, body_dig=None, body_len=0, payload=None):
+        r = {
+            "v": 1,
+            "stream": stream,
+            "record_id": rid,
+            "revision": rev,
+            "payload_contract": "contract: example/v0",
+            "provenance": PROV,
+            "classification": CLS,
+        }
+        if body_dig is not None:
+            r["body"] = {"digest": body_dig, "length": body_len, "media_type": "text/plain"}
+        else:
+            r["payload"] = payload
+        return r
+
+    r1_keep = crec("s.1", "r-keep", 1, body_dig=KEEP_DIG, body_len=len(KEEP_BYTES))
+    r1_drop = crec("s.1", "r-drop", 1, body_dig=DROP_DIG, body_len=len(DROP_BYTES))
+    r2_keep = crec("s.2", "r-keep", 1, body_dig=KEEP_DIG, body_len=len(KEEP_BYTES))
+    r3_keep = crec("s.3", "r-keep", 1, body_dig=KEEP_DIG, body_len=len(KEEP_BYTES))
+    r4_keep = crec("s.4", "r-keep", 1, body_dig=KEEP_DIG, body_len=len(KEEP_BYTES))
+
+    p1_keep = {"stream": "s.1", "record_id": "r-keep", "revision": 1, "digest": digest(r1_keep)}
+    p2_keep = {"stream": "s.2", "record_id": "r-keep", "revision": 1, "digest": digest(r2_keep)}
+    p3_keep = {"stream": "s.3", "record_id": "r-keep", "revision": 1, "digest": digest(r3_keep)}
+    p4_keep = {"stream": "s.4", "record_id": "r-keep", "revision": 1, "digest": digest(r4_keep)}
+
+    def compact_phase1(store_dir):
+        t = [0]
+        def tick():
+            t[0] += 1
+            return {"op": "set_clock", "at": f"2026-10-25T13:00:{t[0]:02d}.000000Z"}
+        return {
+            "id": "compact-phase1",
+            "store_dir": store_dir,
+            "steps": [
+                {"op": "init", "at": "2026-10-25T13:00:00.000000Z"},
+                {"op": "open", "at": "2026-10-25T13:00:00.000000Z", "pending_body_ttl_ms": 1000},
+                {"op": "put_body", "data_utf8": KEEP_BYTES.decode(), "media_type": "text/plain"},
+                {"op": "put_body", "data_utf8": DROP_BYTES.decode(), "media_type": "text/plain"},
+                {"op": "open_stream", "stream": "s.1", "stream_mode": "revisioned"},
+                tick(),
+                {"op": "append", "stream": "s.1", "key": "k-1", "record": r1_keep},
+                tick(),
+                {"op": "append", "stream": "s.1", "key": "k-2", "record": r1_drop},
+                tick(),
+                {"op": "retire", "stream": "s.1", "record_id": "r-drop", "reason": "retention"},
+                tick(),
+                {"op": "seal_stream", "stream": "s.1", "provenance": OP_PROV, "authorization": OP_AUTH, "pending_obligations": ["ob-1"]},
+                {"op": "seal_stream", "stream": "s.1", "provenance": OP_PROV, "authorization": OP_AUTH},
+                {"op": "seal_stream", "stream": "s.1", "provenance": OP_PROV, "authorization": OP_AUTH},
+                {"op": "verify_stream_seal", "stream": "s.1"},
+                tick(),
+                {
+                    "op": "seal_and_compact_stream",
+                    "source_stream": "s.1",
+                    "destination_stream": "s.2",
+                    "stream_mode": "revisioned",
+                    "records": [{"record": r2_keep, "source_pin": p1_keep, "idempotency_key": "imp-1"}],
+                    "provenance": OP_PROV,
+                    "authorization": OP_AUTH,
+                    "note": "compact-1-to-2",
+                    "reclaim_predecessor": True,
+                    "archive_subdir": "cold-archive",
+                },
+                {
+                    "op": "seal_and_compact_stream",
+                    "source_stream": "s.1",
+                    "destination_stream": "s.2",
+                    "stream_mode": "revisioned",
+                    "records": [{"record": r2_keep, "source_pin": p1_keep, "idempotency_key": "imp-1"}],
+                    "provenance": OP_PROV,
+                    "authorization": OP_AUTH,
+                    "note": "compact-1-to-2",
+                    "reclaim_predecessor": True,
+                    "archive_subdir": "cold-archive",
+                },
+                tick(),
+                {
+                    "op": "remove_body",
+                    "digest": KEEP_DIG,
+                    "length": len(KEEP_BYTES),
+                    "reason": "retention",
+                    "provenance": OP_PROV,
+                },
+                tick(),
+                {
+                    "op": "remove_body",
+                    "digest": DROP_DIG,
+                    "length": len(DROP_BYTES),
+                    "reason": "retention",
+                    "provenance": OP_PROV,
+                },
+                tick(),
+                {
+                    "op": "seal_and_compact_stream",
+                    "source_stream": "s.2",
+                    "destination_stream": "s.3",
+                    "stream_mode": "revisioned",
+                    "records": [{"record": r3_keep, "source_pin": p2_keep, "idempotency_key": "imp-2"}],
+                    "provenance": OP_PROV,
+                    "authorization": OP_AUTH,
+                    "note": "compact-2-to-3",
+                    "reclaim_predecessor": True,
+                },
+                tick(),
+                {"op": "seal_stream", "stream": "s.3", "provenance": OP_PROV, "authorization": OP_AUTH},
+                {"op": "close"},
+            ],
+        }
+
+    def mask_store_specific(obj):
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                if k in ("store", "seal_digest", "source_seal_digest", "mac"):
+                    out[k] = "masked"
+                else:
+                    out[k] = mask_store_specific(v)
+            return out
+        if isinstance(obj, list):
+            return [mask_store_specific(x) for x in obj]
+        return obj
+
+    go_c1_raw = run_driver(go_driver, [compact_phase1(go_cdir)])[0]
+    rs_c1_raw = run_driver(rust_driver, [compact_phase1(rs_cdir)])[0]
+    go_c1 = json.loads(go_c1_raw)
+    rs_c1 = json.loads(rs_c1_raw)
+    if mask_store_specific(go_c1) != mask_store_specific(rs_c1):
+        for g_r, r_r in zip(go_c1["results"], rs_c1["results"]):
+            if mask_store_specific(g_r) != mask_store_specific(r_r):
+                raise SystemExit(f"crosscheck: compaction phase1 diverged:\n  Go:   {g_r}\n  Rust: {r_r}")
+        raise SystemExit("crosscheck: compaction phase1 diverged")
+
+    # Extract s.3 seal cut info (identical cut_seq & cut_digest across Go and Rust)
+    # to drive manual continuation open + establish_restrictions + reclaim_sealed_ancestor.
+    s3_seal = go_c1["results"][-2]["data"]["seal"]
+    s3_continues = {
+        "capability": "contract: durable-record/v1",
+        "stream": "s.3",
+        "cut_seq": s3_seal["cut_seq"],
+        "cut_digest": s3_seal["cut_digest"],
+    }
+
+    def compact_phase2(store_dir):
+        return {
+            "id": "compact-phase2",
+            "store_dir": store_dir,
+            "steps": [
+                {"op": "open", "at": "2026-10-25T13:05:00.000000Z"},
+                {"op": "open_stream", "stream": "s.4", "stream_mode": "revisioned", "continues": s3_continues},
+                {"op": "set_clock", "at": "2026-10-25T13:05:01.000000Z"},
+                {
+                    "op": "append",
+                    "stream": "s.4",
+                    "key": "k-imp-4",
+                    "record": r4_keep,
+                    "imported_from": {"capability": "contract: durable-record/v1", "pin": p3_keep},
+                },
+                {"op": "release", "stream": "s.4", "purpose": "serve", "closure": "full_content"},
+                {"op": "continuation_state", "stream": "s.4"},
+                {"op": "close"},
+            ],
+        }
+
+    go_c2 = json.loads(run_driver(go_driver, [compact_phase2(go_cdir)])[0])
+    rs_c2 = json.loads(run_driver(rust_driver, [compact_phase2(rs_cdir)])[0])
+    if mask_store_specific(go_c2) != mask_store_specific(rs_c2):
+        raise SystemExit(f"crosscheck: compaction phase2 diverged:\n  Go:   {go_c2}\n  Rust: {rs_c2}")
+    if go_c2["results"][4]["data"].get("refusal_reason") != "restrictions_pending":
+        raise SystemExit(f"crosscheck: expected restrictions_pending before review, got {go_c2['results'][4]}")
+
+    cs4 = go_c2["results"][5]["data"]
+    def compact_phase3(store_dir):
+        return {
+            "id": "compact-phase3",
+            "store_dir": store_dir,
+            "steps": [
+                {"op": "open", "at": "2026-10-25T13:06:00.000000Z"},
+                {"op": "open_existing_stream", "stream": "s.4", "stream_mode": "revisioned", "continues": s3_continues},
+                {
+                    "op": "establish_restrictions",
+                    "stream": "s.4",
+                    "source_cut_seq": s3_seal["cut_seq"],
+                    "source_cut_digest": s3_seal["cut_digest"],
+                    "source_state_digest": cs4["source_state_digest"],
+                    "destination_cut_seq": cs4["destination_cut_seq"],
+                    "destination_applied_state_digest": cs4["destination_applied_state_digest"],
+                    "provenance": OP_PROV,
+                    "authorization": OP_AUTH,
+                    "note": "manual-review-4",
+                },
+                {
+                    "op": "reclaim_sealed_ancestor",
+                    "predecessor_stream": "s.3",
+                    "successor_stream": "s.4",
+                },
+                {"op": "continuation_state", "stream": "s.4"},
+                {"op": "head", "stream": "s.4", "record_id": "r-keep"},
+                {"op": "revisions", "stream": "s.4", "record_id": "r-keep"},
+                {"op": "resolve_source_pin", "stream": "s.4", "pin": p1_keep},
+                {"op": "resolve_source_pin", "stream": "s.4", "pin": p2_keep},
+                {"op": "resolve_source_pin", "stream": "s.4", "pin": p3_keep},
+                {"op": "release", "stream": "s.4", "purpose": "serve", "closure": "full_content"},
+                {"op": "stream_storage_usage", "stream": "s.4"},
+                {"op": "store_storage_usage"},
+                {"op": "close"},
+            ],
+        }
+
+    go_c3 = json.loads(run_driver(go_driver, [compact_phase3(go_cdir)])[0])
+    rs_c3 = json.loads(run_driver(rust_driver, [compact_phase3(rs_cdir)])[0])
+    if mask_store_specific(go_c3) != mask_store_specific(rs_c3):
+        for g_r, r_r in zip(go_c3["results"], rs_c3["results"]):
+            if mask_store_specific(g_r) != mask_store_specific(r_r):
+                raise SystemExit(f"crosscheck: compaction phase3 diverged:\n  Go:   {g_r}\n  Rust: {r_r}")
+        raise SystemExit("crosscheck: compaction phase3 diverged")
+
+    if go_c3["results"][7]["data"] != {"found": True, "pin": p4_keep}:
+        raise SystemExit(f"crosscheck: 3-hop resolve_source_pin failed: {go_c3['results'][7]}")
+
+    # Byte-for-byte file comparison across streams/ (masking only per-store keys/MACs/store_id).
+    def mask_reclaimed(raw):
+        doc = mask_store_specific(json.loads(raw))
+        for k in ("archived_journal_path", "archived_seal_path"):
+            if k in doc:
+                doc[k] = os.path.basename(doc[k])
+        return doc
+
+    gc_map = collect_tree(go_cdir, "streams")
+    rc_map = collect_tree(rs_cdir, "streams")
+    if set(gc_map) != set(rc_map):
+        raise SystemExit(f"crosscheck: compaction stream file sets differ: Go={sorted(gc_map)} Rust={sorted(rc_map)}")
+    for rel in sorted(gc_map):
+        if rel.endswith("/keys.idx"):
+            same = mask_keys(gc_map[rel]) == mask_keys(rc_map[rel])
+        elif rel.endswith("/stream-seal.json"):
+            same = mask_store_specific(json.loads(gc_map[rel])) == mask_store_specific(json.loads(rc_map[rel]))
+        elif rel.endswith("/reclaimed.json"):
+            same = mask_reclaimed(gc_map[rel]) == mask_reclaimed(rc_map[rel])
+        else:
+            same = gc_map[rel] == rc_map[rel]
+        if not same:
+            raise SystemExit(f"crosscheck: compaction file {rel} differs:\n  Go:   {gc_map[rel]!r}\n  Rust: {rc_map[rel]!r}")
+
+    # Bidirectional zero-rewrite Go<->Rust cross-open on the 3-hop reclaimed store:
+    # proves both sides verify each other's stream-seal.json, reclaimed.json MAC,
+    # transitive pin mappings, storage usage, and keys.idx without rewriting a byte.
+    def compact_cross_read(store_dir):
+        return {
+            "id": "compact-cross-read",
+            "store_dir": store_dir,
+            "steps": [
+                {"op": "open", "at": "2026-10-25T13:10:00.000000Z"},
+                {"op": "verify_stream_seal", "stream": "s.1"},
+                {"op": "verify_stream_seal", "stream": "s.2"},
+                {"op": "verify_stream_seal", "stream": "s.3"},
+                {"op": "open_existing_stream", "stream": "s.4", "stream_mode": "revisioned", "continues": s3_continues},
+                {"op": "continuation_state", "stream": "s.4"},
+                {"op": "head", "stream": "s.4", "record_id": "r-keep"},
+                {"op": "revisions", "stream": "s.4", "record_id": "r-keep"},
+                {"op": "resolve_source_pin", "stream": "s.4", "pin": p1_keep},
+                {"op": "resolve_source_pin", "stream": "s.4", "pin": p2_keep},
+                {"op": "resolve_source_pin", "stream": "s.4", "pin": p3_keep},
+                {"op": "release", "stream": "s.4", "purpose": "serve", "closure": "full_content"},
+                {"op": "stream_storage_usage", "stream": "s.4"},
+                {"op": "store_storage_usage"},
+                {
+                    "op": "remove_body",
+                    "digest": KEEP_DIG,
+                    "length": len(KEEP_BYTES),
+                    "reason": "retention",
+                    "provenance": OP_PROV,
+                },
+                {"op": "close"},
+            ],
+        }
+
+    for writer_dir, reader, label in ((go_cdir, rust_driver, "Rust reading Go"), (rs_cdir, go_driver, "Go reading Rust")):
+        before = collect_tree(writer_dir, "streams")
+        own = go_driver if reader == rust_driver else rust_driver
+        want_out = run_driver(own, [compact_cross_read(writer_dir)])
+        got_out = run_driver(reader, [compact_cross_read(writer_dir)])
+        if want_out != got_out:
+            raise SystemExit(f"crosscheck: {label} compaction cross-read diverged:\n  writer: {want_out[0]}\n  reader: {got_out[0]}")
+        if collect_tree(writer_dir, "streams") != before:
+            raise SystemExit(f"crosscheck: {label} rewrote compaction stream files on a read")
+
 print(
     f"[ok] crosscheck ({len(boundary_cases)} boundary scenarios, "
-    "byte-identical store/body/stream layout, Go<->Rust cross-open, "
+    "byte-identical store/body/stream/compaction layout, Go<->Rust cross-open, "
     f"{len(inputs)} producer instants)"
 )
 PY

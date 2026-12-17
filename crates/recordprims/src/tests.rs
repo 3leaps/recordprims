@@ -1777,6 +1777,22 @@ mod streams {
     #[test]
     fn sealed_and_continuation_streams_are_refused() {
         let (s, td, _clk) = store_with_record();
+        // Unknown source stream or unsupported capability returns ContinuationUnsupported.
+        assert_eq!(
+            s.open_stream(
+                "obs.next",
+                Mode::Revisioned,
+                Some(Continues {
+                    capability: "contract: durable-record/v1".into(),
+                    stream: "obs.missing".into(),
+                    cut_seq: 2,
+                    cut_digest: format!("sha256:{}", "0".repeat(64)),
+                }),
+            )
+            .unwrap_err(),
+            Error::ContinuationUnsupported
+        );
+        // Existing source stream with mismatched cut digest returns JournalInvalid("continuation").
         assert_eq!(
             s.open_stream(
                 "obs.next",
@@ -1789,10 +1805,26 @@ mod streams {
                 }),
             )
             .unwrap_err(),
-            Error::ContinuationUnsupported
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
         );
         let st = s.open_stream("obs.t", Mode::Revisioned, None).unwrap();
-        for marker in ["SEALED", "stream-seal.json", "reclaimed.json"] {
+        for (marker, want_err) in [
+            ("SEALED", Error::StreamSealed),
+            (
+                "stream-seal.json",
+                Error::JournalInvalid {
+                    reason: "continuation".into(),
+                },
+            ),
+            (
+                "reclaimed.json",
+                Error::JournalInvalid {
+                    reason: "continuation".into(),
+                },
+            ),
+        ] {
             let p = td.path().join(stream_dir("obs.t")).join(marker);
             // Written through the store root, so the file carries the
             // owner-only permissions (Unix) or DACL (Windows) it verifies.
@@ -1803,18 +1835,14 @@ mod streams {
                 s.inner.fso,
             )
             .unwrap();
-            assert_eq!(st.head("a").unwrap_err(), Error::StreamSealed, "{marker}");
+            assert_eq!(st.head("a").unwrap_err(), want_err, "{marker}");
             assert_eq!(
                 st.retire("a", RetireReason::Withdrawn, None).unwrap_err(),
-                Error::StreamSealed,
+                want_err,
                 "{marker}"
             );
             let hold = protection("obs.t", "k-h", "tombstone", "a", &"0".repeat(64), "");
-            assert_eq!(
-                st.protect(&hold).unwrap_err(),
-                Error::StreamSealed,
-                "{marker}"
-            );
+            assert_eq!(st.protect(&hold).unwrap_err(), want_err, "{marker}");
             let res = st.release(&serve(), None).unwrap();
             assert_eq!(res.outcome, ReleaseOutcome::Refused, "{marker}");
             fs::remove_file(&p).unwrap();
@@ -2418,4 +2446,1247 @@ fn test_owned_stream_survives_store_drop_and_respects_close() {
         .unwrap();
     assert_eq!(ret.outcome, crate::RetireOutcome::Retired);
     drop(owned);
+}
+
+mod compaction_tests {
+    use super::*;
+    use crate::store::stream_dir;
+    use crate::{
+        is_indeterminate, Authorization, CompactedRecord, CompactionFaultPhase, CompactionOutcome,
+        CompactionRefusalReason, CompactionRequest, Continues, Mode, Pin, ProtectionRequest,
+        ReclaimOutcome, ReclaimRefusalReason, ReclaimRequest, ReleaseOutcome, RemoveBodyOutcome,
+        RemoveBodyReason, RemoveBodyRequest, RestrictionReview, RestrictionReviewOutcome,
+        RetireReason, SealOutcome, SealRefusalReason, SealStreamRequest, SourcePin, UseClosure,
+        UsePurpose, UseRequest, Write, WriteOutcome,
+    };
+    use std::io::Cursor;
+
+    fn op_prov() -> Provenance {
+        Provenance {
+            actor_kind: "human".into(),
+            actor: "ops-1".into(),
+            supervisor: String::new(),
+            model: String::new(),
+            tool: "cli".into(),
+        }
+    }
+
+    fn op_auth() -> Authorization {
+        Authorization {
+            r#ref: "ticket-2026-001".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+        }
+    }
+
+    fn rec_json(
+        stream: &str,
+        id: &str,
+        rev: u64,
+        payload: &str,
+        body: Option<&BodyRef>,
+    ) -> Vec<u8> {
+        let mut s = format!(
+            r#"{{"v":1,"stream":"{stream}","record_id":"{id}","revision":{rev},"provenance":{{"actor_kind":"process","actor":"writer"}},"classification":{{"retention":"standard","sensitivity":"0-public"}},"payload_contract":"contract: test/v1","#
+        );
+        if let Some(b) = body {
+            s.push_str(&format!(
+                r#""body":{{"digest":"{}","length":{},"media_type":"{}"}}"#,
+                b.digest, b.length, b.media_type
+            ));
+        } else {
+            s.push_str(&format!(r#""payload":{payload}"#));
+        }
+        s.push('}');
+        s.into_bytes()
+    }
+
+    fn prot_hold(stream: &str, key: &str, pin: &Pin) -> ProtectionRequest {
+        let raw = format!(
+            r#"{{"v":1,"stream":"{stream}","idempotency_key":"{key}","action":"tombstone","scope":"revision","target":{{"stream":"{}","record_id":"{}","revision":{},"digest":"{}"}},"reason":"security_hold","evidence":{{"ref":"ticket-hold","digest":"sha256:{}"}},"observed_at":"2026-10-25T12:00:00.000000Z","provenance":{{"actor_kind":"human","actor":"ops-1"}}}}"#,
+            pin.stream,
+            pin.record_id,
+            pin.revision,
+            pin.digest,
+            "b".repeat(64)
+        );
+        ProtectionRequest {
+            raw: raw.into_bytes(),
+        }
+    }
+
+    fn setup_store() -> (Store, TempStoreDir, Arc<StepClock>) {
+        open_body_store()
+    }
+
+    #[test]
+    fn seal_stream_fences_writes_and_refuses_holds_or_obligations() {
+        let (s, td, clk) = setup_store();
+        let st = s.open_stream("s.src", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let r1 = st
+            .append(&Write {
+                record: rec_json("s.src", "r-1", 1, r#"{"k":1}"#, None),
+                idempotency_key: "k-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r1.outcome, WriteOutcome::Appended);
+        let pin1 = r1.pin.clone().unwrap();
+
+        // Pending obligations refuse sealing.
+        let ob_res = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: vec!["audit-pending".into()],
+            })
+            .unwrap();
+        assert_eq!(ob_res.outcome, SealOutcome::Refused);
+        assert_eq!(
+            ob_res.refusal_reason,
+            Some(SealRefusalReason::ObligationPending)
+        );
+
+        // Active hold refuses sealing.
+        clk.advance(Duration::from_secs(1));
+        let pr = st.protect(&prot_hold("s.src", "k-hold", &pin1)).unwrap();
+        assert_eq!(pr.outcome, "tombstoned");
+        let held_res = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(held_res.outcome, SealOutcome::Refused);
+        assert_eq!(held_res.refusal_reason, Some(SealRefusalReason::SourceHeld));
+
+        // Restore hold, then seal succeeds.
+        let hold_seq = pr.seq.unwrap();
+        clk.advance(Duration::from_secs(1));
+        let restore_raw = format!(
+            r#"{{"v":1,"stream":"s.src","idempotency_key":"k-rest","action":"restore","restores":{hold_seq},"scope":"revision","target":{{"stream":"{}","record_id":"{}","revision":{},"digest":"{}"}},"reason":"hold_released","evidence":{{"ref":"ticket-rest","digest":"sha256:{}"}},"observed_at":"2026-10-25T12:00:00.000000Z","provenance":{{"actor_kind":"human","actor":"ops-1"}}}}"#,
+            pin1.stream,
+            pin1.record_id,
+            pin1.revision,
+            pin1.digest,
+            "c".repeat(64)
+        );
+        let rr = st
+            .protect(&ProtectionRequest {
+                raw: restore_raw.into_bytes(),
+            })
+            .unwrap();
+        assert_eq!(rr.outcome, "untombstoned");
+
+        clk.advance(Duration::from_secs(1));
+        let sealed = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(sealed.outcome, SealOutcome::Sealed);
+        let seal = sealed.seal.expect("seal doc");
+        assert_eq!(seal.stream, "s.src");
+        assert_eq!(seal.cut_seq, 4);
+
+        // Idempotent retry returns AlreadySealed with identical seal digest.
+        let again = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.src".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(again.outcome, SealOutcome::AlreadySealed);
+        assert_eq!(again.seal.unwrap().seal_digest, seal.seal_digest);
+
+        // VerifyStreamSeal succeeds.
+        let verified = s.verify_stream_seal("s.src").unwrap().expect("seal found");
+        assert_eq!(verified.seal_digest, seal.seal_digest);
+
+        // Writes are fenced, reads still work on a live sealed stream.
+        clk.advance(Duration::from_secs(1));
+        assert_eq!(
+            st.append(&Write {
+                record: rec_json("s.src", "r-2", 1, r#"{"k":2}"#, None),
+                idempotency_key: "k-2".into(),
+                ..Default::default()
+            })
+            .unwrap_err(),
+            Error::StreamSealed
+        );
+        assert_eq!(
+            st.retire("r-1", RetireReason::Operator, None).unwrap_err(),
+            Error::StreamSealed
+        );
+        assert!(st.head("r-1").unwrap().is_some());
+        let rel = st
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: Vec::new(),
+                    closure: UseClosure::MetadataOnly,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel.outcome, ReleaseOutcome::Released);
+
+        // Tampering stream-seal.json fails verification.
+        let seal_path = td.path().join(stream_dir("s.src")).join("stream-seal.json");
+        let mut bytes = fs::read(&seal_path).unwrap();
+        bytes[0] = b' ';
+        fs::write(&seal_path, &bytes).unwrap();
+        assert!(matches!(
+            s.verify_stream_seal("s.src"),
+            Err(Error::JournalInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn continuation_review_and_inherited_retirement() {
+        let (s, _td, clk) = setup_store();
+        let src = s.open_stream("s.v1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let r1 = src
+            .append(&Write {
+                record: rec_json("s.v1", "keep", 1, r#"{"v":1}"#, None),
+                idempotency_key: "k-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let _r2 = src
+            .append(&Write {
+                record: rec_json("s.v1", "gone", 1, r#"{"v":2}"#, None),
+                idempotency_key: "k-2".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        src.retire("gone", RetireReason::Withdrawn, None).unwrap();
+
+        clk.advance(Duration::from_secs(1));
+        let sealed = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.v1".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        let seal = sealed.seal.unwrap();
+
+        clk.advance(Duration::from_secs(1));
+        let cont = Continues {
+            capability: "contract: durable-record/v1".into(),
+            stream: "s.v1".into(),
+            cut_seq: seal.cut_seq,
+            cut_digest: seal.cut_digest.clone(),
+        };
+        let dst = s
+            .open_stream_owned("s.v2", Mode::Revisioned, Some(cont.clone()))
+            .unwrap();
+
+        // Inherited retirement refuses appending `gone` on continuation.
+        clk.advance(Duration::from_secs(1));
+        let ret_append = dst
+            .append(&Write {
+                record: rec_json("s.v2", "gone", 1, r#"{"v":9}"#, None),
+                idempotency_key: "k-gone".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ret_append.outcome, WriteOutcome::RetiredRecord);
+
+        // Import `keep` with imported_from.
+        let src_pin = r1.pin.clone().unwrap();
+        clk.advance(Duration::from_secs(1));
+        let imp_rc = dst
+            .append(&Write {
+                record: rec_json("s.v2", "keep", 1, r#"{"v":1}"#, None),
+                idempotency_key: "k-imp".into(),
+                imported_from: Some(SourcePin {
+                    capability: "contract: durable-record/v1".into(),
+                    pin: src_pin.clone(),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(imp_rc.outcome, WriteOutcome::Appended);
+        let dst_pin = imp_rc.pin.clone().unwrap();
+
+        // Head & revisions carry imported_from.
+        let h = dst.head("keep").unwrap().unwrap();
+        assert_eq!(h.imported_from.as_ref().unwrap().pin, src_pin);
+        let revs = dst.revisions("keep").unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].imported_from.as_ref().unwrap().pin, src_pin);
+
+        // Before review: review_pending == true and release refused.
+        let cs = dst.continuation_state().unwrap();
+        assert!(cs.is_continuation);
+        assert!(cs.review_pending);
+        assert!(cs.source_sealed);
+        assert_eq!(
+            cs.source_seal_digest.as_deref(),
+            Some(seal.seal_digest.as_str())
+        );
+        let rel_before = dst
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: Vec::new(),
+                    closure: UseClosure::MetadataOnly,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel_before.outcome, ReleaseOutcome::Refused);
+        assert_eq!(
+            rel_before.refusal_reason.as_deref(),
+            Some("restrictions_pending")
+        );
+
+        // Stale destination cut is rejected with StaleReview.
+        let bad_rev = RestrictionReview {
+            source_cut_seq: seal.cut_seq,
+            source_cut_digest: seal.cut_digest.clone(),
+            source_state_digest: cs.source_state_digest.clone().unwrap(),
+            destination_cut_seq: cs.destination_cut_seq + 1,
+            destination_applied_state_digest: cs.destination_applied_state_digest.clone(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+        };
+        assert_eq!(
+            dst.establish_restrictions(&bad_rev).unwrap_err(),
+            Error::StaleReview
+        );
+
+        // Valid review completes and idempotent retry returns AlreadyCompleted.
+        let rev = RestrictionReview {
+            source_cut_seq: seal.cut_seq,
+            source_cut_digest: seal.cut_digest.clone(),
+            source_state_digest: cs.source_state_digest.unwrap(),
+            destination_cut_seq: cs.destination_cut_seq,
+            destination_applied_state_digest: cs.destination_applied_state_digest,
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: "reviewed".into(),
+        };
+        clk.advance(Duration::from_secs(1));
+        let r_res = dst.establish_restrictions(&rev).unwrap();
+        assert_eq!(r_res.outcome, RestrictionReviewOutcome::Completed);
+        let r_again = dst.establish_restrictions(&rev).unwrap();
+        assert_eq!(r_again.outcome, RestrictionReviewOutcome::AlreadyCompleted);
+        assert_eq!(r_again.seq, r_res.seq);
+
+        // Release now succeeds and resolve_source_pin maps src_pin -> dst_pin.
+        let rel_after = dst
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: Vec::new(),
+                    closure: UseClosure::MetadataOnly,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel_after.outcome, ReleaseOutcome::Released);
+        assert_eq!(dst.resolve_source_pin(&src_pin).unwrap(), Some(dst_pin));
+    }
+
+    #[test]
+    fn compaction_fault_resume_reclaim_archive_multihop_and_body_removal() {
+        let (s, td, clk) = setup_store();
+
+        // Publish two bodies: one preserved across compaction, one on a retired record.
+        let (b_keep, lease_keep) = s.put_body(Cursor::new(b"keep-body"), "text/plain").unwrap();
+        let (b_drop, lease_drop) = s.put_body(Cursor::new(b"drop-body"), "text/plain").unwrap();
+
+        let s1 = s.open_stream("s.1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let p1_keep = s1
+            .append(&Write {
+                record: rec_json("s.1", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                idempotency_key: "k-1".into(),
+                lease: Some(lease_keep),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let _p1_drop = s1
+            .append(&Write {
+                record: rec_json("s.1", "r-drop", 1, r#"{"n":2}"#, Some(&b_drop)),
+                idempotency_key: "k-2".into(),
+                lease: Some(lease_drop),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+
+        // Compaction without dropping or retiring r-drop refuses with UnretiredRecordDropped.
+        clk.advance(Duration::from_secs(1));
+        let dropped_refusal = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.1".into(),
+                destination_stream: "s.2".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.2", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                    source_pin: p1_keep.clone(),
+                    idempotency_key: "imp-1".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: false,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        assert_eq!(dropped_refusal.outcome, CompactionOutcome::Refused);
+        assert_eq!(
+            dropped_refusal.refusal_reason,
+            Some(CompactionRefusalReason::UnretiredRecordDropped)
+        );
+
+        // Even with allow_drop_unretired, dropping an unretired body refuses with ExternalBodyUnpreserved.
+        let body_refusal = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.1".into(),
+                destination_stream: "s.2".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.2", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                    source_pin: p1_keep.clone(),
+                    idempotency_key: "imp-1".into(),
+                }],
+                allow_drop_unretired: true,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: false,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        assert_eq!(body_refusal.outcome, CompactionOutcome::Refused);
+        assert_eq!(
+            body_refusal.refusal_reason,
+            Some(CompactionRefusalReason::ExternalBodyUnpreserved)
+        );
+
+        // Retire r-drop so only r-keep + b_keep need preservation.
+        clk.advance(Duration::from_secs(1));
+        s1.retire("r-drop", RetireReason::Retention, None).unwrap();
+
+        // Exercise crash-resume across all 4 fault phases, then succeed with reclaim + archive.
+        let archive_dir = td.path().join("cold-archive");
+        let base_req = CompactionRequest {
+            source_stream: "s.1".into(),
+            destination_stream: "s.2".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.2", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                source_pin: p1_keep.clone(),
+                idempotency_key: "imp-1".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: "compact-1-to-2".into(),
+            reclaim_predecessor: true,
+            archive_dir: archive_dir.to_string_lossy().into_owned(),
+            fault_hook: None,
+        };
+
+        for (fault_phase, want_phase_name) in [
+            (CompactionFaultPhase::AfterSourceSeal, "sealing_source"),
+            (
+                CompactionFaultPhase::AfterDestinationOpen,
+                "opening_destination",
+            ),
+            (
+                CompactionFaultPhase::AfterRecordImports,
+                "importing_records",
+            ),
+            (
+                CompactionFaultPhase::AfterRestrictionReview,
+                "reviewing_restrictions",
+            ),
+        ] {
+            clk.advance(Duration::from_secs(1));
+            let mut req = base_req.clone();
+            req.fault_hook = Some(Arc::new(move |p| {
+                if p == fault_phase {
+                    Err(Error::io(
+                        "write",
+                        &std::io::Error::other("simulated fault"),
+                        true,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }));
+            let err = s.seal_and_compact_stream(&req).unwrap_err();
+            assert!(is_indeterminate(&err), "fault at {fault_phase:?}");
+            assert!(
+                matches!(err, Error::CompactionIncomplete { ref phase, .. } if phase == want_phase_name),
+                "unexpected err for {fault_phase:?}: {err:?}"
+            );
+        }
+
+        // Final resume completes compaction + reclamation + cold archive.
+        clk.advance(Duration::from_secs(1));
+        let c12 = s.seal_and_compact_stream(&base_req).unwrap();
+        assert_eq!(c12.outcome, CompactionOutcome::Compacted);
+        let rec12 = c12.reclaimed.expect("reclaim result");
+        assert_eq!(rec12.outcome, ReclaimOutcome::Reclaimed);
+        assert!(rec12.reclaimed_journal_bytes > 0);
+        assert!(Path::new(rec12.archived_journal_path.as_ref().unwrap()).exists());
+        assert!(Path::new(rec12.archived_seal_path.as_ref().unwrap()).exists());
+        assert!(!td
+            .path()
+            .join(stream_dir("s.1"))
+            .join("journal.ndjson")
+            .exists());
+        assert!(td
+            .path()
+            .join(stream_dir("s.1"))
+            .join("reclaimed.json")
+            .exists());
+
+        // Idempotent compaction retry reports AlreadyCompacted + AlreadyReclaimed.
+        let c12_again = s.seal_and_compact_stream(&base_req).unwrap();
+        assert_eq!(c12_again.outcome, CompactionOutcome::AlreadyCompacted);
+        assert_eq!(
+            c12_again.reclaimed.unwrap().outcome,
+            ReclaimOutcome::AlreadyReclaimed
+        );
+
+        // VerifyStreamSeal still succeeds on reclaimed predecessor s.1!
+        assert!(s.verify_stream_seal("s.1").unwrap().is_some());
+
+        // Body removal: b_keep is still referenced (by s.1 reclaimed summary AND s.2),
+        // while b_drop was retired before s.1 reclamation and can now be removed!
+        clk.advance(Duration::from_secs(1));
+        let rem_keep = s
+            .remove_body(&RemoveBodyRequest {
+                digest: b_keep.digest.clone(),
+                length: b_keep.length,
+                complete_incarnation: None,
+                reason: RemoveBodyReason::Retention,
+                provenance: op_prov(),
+                authorization: None,
+            })
+            .unwrap();
+        assert_eq!(rem_keep.outcome, RemoveBodyOutcome::StillReferenced);
+        clk.advance(Duration::from_secs(1));
+        let rem_drop = s
+            .remove_body(&RemoveBodyRequest {
+                digest: b_drop.digest.clone(),
+                length: b_drop.length,
+                complete_incarnation: None,
+                reason: RemoveBodyReason::Retention,
+                provenance: op_prov(),
+                authorization: None,
+            })
+            .unwrap();
+        assert_eq!(rem_drop.outcome, RemoveBodyOutcome::Removed);
+
+        // Multi-hop compaction: s.2 -> s.3 with s.2 also reclaimed!
+        let p2_keep = c12.imported_pins[0].destination_pin.clone();
+        clk.advance(Duration::from_secs(1));
+        let c23 = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.2".into(),
+                destination_stream: "s.3".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.3", "r-keep", 1, r#"{"n":1}"#, Some(&b_keep)),
+                    source_pin: p2_keep.clone(),
+                    idempotency_key: "imp-2".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: "compact-2-to-3".into(),
+                reclaim_predecessor: true,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        assert_eq!(c23.outcome, CompactionOutcome::Compacted);
+        let p3_keep = c23.imported_pins[0].destination_pin.clone();
+
+        // Transitive ResolveSourcePin across two reclaimed hops: s.1 -> s.3, s.2 -> s.3, s.3 -> s.3!
+        let s3 = s
+            .open_existing_stream_owned("s.3", Mode::Revisioned, c23.continues)
+            .unwrap();
+        assert_eq!(
+            s3.resolve_source_pin(&p1_keep).unwrap(),
+            Some(p3_keep.clone())
+        );
+        assert_eq!(
+            s3.resolve_source_pin(&p2_keep).unwrap(),
+            Some(p3_keep.clone())
+        );
+        assert_eq!(s3.resolve_source_pin(&p3_keep).unwrap(), Some(p3_keep));
+
+        // StorageUsage reflects reclaimed predecessors, active s.3, and remaining body.
+        let s3_usage = s3.storage_usage().unwrap();
+        assert_eq!(s3_usage.stream, "s.3");
+        assert!(!s3_usage.sealed);
+        assert!(!s3_usage.reclaimed);
+        assert!(s3_usage.logical_journal_bytes > 0);
+
+        let store_usage = s.storage_usage().unwrap();
+        assert_eq!(store_usage.body_bytes, b_keep.length);
+        assert!(store_usage.seal_metadata_bytes > 0);
+        assert!(store_usage
+            .streams
+            .iter()
+            .any(|u| u.stream == "s.1" && u.sealed && u.reclaimed && u.logical_journal_bytes == 0));
+        assert!(store_usage
+            .streams
+            .iter()
+            .any(|u| u.stream == "s.2" && u.sealed && u.reclaimed && u.logical_journal_bytes == 0));
+
+        // Reclaim refusal on unsealed stream s.3.
+        let unsealed_rec = s
+            .reclaim_sealed_ancestor(&ReclaimRequest {
+                predecessor_stream: "s.3".into(),
+                successor_stream: "s.4".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unsealed_rec.outcome, ReclaimOutcome::Refused);
+        assert_eq!(
+            unsealed_rec.refusal_reason,
+            Some(ReclaimRefusalReason::SourceNotSealed)
+        );
+    }
+
+    fn write_reclaimed_with_mac(s: &Store, stream_id: &str, mut doc_val: crate::wire::Node) {
+        let diag_key = crate::store::read_file_verified(
+            &s.inner.root,
+            crate::store::FILE_DIAG_KEY,
+            s.inner.fso,
+            crate::store::KEY_LEN as i64,
+        )
+        .unwrap();
+        doc_val.fields.retain(|m| m.name != "mac");
+        let mut no_mac = crate::canon::canonicalize(&crate::wire::encode(&doc_val)).unwrap();
+        no_mac.push(b'\n');
+        let mac = crate::index::hmac_sha256(
+            &diag_key,
+            &[b"recordprims/reclaimed_predecessor/v1\n", &no_mac],
+        );
+        doc_val.fields.push(crate::wire::Member {
+            name: "mac".into(),
+            value: crate::wire::Node::string(format!("hmac-sha256:{}", hex_encode(&mac))),
+        });
+        let mut final_bytes = crate::canon::canonicalize(&crate::wire::encode(&doc_val)).unwrap();
+        final_bytes.push(b'\n');
+        s.inner
+            .write_index_file_atomic(&stream_dir(stream_id), "reclaimed.json", &final_bytes)
+            .unwrap();
+    }
+
+    #[test]
+    fn cyclic_tampered_stream_seals_fail_closed() {
+        let (s, td, clk) = setup_store();
+        let src = s.open_stream("s.base", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        src.append(&Write {
+            record: rec_json("s.base", "r-1", 1, r#"{"n":1}"#, None),
+            idempotency_key: "k-base".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let base_seal = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.base".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap()
+            .seal
+            .unwrap();
+        let base_cont = Continues {
+            capability: "contract: durable-record/v1".into(),
+            stream: "s.base".into(),
+            cut_seq: base_seal.cut_seq,
+            cut_digest: base_seal.cut_digest.clone(),
+        };
+
+        // Create two continuation streams s.cyc1 and s.cyc2, review and seal both.
+        let mut seals = Vec::new();
+        for sid in ["s.cyc1", "s.cyc2"] {
+            clk.advance(Duration::from_secs(1));
+            let st = s
+                .open_stream(sid, Mode::Revisioned, Some(base_cont.clone()))
+                .unwrap();
+            let cs = st.continuation_state().unwrap();
+            clk.advance(Duration::from_secs(1));
+            st.establish_restrictions(&RestrictionReview {
+                source_cut_seq: base_seal.cut_seq,
+                source_cut_digest: base_seal.cut_digest.clone(),
+                source_state_digest: cs.source_state_digest.unwrap(),
+                destination_cut_seq: cs.destination_cut_seq,
+                destination_applied_state_digest: cs.destination_applied_state_digest,
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+            })
+            .unwrap();
+            clk.advance(Duration::from_secs(1));
+            let seal = s
+                .seal_stream(&SealStreamRequest {
+                    stream: sid.into(),
+                    provenance: op_prov(),
+                    authorization: op_auth(),
+                    pending_obligations: Vec::new(),
+                })
+                .unwrap()
+                .seal
+                .unwrap();
+            seals.push(seal);
+        }
+
+        // Tamper s.cyc1 and s.cyc2 seals to mutually reference each other in ancestor_seals.
+        // Because seal_digest is computed over the file contents, we build a 2-cycle by
+        // checking that verify_sealed_stream_state rejects the cycle before recursing indefinitely.
+        // Specifically, point s.cyc1's ancestor_seals to s.cyc2 (with s.cyc2's real digest),
+        // then point s.cyc2's ancestor_seals to s.cyc1 (with s.cyc1's newly-written digest) —
+        // even a 1-step back-edge into the active seen set is caught deterministically.
+        let mut s1_node = crate::wire::parse_json(&seals[0].raw).unwrap();
+        let s2_ref = crate::wire::Node::object(vec![
+            crate::wire::Member {
+                name: "store".into(),
+                value: crate::wire::Node::string(s.store_id()),
+            },
+            crate::wire::Member {
+                name: "capability".into(),
+                value: crate::wire::Node::string("contract: durable-record/v1"),
+            },
+            crate::wire::Member {
+                name: "stream".into(),
+                value: crate::wire::Node::string("s.cyc2"),
+            },
+            crate::wire::Member {
+                name: "cut_seq".into(),
+                value: crate::wire::Node::uint(seals[1].cut_seq),
+            },
+            crate::wire::Member {
+                name: "seal_digest".into(),
+                value: crate::wire::Node::string(&seals[1].seal_digest),
+            },
+        ]);
+        for m in &mut s1_node.fields {
+            if m.name == "ancestor_seals" {
+                m.value = crate::wire::Node::array(vec![s2_ref.clone()]);
+            }
+        }
+        let s1_canon = crate::canon::canonicalize(&crate::wire::encode(&s1_node)).unwrap();
+        let s1_dig = format!("sha256:{}", hex_encode(&Sha256::digest(&s1_canon)));
+        let mut s1_file = s1_canon.clone();
+        s1_file.push(b'\n');
+        fs::write(
+            td.path()
+                .join(stream_dir("s.cyc1"))
+                .join("stream-seal.json"),
+            &s1_file,
+        )
+        .unwrap();
+
+        // Point s.cyc2 to s.cyc1's new digest (creating a live A -> B -> A seal cycle on disk).
+        let mut s2_node = crate::wire::parse_json(&seals[1].raw).unwrap();
+        let s1_ref = crate::wire::Node::object(vec![
+            crate::wire::Member {
+                name: "store".into(),
+                value: crate::wire::Node::string(s.store_id()),
+            },
+            crate::wire::Member {
+                name: "capability".into(),
+                value: crate::wire::Node::string("contract: durable-record/v1"),
+            },
+            crate::wire::Member {
+                name: "stream".into(),
+                value: crate::wire::Node::string("s.cyc1"),
+            },
+            crate::wire::Member {
+                name: "cut_seq".into(),
+                value: crate::wire::Node::uint(seals[0].cut_seq),
+            },
+            crate::wire::Member {
+                name: "seal_digest".into(),
+                value: crate::wire::Node::string(&s1_dig),
+            },
+        ]);
+        for m in &mut s2_node.fields {
+            if m.name == "ancestor_seals" {
+                m.value = crate::wire::Node::array(vec![s1_ref.clone()]);
+            }
+        }
+        let mut s2_file = crate::canon::canonicalize(&crate::wire::encode(&s2_node)).unwrap();
+        s2_file.push(b'\n');
+        fs::write(
+            td.path()
+                .join(stream_dir("s.cyc2"))
+                .join("stream-seal.json"),
+            &s2_file,
+        )
+        .unwrap();
+
+        assert_eq!(
+            s.verify_stream_seal("s.cyc2").unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn cyclic_reclaimed_successor_chain_fails_closed() {
+        let (s, td, clk) = setup_store();
+        let (bref, lease) = s
+            .put_body(Cursor::new(b"cyclic-body"), "text/plain")
+            .unwrap();
+        let s1 = s.open_stream("s.c1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let p1 = s1
+            .append(&Write {
+                record: rec_json("s.c1", "r-1", 1, r#"{"n":1}"#, Some(&bref)),
+                idempotency_key: "k-1".into(),
+                lease: Some(lease),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let c12 = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.c1".into(),
+                destination_stream: "s.c2".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.c2", "r-1", 1, r#"{"n":1}"#, Some(&bref)),
+                    source_pin: p1,
+                    idempotency_key: "imp-1".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: true,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        let p2 = c12.imported_pins[0].destination_pin.clone();
+        clk.advance(Duration::from_secs(1));
+        s.seal_and_compact_stream(&CompactionRequest {
+            source_stream: "s.c2".into(),
+            destination_stream: "s.c3".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.c3", "r-1", 1, r#"{"n":1}"#, Some(&bref)),
+                source_pin: p2,
+                idempotency_key: "imp-2".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+            reclaim_predecessor: true,
+            archive_dir: String::new(),
+            fault_hook: None,
+        })
+        .unwrap();
+
+        // Point s.c2's reclaimed.json successor_stream back to s.c1 (2-node cycle) with valid MAC.
+        let r2_path = td.path().join(stream_dir("s.c2")).join("reclaimed.json");
+        let mut r2_node = crate::wire::parse_json(&fs::read(&r2_path).unwrap()).unwrap();
+        for m in &mut r2_node.fields {
+            if m.name == "successor_stream" {
+                m.value = crate::wire::Node::string("s.c1");
+            }
+        }
+        write_reclaimed_with_mac(&s, "s.c2", r2_node);
+
+        // remove_body must fail closed with ProtectionUnknown (no stack overflow).
+        clk.advance(Duration::from_secs(1));
+        let rem = s
+            .remove_body(&RemoveBodyRequest {
+                digest: bref.digest.clone(),
+                length: bref.length,
+                complete_incarnation: None,
+                reason: RemoveBodyReason::Retention,
+                provenance: op_prov(),
+                authorization: None,
+            })
+            .unwrap();
+        assert_eq!(rem.outcome, RemoveBodyOutcome::ProtectionUnknown);
+
+        // Self-successor in reclaimed.json is also rejected by verify_stream_seal.
+        let r1_path = td.path().join(stream_dir("s.c1")).join("reclaimed.json");
+        let mut r1_node = crate::wire::parse_json(&fs::read(&r1_path).unwrap()).unwrap();
+        for m in &mut r1_node.fields {
+            if m.name == "successor_stream" {
+                m.value = crate::wire::Node::string("s.c1");
+            }
+        }
+        write_reclaimed_with_mac(&s, "s.c1", r1_node);
+        assert_eq!(
+            s.verify_stream_seal("s.c1").unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn reclaimed_doc_unlisted_continues_stream_rejected() {
+        let (s, td, clk) = setup_store();
+        // Create an unrelated clean sealed stream s.other, plus s.a -> s.b -> s.c where s.b is reclaimed.
+        let other = s.open_stream("s.other", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        other
+            .append(&Write {
+                record: rec_json("s.other", "r-o", 1, r#"{"n":0}"#, None),
+                idempotency_key: "k-o".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let other_seal = s
+            .seal_stream(&SealStreamRequest {
+                stream: "s.other".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap()
+            .seal
+            .unwrap();
+
+        let sa = s.open_stream("s.a", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let pa = sa
+            .append(&Write {
+                record: rec_json("s.a", "r-1", 1, r#"{"n":1}"#, None),
+                idempotency_key: "k-a".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let cab = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.a".into(),
+                destination_stream: "s.b".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.b", "r-1", 1, r#"{"n":1}"#, None),
+                    source_pin: pa,
+                    idempotency_key: "imp-a".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: true,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        let pb = cab.imported_pins[0].destination_pin.clone();
+        clk.advance(Duration::from_secs(1));
+        s.seal_and_compact_stream(&CompactionRequest {
+            source_stream: "s.b".into(),
+            destination_stream: "s.c".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.c", "r-1", 1, r#"{"n":1}"#, None),
+                source_pin: pb,
+                idempotency_key: "imp-b".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+            reclaim_predecessor: true,
+            archive_dir: String::new(),
+            fault_hook: None,
+        })
+        .unwrap();
+
+        // Replace s.b's stream-seal.json ancestor_seals with [s.other] (cardinality 1 == 1),
+        // and re-MAC s.b's reclaimed.json pointing continues_stream to "s.unsealed" while
+        // updating seal_digest to match the tampered seal.
+        let b_seal_path = td.path().join(stream_dir("s.b")).join("stream-seal.json");
+        let mut b_seal_node = crate::wire::parse_json(&fs::read(&b_seal_path).unwrap()).unwrap();
+        let other_ref = crate::wire::Node::object(vec![
+            crate::wire::Member {
+                name: "store".into(),
+                value: crate::wire::Node::string(s.store_id()),
+            },
+            crate::wire::Member {
+                name: "capability".into(),
+                value: crate::wire::Node::string("contract: durable-record/v1"),
+            },
+            crate::wire::Member {
+                name: "stream".into(),
+                value: crate::wire::Node::string("s.other"),
+            },
+            crate::wire::Member {
+                name: "cut_seq".into(),
+                value: crate::wire::Node::uint(other_seal.cut_seq),
+            },
+            crate::wire::Member {
+                name: "seal_digest".into(),
+                value: crate::wire::Node::string(&other_seal.seal_digest),
+            },
+        ]);
+        for m in &mut b_seal_node.fields {
+            if m.name == "ancestor_seals" {
+                m.value = crate::wire::Node::array(vec![other_ref.clone()]);
+            }
+        }
+        let b_seal_canon = crate::canon::canonicalize(&crate::wire::encode(&b_seal_node)).unwrap();
+        let new_b_dig = format!("sha256:{}", hex_encode(&Sha256::digest(&b_seal_canon)));
+        let mut b_seal_file = b_seal_canon;
+        b_seal_file.push(b'\n');
+        fs::write(&b_seal_path, &b_seal_file).unwrap();
+
+        let b_rec_path = td.path().join(stream_dir("s.b")).join("reclaimed.json");
+        let mut b_rec_node = crate::wire::parse_json(&fs::read(&b_rec_path).unwrap()).unwrap();
+        for m in &mut b_rec_node.fields {
+            if m.name == "continues_stream" {
+                m.value = crate::wire::Node::string("s.unsealed");
+            } else if m.name == "seal_digest" {
+                m.value = crate::wire::Node::string(&new_b_dig);
+            }
+        }
+        write_reclaimed_with_mac(&s, "s.b", b_rec_node);
+
+        assert_eq!(
+            s.verify_stream_seal("s.b").unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaim_archive_dir_dangling_symlink_trailing_slash_is_store_invalid() {
+        let (s, td, clk) = setup_store();
+        let s1 = s.open_stream("s.sym1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let p1 = s1
+            .append(&Write {
+                record: rec_json("s.sym1", "r-1", 1, r#"{"n":1}"#, None),
+                idempotency_key: "k-1".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        s.seal_and_compact_stream(&CompactionRequest {
+            source_stream: "s.sym1".into(),
+            destination_stream: "s.sym2".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.sym2", "r-1", 1, r#"{"n":1}"#, None),
+                source_pin: p1,
+                idempotency_key: "imp-1".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+            reclaim_predecessor: false,
+            archive_dir: String::new(),
+            fault_hook: None,
+        })
+        .unwrap();
+
+        let dangling = td.path().join("dangling-arch");
+        std::os::unix::fs::symlink(td.path().join("does-not-exist"), &dangling).unwrap();
+        let with_slash = format!("{}/", dangling.display());
+        let err = s
+            .reclaim_sealed_ancestor(&ReclaimRequest {
+                predecessor_stream: "s.sym1".into(),
+                successor_stream: "s.sym2".into(),
+                archive_dir: with_slash,
+                pending_obligations: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::StoreInvalid(_)),
+            "want StoreInvalid for dangling symlink archive_dir with trailing slash, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn seal_stream_reclaimed_fast_path_authenticates_reclaimed_state() {
+        // Verifies SealStream on an already-reclaimed stream rejects:
+        // (1) invalid reclaimed.json MAC, (2) shape-valid substituted stream-seal.json,
+        // and (3) invalidated ancestor seal/reclaimed state.
+        let (s, td, clk) = setup_store();
+        let s1 = s.open_stream("s.rs1", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let p1 = s1
+            .append(&Write {
+                record: rec_json("s.rs1", "r-1", 1, r#"{"n":1}"#, None),
+                idempotency_key: "k-1".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .pin
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let c12 = s
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "s.rs1".into(),
+                destination_stream: "s.rs2".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("s.rs2", "r-1", 1, r#"{"n":1}"#, None),
+                    source_pin: p1,
+                    idempotency_key: "imp-1".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: true,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        let p2 = c12.imported_pins[0].destination_pin.clone();
+        clk.advance(Duration::from_secs(1));
+        s.seal_and_compact_stream(&CompactionRequest {
+            source_stream: "s.rs2".into(),
+            destination_stream: "s.rs3".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.rs3", "r-1", 1, r#"{"n":1}"#, None),
+                source_pin: p2,
+                idempotency_key: "imp-2".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+            reclaim_predecessor: true,
+            archive_dir: String::new(),
+            fault_hook: None,
+        })
+        .unwrap();
+
+        let seal_req = |sid: &str| SealStreamRequest {
+            stream: sid.into(),
+            provenance: op_prov(),
+            authorization: op_auth(),
+            pending_obligations: Vec::new(),
+        };
+
+        // Baseline: valid reclaimed stream returns AlreadySealed.
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap().outcome,
+            SealOutcome::AlreadySealed
+        );
+
+        let r2_path = td.path().join(stream_dir("s.rs2")).join("reclaimed.json");
+        let s2_path = td.path().join(stream_dir("s.rs2")).join("stream-seal.json");
+        let r1_path = td.path().join(stream_dir("s.rs1")).join("reclaimed.json");
+        let orig_r2 = fs::read(&r2_path).unwrap();
+        let orig_s2 = fs::read(&s2_path).unwrap();
+        let orig_r1 = fs::read(&r1_path).unwrap();
+
+        // Case 1: invalid MAC on s.rs2/reclaimed.json must fail closed.
+        let mut bad_mac = crate::wire::parse_json(&orig_r2).unwrap();
+        for m in &mut bad_mac.fields {
+            if m.name == "mac" {
+                m.value = crate::wire::Node::string(format!("hmac-sha256:{}", "0".repeat(64)));
+            }
+        }
+        let mut bad_mac_bytes = crate::canon::canonicalize(&crate::wire::encode(&bad_mac)).unwrap();
+        bad_mac_bytes.push(b'\n');
+        fs::write(&r2_path, &bad_mac_bytes).unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+        fs::write(&r2_path, &orig_r2).unwrap();
+
+        // Case 2: shape-valid substituted stream-seal.json (different sealed_at -> different seal_digest)
+        // must fail closed because it no longer matches reclaimed.json's authenticated seal_digest.
+        let mut alt_seal = crate::wire::parse_json(&orig_s2).unwrap();
+        for m in &mut alt_seal.fields {
+            if m.name == "sealed_at" {
+                m.value = crate::wire::Node::string("2026-10-25T12:59:59.000000Z");
+            }
+        }
+        let mut alt_seal_bytes =
+            crate::canon::canonicalize(&crate::wire::encode(&alt_seal)).unwrap();
+        alt_seal_bytes.push(b'\n');
+        fs::write(&s2_path, &alt_seal_bytes).unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+        fs::write(&s2_path, &orig_s2).unwrap();
+
+        // Case 3: invalidated ancestor (s.rs1/reclaimed.json corrupted) must fail closed on s.rs2.
+        fs::write(&r1_path, b"{}\n").unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap_err(),
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+        fs::write(&r1_path, &orig_r1).unwrap();
+        assert_eq!(
+            s.seal_stream(&seal_req("s.rs2")).unwrap().outcome,
+            SealOutcome::AlreadySealed
+        );
+    }
 }

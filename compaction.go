@@ -625,6 +625,9 @@ func (s *Store) sealStreamLocked(req SealStreamRequest, res *SealStreamResult) e
 	if reclaimed, err := s.exists(sdir + "/reclaimed.json"); err != nil {
 		return err
 	} else if reclaimed {
+		if _, ok := s.verifyReclaimedPredecessorDir(req.Stream, map[string]bool{}); !ok {
+			return &ErrJournalInvalid{Reason: journal.ReasonContinuation}
+		}
 		seal, ok := s.loadAndVerifySealDoc(req.Stream)
 		if !ok {
 			return &ErrJournalInvalid{Reason: journal.ReasonContinuation}
@@ -736,7 +739,7 @@ func (s *Store) sealStreamLocked(req SealStreamRequest, res *SealStreamResult) e
 	if err := s.writeIndexFileAtomic(sdir, "stream-seal.json", sealData); err != nil {
 		return err
 	}
-	if !s.verifySealedStreamState(req.Stream, rep) {
+	if !s.verifySealedStreamState(req.Stream, rep, map[string]bool{}) {
 		_ = s.root.Remove(sdir + "/stream-seal.json")
 		return &ErrJournalInvalid{Reason: journal.ReasonContinuation}
 	}
@@ -943,7 +946,12 @@ func (s *Store) collectAncestorSeals(srcStream string, seen map[string]bool) ([]
 	return refs, nodes, true
 }
 
-func (s *Store) verifySealedStreamState(streamID string, rep *replayedStream) bool {
+func (s *Store) verifySealedStreamState(streamID string, rep *replayedStream, seen map[string]bool) bool {
+	if len(seen) > 16 {
+		return false
+	}
+	nextSeen := copySeenMap(seen)
+	nextSeen[streamHash(streamID)] = true
 	sdir := streamDir(streamID)
 	rawSeal, err := readFileVerified(s.root, sdir+"/stream-seal.json", s.fso, maxJournalBytes)
 	if err != nil {
@@ -986,7 +994,6 @@ func (s *Store) verifySealedStreamState(streamID string, rep *replayedStream) bo
 			return false
 		}
 		// Verify every referenced ancestor seal exists and is valid.
-		seen := map[string]bool{streamHash(streamID): true}
 		for _, el := range ancSeq.Elems {
 			ancStream := el.Get("stream").Str
 			ancStore := el.Get("store").Str
@@ -994,6 +1001,10 @@ func (s *Store) verifySealedStreamState(streamID string, rep *replayedStream) bo
 			ancCutSeq := uint64(el.Get("cut_seq").Int)
 			ancSealDig := el.Get("seal_digest").Str
 			if ancStore != s.meta.StoreID || ancCap != "contract: durable-record/v1" {
+				return false
+			}
+			ancHash := streamHash(ancStream)
+			if nextSeen[ancHash] {
 				return false
 			}
 			ancSeal, ok := s.loadAndVerifySealDoc(ancStream)
@@ -1004,12 +1015,14 @@ func (s *Store) verifySealedStreamState(streamID string, rep *replayedStream) bo
 			if err != nil {
 				return false
 			}
+			ancSeen := copySeenMap(nextSeen)
+			ancSeen[ancHash] = true
 			ancDir := streamDir(ancStream)
 			var ancManifest *wire.Node
 			if reclaimed, rerr := s.exists(ancDir + "/reclaimed.json"); rerr != nil {
 				return false
 			} else if reclaimed {
-				recDoc, _, rok := s.loadAndVerifyReclaimedDoc(ancStream, copySeenMap(seen))
+				recDoc, _, rok := s.loadAndVerifyReclaimedDoc(ancStream, ancSeen)
 				if !rok {
 					return false
 				}
@@ -1019,7 +1032,7 @@ func (s *Store) verifySealedStreamState(streamID string, rep *replayedStream) bo
 				}
 				ancManifest = mNode
 			} else {
-				ancSt, ancSealed, aok := s.replaySourceStreamDir(streamHash(ancStream), copySeenMap(seen))
+				ancSt, ancSealed, aok := s.replaySourceStreamDir(ancHash, ancSeen)
 				if !aok || !ancSealed {
 					return false
 				}
@@ -1091,6 +1104,7 @@ func (s *Store) loadAndVerifyReclaimedDoc(streamID string, seen map[string]bool)
 	if doc.V != 1 ||
 		doc.PredecessorStream != streamID ||
 		!reStream.MatchString(doc.SuccessorStream) ||
+		doc.SuccessorStream == streamID ||
 		doc.CutSeq != seal.CutSeq ||
 		doc.CutDigest != seal.CutDigest ||
 		doc.SealDigest != seal.SealDigest ||
@@ -1114,11 +1128,16 @@ func (s *Store) loadAndVerifyReclaimedDoc(streamID string, seen map[string]bool)
 	if doc.ContinuesStream == "" && len(seal.AncestorSeals) != 0 {
 		return reclaimedPredecessorDoc{}, nil, false
 	}
+	ancStreams := make(map[string]bool, len(seal.AncestorSeals))
 	upstreamOf := make(map[string]string, len(seal.AncestorSeals))
 	for _, ar := range seal.AncestorSeals {
 		if ar.Store != s.meta.StoreID || ar.Capability != "contract: durable-record/v1" {
 			return reclaimedPredecessorDoc{}, nil, false
 		}
+		if ancStreams[ar.Stream] {
+			return reclaimedPredecessorDoc{}, nil, false
+		}
+		ancStreams[ar.Stream] = true
 		arHash := streamHash(ar.Stream)
 		if nextSeen[arHash] {
 			return reclaimedPredecessorDoc{}, nil, false
@@ -1154,7 +1173,7 @@ func (s *Store) loadAndVerifyReclaimedDoc(streamID string, seen map[string]bool)
 		reachable := make(map[string]bool, len(seal.AncestorSeals))
 		cur := doc.ContinuesStream
 		for cur != "" {
-			if reachable[cur] {
+			if !ancStreams[cur] || reachable[cur] {
 				return reclaimedPredecessorDoc{}, nil, false
 			}
 			reachable[cur] = true
@@ -1200,7 +1219,12 @@ func (s *Store) verifyReclaimedPredecessorDir(streamID string, seen map[string]b
 	return summary, ok
 }
 
-func (s *Store) checkReclaimedStreamDirForRemoval(sh string, target journal.BodyKey) (held bool, referenced bool, ok bool) {
+func (s *Store) checkReclaimedStreamDirForRemoval(sh string, target journal.BodyKey, seen map[string]bool) (held bool, referenced bool, ok bool) {
+	if seen[sh] || len(seen) > 16 {
+		return false, false, false
+	}
+	nextSeen := copySeenMap(seen)
+	nextSeen[sh] = true
 	sdir := dirStreams + "/" + sh
 	rawSeal, err := readFileVerified(s.root, sdir+"/stream-seal.json", s.fso, maxJournalBytes)
 	if err != nil {
@@ -1225,7 +1249,7 @@ func (s *Store) checkReclaimedStreamDirForRemoval(sh string, target journal.Body
 	if succReclaimed, rerr := s.exists(succDir + "/reclaimed.json"); rerr != nil {
 		return false, false, false
 	} else if succReclaimed {
-		succHeld, succRefd, sok := s.checkReclaimedStreamDirForRemoval(succHash, target)
+		succHeld, succRefd, sok := s.checkReclaimedStreamDirForRemoval(succHash, target, nextSeen)
 		return succHeld, refd || succRefd, sok
 	}
 	succSt, sok := s.replaySharingStreamDir(succHash)
@@ -1975,19 +1999,23 @@ func (s *Store) reclaimSealedAncestorLocked(req ReclaimRequest, res *ReclaimResu
 	// Optional cold archive before unlinking predecessor journal.
 	var archivedJournalPath, archivedSealPath string
 	if req.ArchiveDir != "" {
-		if _, lerr := os.Lstat(req.ArchiveDir); errors.Is(lerr, fs.ErrNotExist) {
-			if merr := os.Mkdir(req.ArchiveDir, 0o700); merr != nil {
-				return ioErr("mkdir", merr, false)
-			}
-		}
-		archRoot, err := fsroot.Open(req.ArchiveDir, s.fso)
-		if err != nil {
+		mapArchOpenErr := func(err error) error {
 			if errors.Is(err, fsroot.ErrSymlink) || errors.Is(err, fsroot.ErrSpecialFile) ||
 				errors.Is(err, fsroot.ErrMultipleLink) || errors.Is(err, fsroot.ErrOwner) ||
 				errors.Is(err, fsroot.ErrMode) || errors.Is(err, fsroot.ErrFSType) {
 				return fmt.Errorf("%w: invalid archive directory", ErrStoreInvalid)
 			}
 			return ioErr("open", err, false)
+		}
+		archRoot, err := fsroot.Open(req.ArchiveDir, s.fso)
+		if errors.Is(err, fs.ErrNotExist) {
+			if merr := os.Mkdir(req.ArchiveDir, 0o700); merr != nil {
+				return ioErr("mkdir", merr, false)
+			}
+			archRoot, err = fsroot.Open(req.ArchiveDir, s.fso)
+		}
+		if err != nil {
+			return mapArchOpenErr(err)
 		}
 		defer archRoot.Close()
 		sh := streamHash(req.PredecessorStream)

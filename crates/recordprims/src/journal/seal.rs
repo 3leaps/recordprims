@@ -116,6 +116,20 @@ fn validate_seal_ctx_envelope(ctx: &Node, check_top: bool) -> Result<Node, Rejec
     Ok(typed_seal)
 }
 
+/// Verifies that `m_doc` is a valid `{holds, retired, inherited}` manifest
+/// object whose JCS SHA-256 digest equals `expected_digest`, and reports
+/// whether its `holds` array is non-empty.
+pub(crate) fn verify_manifest_preimage_has_holds(
+    m_doc: &Node,
+    expected_digest: &str,
+) -> Result<bool, Reject> {
+    verify_manifest_preimage(m_doc, expected_digest)?;
+    let has_holds = m_doc
+        .get("holds")
+        .is_some_and(|h| h.kind == Kind::Array && !h.elems.is_empty());
+    Ok(has_holds)
+}
+
 fn verify_manifest_preimage(m_doc: &Node, expected_digest: &str) -> Result<(), Reject> {
     if m_doc.kind != Kind::Object || m_doc.fields.len() != 3 {
         return Err(reject(REASON_CONTINUATION, "manifest preimage invalid"));

@@ -9,6 +9,7 @@
 
 mod body;
 mod canon;
+mod compaction;
 mod error;
 pub mod fsroot;
 mod index;
@@ -31,6 +32,14 @@ mod tests;
 pub use body::{
     Authorization, Provenance, PublicationLease, RemoveBodyOutcome, RemoveBodyReason,
     RemoveBodyRequest, RemoveBodyResult, DEFAULT_PENDING_BODY_TTL,
+};
+pub use compaction::{
+    AncestorSealRef, CompactedRecord, CompactionFaultHook, CompactionFaultPhase, CompactionOutcome,
+    CompactionRefusalReason, CompactionRequest, CompactionResult, ContinuationState,
+    ImportedPinMapping, ReclaimOutcome, ReclaimRefusalReason, ReclaimRequest, ReclaimResult,
+    RestrictionReview, RestrictionReviewOutcome, RestrictionReviewResult, SealOutcome,
+    SealRefusalReason, SealStreamRequest, SealStreamResult, SealTrustProfile, StoreStorageUsage,
+    StreamSeal, StreamStorageUsage,
 };
 pub use error::{is_indeterminate, DamagedTailKind, Error, ErrorCode, IoClass};
 pub use fsroot::Options as FsOptions;

@@ -30,7 +30,7 @@ pub(crate) fn sha256_hex_prefixed(b: &[u8]) -> String {
     format!("sha256:{}", hex_encode(&Sha256::digest(b)))
 }
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut k = [0u8; BLOCK];
     if key.len() > BLOCK {
@@ -269,7 +269,7 @@ pub(crate) fn expected_indexes(
 }
 
 impl StoreInner {
-    fn clean_stale_index_temps(&self, sdir: &str) {
+    pub(crate) fn clean_stale_index_temps(&self, sdir: &str) {
         let Ok(names) = self.root.read_dir_names(sdir, self.fso) else {
             return;
         };
@@ -280,7 +280,12 @@ impl StoreInner {
         }
     }
 
-    fn write_index_file_atomic(&self, sdir: &str, name: &str, data: &[u8]) -> Result<(), Error> {
+    pub(crate) fn write_index_file_atomic(
+        &self,
+        sdir: &str,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), Error> {
         self.clean_stale_index_temps(sdir);
         let mut id = [0u8; 12];
         crate::store::fill_random(&mut id)?;

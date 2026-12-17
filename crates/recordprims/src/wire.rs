@@ -25,6 +25,8 @@ pub(crate) const MAX_LINE_BYTES: usize = 16 << 20;
 /// Document kinds accepted by [`ingest`].
 pub(crate) const KIND_JOURNAL_ENTRY: &str = "journal_entry";
 pub(crate) const KIND_STRATUM_PROFILE: &str = "stratum_profile";
+pub(crate) const KIND_RECORD: &str = "record";
+pub(crate) const KIND_STREAM_SEAL: &str = "stream_seal";
 
 /// Wire-stage refusal with a contract reason code.
 #[derive(Debug, Clone, PartialEq, Eq)]

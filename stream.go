@@ -576,7 +576,7 @@ func (s *Store) replayStreamMode(id string, syncIndexes bool) (*replayedStream, 
 	if hasSeal, err := s.exists(sdir + "/stream-seal.json"); err != nil {
 		return nil, err
 	} else if hasSeal {
-		if !s.verifySealedStreamState(id, rep) {
+		if !s.verifySealedStreamState(id, rep, map[string]bool{}) {
 			return nil, &ErrJournalInvalid{Reason: journal.ReasonContinuation}
 		}
 		rep.sealed = true
