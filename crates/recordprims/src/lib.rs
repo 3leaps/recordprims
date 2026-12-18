@@ -17,6 +17,7 @@ mod instant;
 mod jfile;
 mod journal;
 mod lock;
+mod readonly;
 mod shape;
 mod store;
 mod stream;
@@ -49,6 +50,10 @@ pub use instant::{
 };
 #[doc(hidden)]
 pub use lock::FileLock;
+pub use readonly::{
+    open_read_only, open_snapshot, OwnedReadOnlyStream, ReadOnlyOptions, ReadOnlyStore,
+    ReadOnlyStream, SnapshotOptions, StreamInfo,
+};
 pub use store::{
     init, open, open_existing, BodyRef, InitOptions, OpenOptions, Pin, Profile, ProfileBuild,
     ProfileDeletion, ProfileRuntime, Store, DEFAULT_BODY_REMOVAL_STREAM,

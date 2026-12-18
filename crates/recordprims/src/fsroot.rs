@@ -177,6 +177,17 @@ impl Root {
         imp::open_lock_file(&self.inner, &parts, opts)
     }
 
+    /// Open an existing store lock file read-only inside the confined root
+    /// without creating it.
+    pub(crate) fn open_lock_file_read_only(
+        &self,
+        rel: &str,
+        opts: Options,
+    ) -> Result<File, FsRootError> {
+        let parts = clean_parts(rel)?;
+        imp::open_lock_file_read_only(&self.inner, &parts, opts)
+    }
+
     /// Create or verify a subdirectory with mode `0o700`.
     pub(crate) fn mkdir(&self, rel: &str, opts: Options) -> Result<(), FsRootError> {
         let parts = clean_parts(rel)?;

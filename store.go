@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -175,6 +176,14 @@ type storeMeta struct {
 	IdempotencyWindowMS int64  `json:"idempotency_window_ms"`
 }
 
+type storeLockMode uint8
+
+const (
+	lockModeExclusive storeLockMode = iota
+	lockModeShared
+	lockModeSnapshot
+)
+
 // Store is an open record store.
 type Store struct {
 	root        *fsroot.Root
@@ -185,6 +194,8 @@ type Store struct {
 	opts        OpenOptions
 	fso         fsroot.Options
 	appender    *jfile.Appender
+	lockMode    storeLockMode
+	noIndexSync bool
 
 	attemptKey []byte
 	diagKey    []byte
@@ -574,8 +585,17 @@ func (s *Store) isClosed() bool {
 // StoreID returns the store's random identifier.
 func (s *Store) StoreID() string { return s.meta.StoreID }
 
-// Profile returns a copy of the store's declared stratum profile.
-func (s *Store) Profile() Profile { return s.profile }
+// Profile returns a deep copy of the store's declared stratum profile.
+func (s *Store) Profile() Profile {
+	p := s.profile
+	p.Capabilities = slices.Clone(s.profile.Capabilities)
+	p.Build.NativeDependencies = slices.Clone(s.profile.Build.NativeDependencies)
+	p.Build.CompiledStrata = slices.Clone(s.profile.Build.CompiledStrata)
+	p.Build.CompiledCapabilities = slices.Clone(s.profile.Build.CompiledCapabilities)
+	p.Runtime.EnabledCapabilities = slices.Clone(s.profile.Runtime.EnabledCapabilities)
+	p.Runtime.QuarantinedDesignatedStreams = slices.Clone(s.profile.Runtime.QuarantinedDesignatedStreams)
+	return p
+}
 
 // IdempotencyWindow returns the store's fixed key window.
 func (s *Store) IdempotencyWindow() time.Duration {
@@ -606,7 +626,8 @@ func currentGoroutineID() uint64 {
 }
 
 // withLock runs fn under the store-wide lock: the handle's in-process mutex,
-// then the cross-process file lock.
+// then the cross-process file lock (exclusive for read-write handles, shared
+// for OpenReadOnly handles, or no OS lock for OpenSnapshot handles).
 func (s *Store) withLock(fn func() error) error {
 	if err := s.checkReentry(); err != nil {
 		return err
@@ -616,11 +637,23 @@ func (s *Store) withLock(fn func() error) error {
 	if s.root == nil {
 		return ErrClosed
 	}
-	release, err := s.acquireStoreLock()
-	if err != nil {
-		return err
+	switch s.lockMode {
+	case lockModeExclusive:
+		release, err := s.acquireStoreLock()
+		if err != nil {
+			return err
+		}
+		defer release()
+	case lockModeShared:
+		release, err := s.acquireStoreLockShared()
+		if err != nil {
+			return err
+		}
+		defer release()
+	case lockModeSnapshot:
+		// Lockless offline/frozen-copy handle: in-process mutex and
+		// reentry/close fencing still apply, with zero OS lock calls.
 	}
-	defer release()
 	return fn()
 }
 

@@ -186,10 +186,19 @@ pub(crate) struct StoreMeta {
 #[cfg(test)]
 pub(crate) type FaultHook = Arc<dyn Fn(&str) -> Result<(), Error> + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreLockMode {
+    Exclusive,
+    Shared,
+    Snapshot,
+}
+
 pub(crate) struct StoreInner {
     pub(crate) root: Root,
     pub(crate) fso: fsroot::Options,
     pub(crate) appender: Appender,
+    pub(crate) lock_mode: StoreLockMode,
+    pub(crate) no_index_sync: bool,
     pub(crate) meta: StoreMeta,
     pub(crate) profile: Profile,
     pub(crate) profile_node: Node,
@@ -315,7 +324,15 @@ impl StoreInner {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
-        acquire_store_lock(&self.root, self.fso, self.lock_timeout, f)
+        match self.lock_mode {
+            StoreLockMode::Exclusive => {
+                acquire_store_lock(&self.root, self.fso, self.lock_timeout, f)
+            }
+            StoreLockMode::Shared => {
+                acquire_store_lock_shared(&self.root, self.fso, self.lock_timeout, f)
+            }
+            StoreLockMode::Snapshot => f(),
+        }
     }
 
     /// Whether the directory `rel` exists. Opens it as a directory, which
@@ -501,6 +518,8 @@ fn open_store(dir: &Path, opts: OpenOptions, require_existing: bool) -> Result<S
             root,
             fso,
             appender: Appender::new(fso),
+            lock_mode: StoreLockMode::Exclusive,
+            no_index_sync: false,
             meta,
             profile: prof,
             profile_node: prof_node,
@@ -774,6 +793,30 @@ where
     res
 }
 
+pub(crate) fn acquire_store_lock_shared<T, F>(
+    root: &Root,
+    fso: fsroot::Options,
+    timeout: Duration,
+    f: F,
+) -> Result<T, Error>
+where
+    F: FnOnce() -> Result<T, Error>,
+{
+    let lf = root
+        .open_lock_file_read_only(FILE_LOCK, fso)
+        .map_err(|e| match e {
+            FsRootError::Io(_, ioe) => Error::io("lock", &ioe, false),
+            other => other.into_store_error("lock", false),
+        })?;
+    let guard = FileLock::acquire_shared(&lf, timeout).map_err(|e| match e {
+        None => Error::Locked,
+        Some(ioe) => Error::io("lock", &ioe, false),
+    })?;
+    let res = f();
+    let _ = guard.release();
+    res
+}
+
 pub(crate) fn stream_hash(id: &str) -> String {
     let sum = Sha256::digest(id.as_bytes());
     hex_encode(&sum[..16])
@@ -893,7 +936,7 @@ pub(crate) fn map_jfile_err(err: JFileError) -> Error {
     }
 }
 
-fn read_and_verify_meta(root: &Root, fso: fsroot::Options) -> Result<StoreMeta, Error> {
+pub(crate) fn read_and_verify_meta(root: &Root, fso: fsroot::Options) -> Result<StoreMeta, Error> {
     let raw = read_file_verified(root, FILE_STORE, fso, 1 << 16)
         .map_err(|_| Error::store_invalid("store metadata unreadable"))?;
     let node =
@@ -965,7 +1008,7 @@ fn read_and_verify_meta(root: &Root, fso: fsroot::Options) -> Result<StoreMeta, 
     })
 }
 
-fn read_and_verify_profile(
+pub(crate) fn read_and_verify_profile(
     root: &Root,
     fso: fsroot::Options,
     meta: &StoreMeta,
@@ -1124,7 +1167,7 @@ fn parse_string_array(n: Option<&Node>) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn read_key(root: &Root, name: &str, fso: fsroot::Options) -> Result<Vec<u8>, Error> {
+pub(crate) fn read_key(root: &Root, name: &str, fso: fsroot::Options) -> Result<Vec<u8>, Error> {
     let b = read_file_verified(root, name, fso, (KEY_LEN + 1) as i64)
         .map_err(|_| Error::store_invalid(format!("key {name} failed validation")))?;
     if b.len() != KEY_LEN {
@@ -1145,7 +1188,7 @@ pub(crate) fn read_file_verified(
         .open_verified(name, fso)
         .map_err(|e| e.into_store_error("open", false))?;
     if (size as i64) > max_bytes {
-        return Err(Error::store_invalid(format!("{name} exceeds size limit")));
+        return Err(Error::store_invalid("file exceeds size limit"));
     }
     let mut buf = Vec::with_capacity(size as usize);
     use std::io::Read;
@@ -1154,7 +1197,7 @@ pub(crate) fn read_file_verified(
         .read_to_end(&mut buf)
         .map_err(|e| Error::io("read", &e, false))?;
     if (buf.len() as i64) > max_bytes {
-        return Err(Error::store_invalid(format!("{name} exceeds size limit")));
+        return Err(Error::store_invalid("file exceeds size limit"));
     }
     Ok(buf)
 }

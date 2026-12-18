@@ -41,7 +41,7 @@ impl Mode {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "single_revision" => Some(Self::SingleRevision),
             "revisioned" => Some(Self::Revisioned),
@@ -448,6 +448,12 @@ pub struct Stream<'s> {
     pub(crate) store: &'s Store,
     pub(crate) id: String,
     mode: Mode,
+}
+
+impl<'s> Stream<'s> {
+    pub(crate) fn from_store(store: &'s Store, id: String, mode: Mode) -> Self {
+        Self { store, id, mode }
+    }
 }
 
 impl std::fmt::Debug for Stream<'_> {
@@ -889,7 +895,7 @@ impl StoreInner {
 
     /// Reads and validates a content stream's journal under the store lock.
     pub(crate) fn replay_stream(&self, id: &str) -> Result<Replayed, Error> {
-        self.replay_stream_mode(id, true)
+        self.replay_stream_mode(id, !self.no_index_sync)
     }
 
     pub(crate) fn replay_stream_mode(

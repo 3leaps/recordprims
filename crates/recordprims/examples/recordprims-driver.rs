@@ -14,12 +14,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use recordprims::wire::{self, Kind, Member, Node};
 use recordprims::{
     format_instant, init, is_indeterminate, normalize_producer_instant, open, open_existing,
-    parse_instant, Authorization, Clock, CompactedRecord, CompactionRequest, Continues, Error,
-    FileLock, FrameHeader, FrameKind, FrameReader, FsOptions, InitOptions, Instant, Mode,
-    OpenOptions, OwnedStream, Pin, ProtectionRequest, Provenance, Receipt, ReclaimRequest,
+    open_read_only, open_snapshot, parse_instant, Authorization, Clock, CompactedRecord,
+    CompactionRequest, Continues, Error, FileLock, FrameHeader, FrameKind, FrameReader, FsOptions,
+    InitOptions, Instant, Mode, OpenOptions, OwnedReadOnlyStream, OwnedStream, Pin,
+    ProtectionRequest, Provenance, ReadOnlyOptions, ReadOnlyStore, Receipt, ReclaimRequest,
     ReclaimResult, ReleaseOutcome, ReleaseSink, RemoveBodyReason, RemoveBodyRequest,
-    RestrictionReview, RetireReason, SealStreamRequest, ServedReadOutcome, SourcePin, Store,
-    StreamSeal, StreamStorageUsage, UseClosure, UsePurpose, UseRequest, Write as RecordWrite,
+    RestrictionReview, RetireReason, SealStreamRequest, ServedReadOutcome, SnapshotOptions,
+    SourcePin, Store, StoreStorageUsage, StreamInfo, StreamSeal, StreamStorageUsage, UseClosure,
+    UsePurpose, UseRequest, Write as RecordWrite,
 };
 
 struct StepClock {
@@ -48,6 +50,11 @@ struct HandleEntry {
     store: Store,
     clock: Arc<StepClock>,
     streams: HashMap<String, OwnedStream>,
+}
+
+struct RoHandleEntry {
+    store: ReadOnlyStore,
+    streams: HashMap<String, OwnedReadOnlyStream>,
 }
 
 fn opt_str(node: &Node, key: &str) -> Option<String> {
@@ -289,6 +296,7 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
         .unwrap_or(&[]);
 
     let mut handles: HashMap<String, HandleEntry> = HashMap::new();
+    let mut ro_handles: HashMap<String, RoHandleEntry> = HashMap::new();
     let mut results: Vec<Node> = Vec::with_capacity(steps.len());
 
     let fso = FsOptions {
@@ -414,6 +422,90 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                     let he = handles
                         .get(&hname)
                         .ok_or_else(|| format!("unknown handle {hname:?}"))?;
+                    match he.store.close() {
+                        Ok(()) => results.push(ok_node(&op, Vec::new())),
+                        Err(e) => results.push(classify_err(&op, &e)),
+                    }
+                }
+
+                "open_read_only" | "open_snapshot" => {
+                    let target_dir = resolve_dir(&store_dir, opt_str(st, "subdir").as_deref());
+                    let clock: Option<Arc<dyn Clock>> = match opt_str(st, "at") {
+                        Some(at) if !at.is_empty() => match parse_instant(&at) {
+                            Ok(t) => Some(Arc::new(StepClock::new(t))),
+                            Err(e) => {
+                                results.push(classify_err(&op, &e));
+                                continue;
+                            }
+                        },
+                        _ => None,
+                    };
+                    let open_res = if op == "open_read_only" {
+                        open_read_only(
+                            &target_dir,
+                            ReadOnlyOptions {
+                                lock_timeout: opt_i64(st, "lock_timeout_ms")
+                                    .map(|ms| Duration::from_millis(ms.max(0) as u64))
+                                    .unwrap_or(Duration::ZERO),
+                                clock,
+                                fs: fso,
+                            },
+                        )
+                    } else {
+                        open_snapshot(&target_dir, SnapshotOptions { clock, fs: fso })
+                    };
+                    match open_res {
+                        Ok(ro) => {
+                            if let Some(old) = ro_handles.remove(&hname) {
+                                let _ = old.store.close();
+                            }
+                            let prof = ro.profile();
+                            let out = ok_node(
+                                &op,
+                                vec![
+                                    Member {
+                                        name: "store_id_len".to_owned(),
+                                        value: Node::int(ro.store_id().len() as i64),
+                                    },
+                                    Member {
+                                        name: "window_ms".to_owned(),
+                                        value: Node::int(ro.idempotency_window().as_millis() as i64),
+                                    },
+                                    Member {
+                                        name: "stratum".to_owned(),
+                                        value: Node::string(prof.runtime.stratum),
+                                    },
+                                    Member {
+                                        name: "failure_model".to_owned(),
+                                        value: Node::string(prof.runtime.failure_model),
+                                    },
+                                    Member {
+                                        name: "commit_strategy".to_owned(),
+                                        value: Node::string(prof.runtime.commit_strategy),
+                                    },
+                                    Member {
+                                        name: "body_removal_stream".to_owned(),
+                                        value: Node::string(prof.runtime.body_removal_stream),
+                                    },
+                                ],
+                            );
+                            ro_handles.insert(
+                                hname,
+                                RoHandleEntry {
+                                    store: ro,
+                                    streams: HashMap::new(),
+                                },
+                            );
+                            results.push(out);
+                        }
+                        Err(e) => results.push(classify_err(&op, &e)),
+                    }
+                }
+
+                "ro_close" => {
+                    let he = ro_handles
+                        .get(&hname)
+                        .ok_or_else(|| format!("unknown ro handle {hname:?}"))?;
                     match he.store.close() {
                         Ok(()) => results.push(ok_node(&op, Vec::new())),
                         Err(e) => results.push(classify_err(&op, &e)),
@@ -636,11 +728,38 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                 | "verify_stream_seal"
                 | "seal_and_compact_stream"
                 | "reclaim_sealed_ancestor"
-                | "store_storage_usage" => {
+                | "store_storage_usage"
+                | "list_streams" => {
                     let he = handles
                         .get_mut(&hname)
                         .ok_or_else(|| format!("unknown handle {hname:?}"))?;
                     match run_stream_op(&store_dir, he, &op, st) {
+                        Ok(data) => results.push(ok_node(
+                            &op,
+                            vec![Member {
+                                name: "data".to_owned(),
+                                value: data,
+                            }],
+                        )),
+                        Err(e) => results.push(classify_err(&op, &e)),
+                    }
+                }
+
+                "ro_list_streams"
+                | "ro_verify_stream_seal"
+                | "ro_store_storage_usage"
+                | "ro_open_existing_stream"
+                | "ro_head"
+                | "ro_revisions"
+                | "ro_release"
+                | "ro_read_served"
+                | "ro_continuation_state"
+                | "ro_resolve_source_pin"
+                | "ro_stream_storage_usage" => {
+                    let he = ro_handles
+                        .get_mut(&hname)
+                        .ok_or_else(|| format!("unknown ro handle {hname:?}"))?;
+                    match run_ro_op(he, &op, st) {
                         Ok(data) => results.push(ok_node(
                             &op,
                             vec![Member {
@@ -659,6 +778,9 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
     })();
 
     for (_, h) in handles {
+        let _ = h.store.close();
+    }
+    for (_, h) in ro_handles {
         let _ = h.store.close();
     }
     if cleanup {
@@ -1036,6 +1158,9 @@ fn run_stream_op(
                     ("seal", seal_data(&s)),
                 ]),
             });
+        }
+        "list_streams" => {
+            return Ok(stream_info_list_data(&he.store.list_streams()?));
         }
         "seal_and_compact_stream" => {
             let mode = match opt_str(st, "stream_mode").as_deref() {
@@ -1496,5 +1621,284 @@ fn run_stream_op(
         }
         "stream_storage_usage" => Ok(stream_usage_data(&s.storage_usage()?)),
         other => Err(Error::Schema(format!("unsupported stream op {other:?}"))),
+    }
+}
+
+fn store_usage_data(u: &StoreStorageUsage) -> Node {
+    let streams: Vec<Node> = u.streams.iter().map(stream_usage_data).collect();
+    obj(vec![
+        ("logical_journal_bytes", Node::int(u.logical_journal_bytes)),
+        (
+            "active_logical_journal_bytes",
+            Node::int(u.active_logical_journal_bytes),
+        ),
+        (
+            "sealed_logical_journal_bytes",
+            Node::int(u.sealed_logical_journal_bytes),
+        ),
+        ("derived_index_bytes", Node::int(u.derived_index_bytes)),
+        ("seal_metadata_bytes", Node::int(u.seal_metadata_bytes)),
+        ("body_bytes", Node::int(u.body_bytes)),
+        ("temp_rewrite_bytes", Node::int(u.temp_rewrite_bytes)),
+        (
+            "max_single_index_rewrite_bytes",
+            Node::int(u.max_single_index_rewrite_bytes),
+        ),
+        (
+            "physical_allocated_bytes",
+            Node::int(u.physical_allocated_bytes),
+        ),
+        ("streams", Node::array(streams)),
+    ])
+}
+
+fn stream_info_list_data(items: &[StreamInfo]) -> Node {
+    let arr: Vec<Node> = items
+        .iter()
+        .map(|it| {
+            let mut f = vec![
+                ("id", Node::string(&it.id)),
+                ("sealed", Node::boolean(it.sealed)),
+                ("reclaimed", Node::boolean(it.reclaimed)),
+            ];
+            if let Some(mode) = it.mode {
+                f.push(("mode", Node::string(mode.as_str())));
+            }
+            if let Some(c) = &it.continues {
+                f.push(("continues", continues_data(c)));
+            }
+            obj(f)
+        })
+        .collect();
+    obj(vec![("streams", Node::array(arr))])
+}
+
+fn run_ro_op(he: &mut RoHandleEntry, op: &str, st: &Node) -> Result<Node, Error> {
+    let stream_id = opt_str(st, "stream").unwrap_or_default();
+    match op {
+        "ro_list_streams" => Ok(stream_info_list_data(&he.store.list_streams()?)),
+        "ro_verify_stream_seal" => Ok(match he.store.verify_stream_seal(&stream_id)? {
+            None => obj(vec![("found", Node::boolean(false))]),
+            Some(s) => obj(vec![
+                ("found", Node::boolean(true)),
+                ("seal", seal_data(&s)),
+            ]),
+        }),
+        "ro_store_storage_usage" => Ok(store_usage_data(&he.store.storage_usage()?)),
+        "ro_open_existing_stream" => {
+            let s = he.store.open_existing_stream_owned(&stream_id)?;
+            let out = obj(vec![
+                ("id", Node::string(s.id())),
+                ("mode", Node::string(s.mode().as_str())),
+            ]);
+            he.streams.insert(stream_id, s);
+            Ok(out)
+        }
+        _ => {
+            let s = he.streams.get(&stream_id).ok_or_else(|| {
+                Error::Schema(format!(
+                    "ro stream {stream_id:?} not opened in this scenario"
+                ))
+            })?;
+            match op {
+                "ro_head" => {
+                    let rid = opt_str(st, "record_id").unwrap_or_default();
+                    Ok(match s.head(&rid)? {
+                        None => obj(vec![("found", Node::boolean(false))]),
+                        Some(h) => {
+                            let mut f = vec![
+                                ("found", Node::boolean(true)),
+                                ("pin", pin_data(&h.pin)),
+                                ("retired", Node::boolean(h.retired)),
+                            ];
+                            if let Some(imp) = &h.imported_from {
+                                f.push(("imported_from", source_pin_data(imp)));
+                            }
+                            obj(f)
+                        }
+                    })
+                }
+                "ro_revisions" => {
+                    let rid = opt_str(st, "record_id").unwrap_or_default();
+                    let revs: Vec<Node> = s
+                        .revisions(&rid)?
+                        .into_iter()
+                        .map(|rv| {
+                            let mut f = vec![
+                                ("pin", pin_data(&rv.pin)),
+                                ("payload_contract", Node::string(rv.payload_contract)),
+                                ("has_body", Node::boolean(rv.has_body)),
+                                ("retired", Node::boolean(rv.retired)),
+                                ("at", Node::string(rv.at)),
+                            ];
+                            if let Some(sup) = &rv.supersedes {
+                                f.push(("supersedes", pin_data(sup)));
+                            }
+                            if let Some(imp) = &rv.imported_from {
+                                f.push(("imported_from", source_pin_data(imp)));
+                            }
+                            obj(f)
+                        })
+                        .collect();
+                    Ok(obj(vec![("revisions", Node::array(revs))]))
+                }
+                "ro_release" => {
+                    let purpose = match opt_str(st, "purpose").as_deref() {
+                        Some("serve") => UsePurpose::Serve,
+                        Some("export") => UsePurpose::Export,
+                        Some("reuse") => UsePurpose::Reuse,
+                        _ => return Err(Error::Schema("invalid release purpose".to_owned())),
+                    };
+                    let closure = match opt_str(st, "closure").as_deref() {
+                        None | Some("") | Some("full_content") => UseClosure::FullContent,
+                        Some("metadata_only") => UseClosure::MetadataOnly,
+                        _ => return Err(Error::Schema("invalid release closure".to_owned())),
+                    };
+                    let mut sink = CollectSink { frames: Vec::new() };
+                    let res = s.release(
+                        &UseRequest {
+                            purpose,
+                            selection: st
+                                .get("selection")
+                                .map(|a| a.elems.iter().map(pin_of).collect())
+                                .unwrap_or_default(),
+                            closure,
+                        },
+                        Some(&mut sink),
+                    )?;
+                    if let Some(e) = res.sink_error {
+                        return Err(e);
+                    }
+                    let mut f = vec![
+                        (
+                            "outcome",
+                            Node::string(match res.outcome {
+                                ReleaseOutcome::Released => "released",
+                                ReleaseOutcome::Partial => "released_partial",
+                                ReleaseOutcome::Uncertain => "released_uncertain",
+                                ReleaseOutcome::Refused => "refused",
+                            }),
+                        ),
+                        ("cut", Node::uint(res.cut)),
+                        (
+                            "selection",
+                            Node::array(res.selection.iter().map(pin_data).collect()),
+                        ),
+                        (
+                            "omitted",
+                            Node::array(res.omitted.iter().map(pin_data).collect()),
+                        ),
+                        ("frames_completed", Node::uint(res.frames_completed as u64)),
+                        ("frames", Node::array(sink.frames)),
+                    ];
+                    if let Some(r) = &res.refusal_reason {
+                        f.push(("refusal_reason", Node::string(r)));
+                    }
+                    Ok(obj(f))
+                }
+                "ro_read_served" => {
+                    let closure = match opt_str(st, "closure").as_deref() {
+                        None | Some("") | Some("full_content") => UseClosure::FullContent,
+                        Some("metadata_only") => UseClosure::MetadataOnly,
+                        _ => return Err(Error::Schema("invalid release closure".to_owned())),
+                    };
+                    let pin = st.get("pin").map(pin_of).unwrap_or(Pin {
+                        stream: String::new(),
+                        record_id: String::new(),
+                        revision: 0,
+                        digest: String::new(),
+                    });
+                    let no_sink = st
+                        .get("no_sink")
+                        .is_some_and(|b| b.kind == Kind::Bool && b.bool_val);
+                    let mut sink = CollectSink { frames: Vec::new() };
+                    let res = if no_sink {
+                        s.read_served(&pin, closure, None)?
+                    } else {
+                        s.read_served(&pin, closure, Some(&mut sink))?
+                    };
+                    if let Some(e) = res.sink_error {
+                        return Err(e);
+                    }
+                    let mut f = vec![
+                        (
+                            "outcome",
+                            Node::string(match res.outcome {
+                                ServedReadOutcome::Served => "served",
+                                ServedReadOutcome::NotServed => "not_served",
+                                ServedReadOutcome::Refused => "refused",
+                            }),
+                        ),
+                        ("frame_count", Node::uint(res.frames as u64)),
+                        ("frames_completed", Node::uint(res.frames_completed as u64)),
+                        ("frames", Node::array(sink.frames)),
+                    ];
+                    if let Some(r) = &res.reason {
+                        f.push(("reason", Node::string(r)));
+                    }
+                    if let Some(c) = res.cut {
+                        f.push(("cut", Node::uint(c)));
+                    }
+                    if let Some(d) = res.delivery {
+                        f.push((
+                            "delivery",
+                            Node::string(match d {
+                                ReleaseOutcome::Released => "released",
+                                ReleaseOutcome::Partial => "released_partial",
+                                ReleaseOutcome::Uncertain => "released_uncertain",
+                                ReleaseOutcome::Refused => "refused",
+                            }),
+                        ));
+                    }
+                    if let Some(i) = res.frame_in_flight {
+                        f.push(("frame_in_flight", Node::uint(i as u64)));
+                    }
+                    Ok(obj(f))
+                }
+                "ro_continuation_state" => {
+                    let cs = s.continuation_state()?;
+                    let mut f = vec![
+                        ("is_continuation", Node::boolean(cs.is_continuation)),
+                        ("review_pending", Node::boolean(cs.review_pending)),
+                        (
+                            "destination_applied_state_digest",
+                            Node::string(&cs.destination_applied_state_digest),
+                        ),
+                        ("destination_cut_seq", Node::uint(cs.destination_cut_seq)),
+                        ("source_sealed", Node::boolean(cs.source_sealed)),
+                    ];
+                    if let Some(c) = &cs.continues {
+                        f.push(("continues", continues_data(c)));
+                    }
+                    if let Some(sd) = cs.source_state_digest.as_deref().filter(|v| !v.is_empty()) {
+                        f.push(("source_state_digest", Node::string(sd)));
+                    }
+                    if let Some(sd) = cs.source_seal_digest.as_deref().filter(|v| !v.is_empty()) {
+                        f.push(("source_seal_digest", Node::string(sd)));
+                    }
+                    if let Some(seq) = cs.last_review_seq.filter(|&v| v != 0) {
+                        f.push(("last_review_seq", Node::uint(seq)));
+                    }
+                    if let Some(at) = cs.last_review_at.as_deref().filter(|v| !v.is_empty()) {
+                        f.push(("last_review_at", Node::string(at)));
+                    }
+                    Ok(obj(f))
+                }
+                "ro_resolve_source_pin" => {
+                    let pin = st.get("pin").map(pin_of).unwrap_or(Pin {
+                        stream: String::new(),
+                        record_id: String::new(),
+                        revision: 0,
+                        digest: String::new(),
+                    });
+                    Ok(match s.resolve_source_pin(&pin)? {
+                        None => obj(vec![("found", Node::boolean(false))]),
+                        Some(p) => obj(vec![("found", Node::boolean(true)), ("pin", pin_data(&p))]),
+                    })
+                }
+                "ro_stream_storage_usage" => Ok(stream_usage_data(&s.storage_usage()?)),
+                other => Err(Error::Schema(format!("unsupported ro op {other:?}"))),
+            }
+        }
     }
 }

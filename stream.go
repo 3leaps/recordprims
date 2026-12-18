@@ -474,7 +474,7 @@ func (s *Store) verifyContinuationSource(dstID string, c *Continues) error {
 // replayStream reads and validates a content stream's journal under the store lock.
 // Torn lines and incomplete final atomic groups are reported as *ErrDamagedTail.
 func (s *Store) replayStream(id string) (*replayedStream, error) {
-	return s.replayStreamMode(id, true)
+	return s.replayStreamMode(id, !s.noIndexSync)
 }
 
 func (s *Store) replayStreamMode(id string, syncIndexes bool) (*replayedStream, error) {
