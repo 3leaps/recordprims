@@ -565,16 +565,44 @@ pub(crate) fn open_lock_file(
     opts: Options,
 ) -> Result<File, FsRootError> {
     let (p, _held) = resolve_verified_path(root, parts, opts)?;
-    let f = OpenOptions::new()
+    let open_existing = || {
+        OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&p)
+    };
+    match open_existing() {
+        Ok(f) => {
+            verify_file_handle(&f, false)?;
+            return Ok(f);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(FsRootError::Io("open", e)),
+    }
+    match OpenOptions::new()
         .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .write(true)
-        .create(true)
+        .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&p)
-        .map_err(|e| FsRootError::Io("open", e))?;
-    apply_owner_only_dacl(&f)?;
-    verify_file_handle(&f, false)?;
-    Ok(f)
+    {
+        Ok(f) => {
+            if let Err(e) = apply_owner_only_dacl(&f).and_then(|()| verify_file_handle(&f, false)) {
+                drop(f);
+                let _ = fs::remove_file(&p);
+                return Err(e);
+            }
+            Ok(f)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let f = open_existing().map_err(|oe| FsRootError::Io("open", oe))?;
+            verify_file_handle(&f, false)?;
+            Ok(f)
+        }
+        Err(e) => Err(FsRootError::Io("open", e)),
+    }
 }
 
 pub(crate) fn mkdir_verified(
@@ -734,5 +762,235 @@ pub(crate) fn unlock_file(file: &File) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{CreateWellKnownSid, WinWorldSid, SECURITY_MAX_SID_SIZE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+
+    struct WinTempDir(PathBuf);
+
+    impl WinTempDir {
+        fn new(tag: &str) -> Self {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).expect("random");
+            let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+            let dir = std::env::temp_dir().join(format!(
+                "recordprims-win-lock-{tag}-{}-{hex}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).expect("create temp dir");
+            let d = OpenOptions::new()
+                .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&dir)
+                .expect("open temp dir");
+            apply_owner_only_dacl(&d).expect("apply owner-only DACL to temp dir");
+            drop(d);
+            Self(dir)
+        }
+    }
+
+    impl Drop for WinTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_well_known_sid(kind: i32) -> Vec<u8> {
+        let mut sid_len = SECURITY_MAX_SID_SIZE;
+        let mut buf = vec![0u8; sid_len as usize];
+        // SAFETY: `buf` is at least `SECURITY_MAX_SID_SIZE` bytes and `sid_len` is its length.
+        let ok = unsafe {
+            CreateWellKnownSid(kind, null_mut(), buf.as_mut_ptr() as PSID, &mut sid_len) != 0
+        };
+        assert!(ok, "CreateWellKnownSid({kind}) failed");
+        buf.truncate(sid_len as usize);
+        buf
+    }
+
+    fn make_entry(sid: PSID, perms: u32) -> EXPLICIT_ACCESS_W {
+        EXPLICIT_ACCESS_W {
+            grfAccessPermissions: perms,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid as *mut u16,
+            },
+        }
+    }
+
+    fn apply_dacl_entries(file: &File, entries: &[EXPLICIT_ACCESS_W]) {
+        // SAFETY: `entries` holds valid SID pointers for the duration of `SetEntriesInAclW`;
+        // the returned `dacl` is freed by `AclGuard`, and `file` holds a live handle.
+        unsafe {
+            let mut dacl: *mut ACL = null_mut();
+            let rc_acl =
+                SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), null(), &mut dacl);
+            assert_eq!(rc_acl, ERROR_SUCCESS, "SetEntriesInAclW failed");
+            assert!(!dacl.is_null());
+            let _acl_guard = AclGuard(dacl);
+            let rc = SetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null(),
+            );
+            assert_eq!(rc, ERROR_SUCCESS, "SetSecurityInfo failed");
+        }
+    }
+
+    fn dacl_ace_count(file: &File) -> u32 {
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `file` is a live handle; `sd` is freed by `SecurityDescriptorGuard`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS, "GetSecurityInfo failed");
+        let _sd_guard = SecurityDescriptorGuard(sd);
+        assert!(!dacl.is_null());
+        // SAFETY: `dacl` points into `_sd_guard` and `acl_info` is a stack struct.
+        unsafe {
+            let mut acl_info: ACL_SIZE_INFORMATION = zeroed();
+            assert_ne!(
+                GetAclInformation(
+                    dacl,
+                    &mut acl_info as *mut _ as *mut _,
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                ),
+                0
+            );
+            acl_info.AceCount
+        }
+    }
+
+    #[test]
+    fn open_lock_file_creates_with_owner_only_dacl_when_absent() {
+        let td = WinTempDir::new("create");
+        let opts = Options::default();
+        let root = open_root_dir(&td.0, opts).expect("open root");
+        let f = open_lock_file(&root, &["lock"], opts).expect("create lock");
+        verify_file_handle(&f, false).expect("created lock has valid owner-only DACL");
+        try_lock_file(&f).expect("lock newly created file");
+        unlock_file(&f).expect("unlock newly created file");
+    }
+
+    #[test]
+    fn open_lock_file_existing_succeeds_without_write_dac_and_preserves_dacl() {
+        let td = WinTempDir::new("no-wdac");
+        let opts = Options::default();
+        let root = open_root_dir(&td.0, opts).expect("open root");
+        let lock_path = td.0.join("lock");
+
+        // Pre-create `lock` and replace its DACL with an owner-only DACL that grants
+        // read/write/read_control and replaces implicit owner rights via OWNER_RIGHTS
+        // with READ_CONTROL only (revoking WRITE_DAC).
+        let f = create_exclusive(&root, &["lock"], 0o600, opts).expect("pre-create lock");
+        let (user_buf, owner_buf) = current_token_sids().expect("token sids");
+        // SAFETY: `user_buf` and `owner_buf` were populated by `GetTokenInformation`.
+        let (user_sid, default_owner_sid, same_sid) = unsafe {
+            let u = (&*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+            let o = (&*(owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner;
+            (u, o, EqualSid(u, o) != 0)
+        };
+        let owner_rights_sid = make_well_known_sid(WinCreatorOwnerRightsSid);
+        let mut entries = vec![
+            make_entry(default_owner_sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE),
+            make_entry(owner_rights_sid.as_ptr() as PSID, READ_CONTROL),
+        ];
+        if !same_sid {
+            entries.push(make_entry(user_sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE));
+        }
+        apply_dacl_entries(&f, &entries);
+        let ace_count_before = dacl_ace_count(&f);
+        drop(f);
+
+        // Confirm WRITE_DAC is actually refused by the OS on this existing lock file.
+        let wdac_err = OpenOptions::new()
+            .access_mode(WRITE_DAC)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&lock_path)
+            .expect_err("WRITE_DAC must be denied when OWNER_RIGHTS omits WRITE_DAC");
+        assert_eq!(wdac_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // `open_lock_file` must open and verify the existing lock without WRITE_DAC
+        // and without rewriting its DACL.
+        let locked = open_lock_file(&root, &["lock"], opts)
+            .expect("open_lock_file must succeed without WRITE_DAC");
+        try_lock_file(&locked).expect("acquire lock on existing file");
+        unlock_file(&locked).expect("release lock on existing file");
+        assert_eq!(
+            dacl_ace_count(&locked),
+            ace_count_before,
+            "open_lock_file must not rewrite existing DACL"
+        );
+    }
+
+    #[test]
+    fn open_lock_file_existing_refuses_permissive_dacl_without_repair() {
+        let td = WinTempDir::new("permissive");
+        let opts = Options::default();
+        let root = open_root_dir(&td.0, opts).expect("open root");
+        let lock_path = td.0.join("lock");
+
+        // Pre-create `lock` and give Everyone (WinWorldSid) read access.
+        let f = create_exclusive(&root, &["lock"], 0o600, opts).expect("pre-create lock");
+        let (user_buf, owner_buf) = current_token_sids().expect("token sids");
+        // SAFETY: `user_buf` and `owner_buf` were populated by `GetTokenInformation`.
+        let (user_sid, default_owner_sid, same_sid) = unsafe {
+            let u = (&*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+            let o = (&*(owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner;
+            (u, o, EqualSid(u, o) != 0)
+        };
+        let world_sid = make_well_known_sid(WinWorldSid);
+        let mut entries = vec![
+            make_entry(default_owner_sid, GENERIC_ALL),
+            make_entry(world_sid.as_ptr() as PSID, GENERIC_READ),
+        ];
+        if !same_sid {
+            entries.push(make_entry(user_sid, GENERIC_ALL));
+        }
+        apply_dacl_entries(&f, &entries);
+        drop(f);
+
+        // `open_lock_file` must refuse the permissive DACL with FsRootError::Perm
+        // rather than silently repairing it.
+        assert!(matches!(
+            open_lock_file(&root, &["lock"], opts),
+            Err(FsRootError::Perm)
+        ));
+
+        // Confirm the DACL was not silently repaired.
+        let check = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&lock_path)
+            .expect("open lock for READ_CONTROL");
+        assert!(matches!(
+            verify_owner_and_dacl(check.as_raw_handle() as HANDLE),
+            Err(FsRootError::Perm)
+        ));
     }
 }
