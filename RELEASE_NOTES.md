@@ -9,36 +9,40 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ## v0.3.0 - 2026-12-22
 
-Minor release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), promoting the
-Rust crate to full local-store parity with the pure-Go implementation (400/400
-`durable-record/v1` conformance vectors), adding read-only/snapshot opens,
-stream discovery, and `OpenOrInit` / `open_or_init` in both Go and Rust,
-resolving the `v0.2.0` Rust Windows lock-file DACL limitation, tightening Rust
-public-API visibility, and adding consumer/operations guidance and a Rust CAS
-example.
+Milestone release pinned to `3leaps/crucible` `v0.2.16` (`919f673`). **One
+contract, two languages, 400/400 shared vectors:** the Rust crate reaches full
+local-store (`recordprims-fs/v2`) parity with the pure-Go (cgo-free)
+implementation, verified by bidirectional Go↔Rust cross-open without rewriting
+indexes and laying the verified Rust core for planned TypeScript and Python
+bindings. Both Go and Rust also gain everyday operational ergonomics
+(`OpenOrInit`, `OpenReadOnly`, `OpenSnapshot`, `ListStreams`), a fix for the
+`v0.2.0` Rust Windows lock-file DACL limitation, tighter Rust API visibility,
+and expanded consumer documentation and examples.
 
-- **Full Rust `recordprims-fs/v2` parity (400/400 vectors):** Rust now matches
-  Go across the full local-store surface — plain and continuation streams,
-  detached stream seals, sealed-continuation compaction with predecessor
-  reclamation, storage usage accounting, and bidirectional Go↔Rust cross-open
-  without rewriting indexes (`collection` remains experimental and Go-only).
-- **Read-only inspection and stream discovery (Go and Rust):** added
+- **Full Go and Rust `recordprims-fs/v2` parity (`400/400` vectors):** Rust now
+  matches Go across the complete local-store surface — bodies, plain and
+  continuation streams, detached stream seals, sealed-continuation compaction
+  with predecessor reclamation, storage usage accounting, and bidirectional
+  Go↔Rust cross-open without rewriting indexes (`collection` remains
+  experimental and Go-only).
+- **Zero-mutation inspection and stream discovery (Go and Rust):** added
   `OpenReadOnly` / `open_read_only` (`LOCK_SH`, zero writes), `OpenSnapshot` /
   `open_snapshot` (lockless inspection of quiescent copies), and `ListStreams`
   / `list_streams`.
 - **Single-step store lifecycle (`OpenOrInit` / `open_or_init`, Go and Rust):**
   parent-confined single-leaf creation on Unix and Windows, `InitializedByOpen`
-  / `initialized_by_open`, programmatic `ErrIncompleteInit` vs
-  `ErrDirectoryNotEmpty` classification, plus a macOS concurrent lock-open
-  race fix.
+  / `initialized_by_open`, programmatic `ErrIncompleteInit` vs.
+  `ErrDirectoryNotEmpty` classification, plus a macOS concurrent lock-open race
+  fix.
 - **Resolved `v0.2.0` Rust Windows limitation:** `open_lock_file` applies the
   owner-only DACL only on create and refuses pre-existing permissive lock
   files.
 - **Breaking (Rust):** `recordprims::fsroot` is now private (`FsOptions`
   remains re-exported at crate root) and internal `Error` constructors are
-  `pub(crate)`.
-- **Consumer docs and Rust example:** added
-  [docs/using-recordprims.md](docs/using-recordprims.md) and
+  `pub(crate)` (no Go breaking changes).
+- **Consumer docs and runnable Rust example:** added
+  [docs/why-recordprims.md](docs/why-recordprims.md),
+  [docs/using-recordprims.md](docs/using-recordprims.md), and
   `crates/recordprims/examples/revisioned-cas.rs`.
 - One signed tag, `v0.3.0`, is the common source for the Go module and the
   `recordprims` `0.3.0` Rust crate.

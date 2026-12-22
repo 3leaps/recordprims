@@ -1,26 +1,34 @@
 # Using recordprims
 
-This guide covers the everyday lifecycle, concurrency, and maintenance patterns
-for applications embedding the Go module (`github.com/3leaps/recordprims`) or
-the Rust crate (`recordprims`) over a local `recordprims-fs/v2` store.
+This guide covers the everyday lifecycle, concurrency, recovery, and compaction
+patterns for applications embedding the pure-Go module
+(`github.com/3leaps/recordprims`) or the Rust crate (`recordprims`) over a local
+`recordprims-fs/v2` store.
 
-For the storage stratum guarantees and lock model, see
-[docs/storage-strata.md](storage-strata.md). For grouping more than 10,000
-members with the experimental Go `collection` package, see
-[docs/collection-of-collections.md](collection-of-collections.md).
+- Looking for architectural fit, target use cases, and comparisons against
+  SQLite, JSONL, or brokers? See [docs/why-recordprims.md](why-recordprims.md).
+- Need the underlying filesystem confinement, lock model, and backend
+  guarantees? See [docs/storage-strata.md](storage-strata.md).
+- Grouping more than 10,000 members with the experimental Go `collection`
+  package? See [docs/collection-of-collections.md](collection-of-collections.md).
 
 ## 1. Choosing a store opener
 
-Both Go and Rust expose the same six store entrypoints:
+Both Go and Rust expose the same six store entrypoints so each caller can state
+whether it expects to create, mutate, or inspect a store:
 
 | Need | Go | Rust | Creates store? | Lock acquired |
 | --- | --- | --- | --- | --- |
 | Create a new store in an existing empty directory | `Init` | `init` | Yes (fails if non-empty) | Exclusive (`LOCK_EX`) during init |
-| Open or initialize a single-step store root (most apps) | `OpenOrInit` | `open_or_init` | Creates leaf dir if absent, or initializes empty dir | Exclusive (`LOCK_EX`) during init/open |
+| Open or initialize in one race-free step (most apps) | `OpenOrInit` | `open_or_init` | Creates leaf dir if absent, or initializes empty dir | Exclusive (`LOCK_EX`) during init/open |
 | Open a store (auto-initializes an empty existing dir) | `Open` | `open` | Initializes empty dir; fails if dir absent | Exclusive (`LOCK_EX`) per op |
-| Open only an already-initialized store | `OpenExisting` | `open_existing` | Never (`ErrStoreNotFound` / `Error::StoreNotFound`) | Exclusive (`LOCK_EX`) per op |
-| Inspect a live store with zero mutations | `OpenReadOnly` | `open_read_only` | Never | Shared (`LOCK_SH`) per op |
-| Inspect a frozen copy or backup without locking | `OpenSnapshot` | `open_snapshot` | Never | None (caller guarantees quiescence) |
+| Open only an already-initialized store (require existing history) | `OpenExisting` | `open_existing` | Never (`ErrStoreNotFound` / `Error::StoreNotFound`) | Exclusive (`LOCK_EX`) per op |
+| Inspect a live store concurrently with zero mutations | `OpenReadOnly` | `open_read_only` | Never | Shared (`LOCK_SH`) per op |
+| Inspect a frozen copy or backup without OS locking | `OpenSnapshot` | `open_snapshot` | Never | None (caller guarantees quiescence) |
+
+Use `ListStreams` / `list_streams` on either a `Store` or `ReadOnlyStore` to
+discover existing streams (`ID`, `Mode`, `Sealed`, `Reclaimed`) without opening
+each stream ahead of time.
 
 ### `OpenOrInit` / `open_or_init` notes
 
@@ -28,13 +36,31 @@ Both Go and Rust expose the same six store entrypoints:
   parent directory (never `mkdir -p` / `create_dir_all`), with owner-only
   permissions (`0700` on Unix; protected inheritable owner-only DACL on
   Windows).
-- Returns `Store.InitializedByOpen()` / `Store::initialized_by_open()` so
+- Reports `Store.InitializedByOpen()` / `Store::initialized_by_open()` so
   callers can distinguish first-time initialization from opening an existing
   store.
 - Distinguishes an incomplete prior initialization
   (`errors.Is(err, ErrIncompleteInit)` / `err.is_incomplete_init()`) from a
   foreign non-empty directory (`errors.Is(err, ErrDirectoryNotEmpty)` /
   `err.is_directory_not_empty()`).
+
+### Choosing a stream mode and read pattern
+
+Each stream operates in one fixed mode:
+
+- **Single-revision (`ModeSingleRevision` / `Mode::SingleRevision`):** each
+  `record_id` can be written once and never superseded. Use this for immutable
+  ledger entries, run logs, provenance receipts, and period events.
+- **Revisioned (`ModeRevisioned` / `Mode::Revisioned`):** each `record_id`
+  advances through an explicit chain of revisions linked by `supersedes` and
+  guarded by compare-and-swap. Use this for evolving documents, policies, or
+  manifests.
+
+For reads, use `Head`, `Revisions`, and `ReadServed` when you know the
+`record_id` or `Pin`, or `Release` when exporting or processing a stream under
+explicit use-purpose rules (`serve`, `export`, `reuse`). Note that
+`recordprims` does not yet offer cursor- or offset-based incremental stream
+tailing.
 
 ## 2. Per-operation locking and optimistic concurrency (CAS)
 
@@ -45,23 +71,25 @@ acquires the advisory store lock (exclusive for write operations, shared for
 `ReadOnlyStore`), performs its durable work, and releases the lock before
 returning.
 
-For mutable revisioned records (`ModeRevisioned` / `Mode::Revisioned`), handle
-concurrent writers with compare-and-swap (CAS):
+For mutable revisioned records (`ModeRevisioned` / `Mode::Revisioned`),
+coordinate concurrent writers with compare-and-swap (CAS):
 
 1. Read the current head with `Stream.Head(recordID)` / `stream.head(record_id)`.
 2. Read the record (and its external body, if any) through `Stream.ReadServed` /
-   `stream.read_served` with `UseClosureFullContent` / `UseClosure::FullContent`.
-   Check **both** `outcome == Served` and complete delivery
-   (`delivery == Released` and `frames_completed == frames`) before trusting the
-   delivered bytes.
+   `stream.read_served` with `ClosureFullContent` / `UseClosure::FullContent`.
+   Check **both** served outcome (`ServedReadServed` /
+   `ServedReadOutcome::Served`) and complete delivery (`ReleaseReleased` /
+   `ReleaseOutcome::Released` with `FramesCompleted == Frames` /
+   `frames_completed == frames`) before trusting the delivered bytes.
 3. Build the next revision with `"revision": prev.revision + 1` and
    `"supersedes": {"revision": prev.revision, "digest": prev.digest}` and call
    `Append` / `append` with a fresh `idempotency_key`.
-4. If the receipt reports `WriteOutcome::RevisionConflict` (`revision_conflict`),
-   another writer advanced the head between step 1 and step 3. The receipt's
-   `Current` / `receipt.current` names the authoritative head pin. Reload
-   through `ReadServed` / `read_served`, merge or re-apply your edit against the
-   new head, and retry with a new idempotency key.
+4. If the receipt reports `OutcomeRevisionConflict` /
+   `WriteOutcome::RevisionConflict` (`revision_conflict`), another writer
+   advanced the head between steps 1 and 3. The receipt's `Current` /
+   `receipt.current` names the authoritative head pin. Reload through
+   `ReadServed` / `read_served`, merge or re-apply your edit against the new
+   head, and retry with a new idempotency key.
 
 ### Handling indeterminate errors
 
@@ -72,12 +100,13 @@ blindly submit a new idempotency key; call `Stream.Reconcile(key, attemptedAt)`
 landed.
 
 See the runnable examples:
+
 - Rust: [crates/recordprims/examples/revisioned-cas.rs](../crates/recordprims/examples/revisioned-cas.rs) (`cargo run --example revisioned-cas`)
 - Go: [examples/project-record-writer](../examples/project-record-writer/)
 
 ## 3. Recovering a torn journal tail
 
-recordprims intentionally **never** auto-truncates or auto-repairs a damaged
+`recordprims` intentionally **never** auto-truncates or auto-repairs a damaged
 stream journal. If a process crash or abrupt termination leaves an incomplete
 final NDJSON line or an incomplete multi-entry atomic group, subsequent opens or
 operations on that stream fail determinately with:

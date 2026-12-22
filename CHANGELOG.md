@@ -44,8 +44,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Fixed (Go and Rust, macOS): avoided a Darwin/XNU concurrent
   `openat(O_RDWR | O_CREAT | O_NOFOLLOW)` `ENOENT` race in `OpenLockFile` /
   `open_lock_file`
-- Documentation and examples: added consumer and operations guide
-  ([docs/using-recordprims.md](docs/using-recordprims.md)) covering store
+- Documentation and examples: added positioning and use-case guide
+  ([docs/why-recordprims.md](docs/why-recordprims.md)), consumer and operations
+  guide ([docs/using-recordprims.md](docs/using-recordprims.md)) covering store
   openers, per-operation locking, CAS conflict retries, torn journal tail
   recovery, and compaction/reclamation disk-growth management, plus runnable
   Rust example `crates/recordprims/examples/revisioned-cas.rs`

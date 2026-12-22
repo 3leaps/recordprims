@@ -2,97 +2,154 @@
 
 Durable records for programs that must outlive their writers.
 
-recordprims is a library-first store that implements the
-[`durable-record/v1`](https://github.com/3leaps/crucible) contract: stable
-record identity, exact revisions bound to digests, keyed idempotent writes,
-typed receipts, and use restrictions (holds) that block serving, export and
-reuse while keeping records readable for authorized audit. The records it
-writes are meant to stay readable by anyone who reads the contract, without
-reading the program.
+`recordprims` is a library-first local record store implementing the
+[`durable-record/v1`](https://github.com/3leaps/crucible) contract in both
+**pure Go (cgo-free)** and **Rust** under one version and one shared conformance
+suite. In `v0.3.0`, both implementations reach full local-filesystem
+(`recordprims-fs/v2`) parity — passing all **400/400 `durable-record/v1`
+conformance vectors** and opening each other's stores natively without rewriting
+indexes.
 
-There are two implementations, in pure Go and Rust, under one contract, one
-version and one shared conformance suite. Both trees implement the full local
-filesystem (`recordprims-fs/v2`) store at parity; the experimental `collection`
-package is Go-only. The first stratum is the local filesystem.
+Unlike ad-hoc JSONL logs or application-specific database schemas, records
+written by `recordprims` are meant to remain readable and verifiable by anyone
+who reads the contract, without running the originating program.
+
+## Why recordprims
+
+Use `recordprims` as the compact, verifiable system of record beneath your
+application, search indexes, or analytical projections when you need:
+
+- **Contract-first longevity:** canonical, digest-addressed JSON record
+  envelopes (`durable-record/v1`) with optional content-addressed external
+  bodies (`PutBody` / `put_body`).
+- **Crash and compliance honesty built into the primitive:**
+  - Keyed idempotent writes with typed receipts and `Reconcile` / `reconcile`
+    for indeterminate outcomes.
+  - Explicit torn-tail refusal (`ErrDamagedTail` / `Error::DamagedTail`) —
+    never silent truncation.
+  - Structural holds (`Protect` / `protect`) that block serving, export, and
+    reuse while keeping records readable for authorized audit.
+  - Detached cryptographic stream seals (`SealStream` / `seal_stream`) and
+    sealed-continuation compaction with predecessor reclamation.
+- **Per-operation locking with optimistic concurrency:** multiple handles on the
+  same host cooperate safely without holding an exclusive lock across handle
+  lifetime, using CAS (`RevisionConflict`) for revisioned updates and
+  zero-mutation `OpenReadOnly` (`LOCK_SH`) or lockless `OpenSnapshot` for
+  inspection.
+- **Polyglot interoperability:** a Go writer and a Rust reader (or vice versa)
+  operate over the exact same on-disk `recordprims-fs/v2` store, verified by
+  bidirectional differential checks (`make crosscheck`).
+
+Common workloads include agent and execution evidence stores, durable ledgers
+and accounting journals, governance and compliance records, concurrent local
+review/editorial tools, and curated analytics batch manifests. For use-case
+details, comparisons against SQLite, raw JSONL, event brokers, and object
+storage, and explicit boundaries, see
+[docs/why-recordprims.md](docs/why-recordprims.md).
 
 ## Implementations and bindings
 
 | Language | Package | Status |
 | --- | --- | --- |
-| Go | `github.com/3leaps/recordprims` | supported; pure-Go implementation |
-| Rust | `recordprims` (crates.io) | supported; full local-store parity with Go (400/400 `durable-record/v1` vectors, bodies, plain and continuation streams, detached stream seals, compaction with predecessor reclamation, read-only/snapshot opens, `open_or_init`, `list_streams`, storage usage, bidirectional Go↔Rust cross-open); `collection` remains Go-only |
+| Go | `github.com/3leaps/recordprims` | supported; pure-Go (cgo-free) implementation |
+| Rust | `recordprims` (crates.io) | supported; full `recordprims-fs/v2` local-store parity with Go (400/400 `durable-record/v1` vectors, bodies, plain and continuation streams, detached stream seals, compaction with predecessor reclamation, read-only/snapshot opens, `open_or_init`, `list_streams`, storage usage, bidirectional Go↔Rust cross-open); `collection` remains Go-only |
 | TypeScript | `@3leaps/recordprims` (npm), from the Rust implementation | planned |
 | Python | `recordprims` (PyPI), from the Rust implementation | planned |
 
-The Go module is cgo-free and needs Go 1.26 or newer; the Rust crate's MSRV is
-Rust 1.88. The language and binding plan is recorded in
+The Go module is cgo-free and requires **Go 1.26** or newer; the Rust crate's
+MSRV is **Rust 1.88**. The language and binding architecture is recorded in
 [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindings.md).
 
-## Status
+## Status (`0.3.0`)
 
-0.3.0. What each surface promises:
+What each surface promises:
 
 | Surface | Status |
 | --- | --- |
-| `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned, and later releases keep reading them. The contract itself is proposed and experimental upstream. |
-| Go module | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
-| Go `collection` package (`github.com/3leaps/recordprims/collection`) | Experimental, Go only. Implements `record-collection/v0` shape, `AppendCollection`, and serving-mode `Verify`; verified `complete_at_write` closure is not offered in this release. May change in a 0.3.x release while the contract is proposed. |
-| Local filesystem store format (`recordprims-fs/v2`) | Later 0.x releases open a store written by 0.1.x or 0.2.x, or a store-format change ships with a documented migration and a changelog entry. |
-| Rust crate | Supported for the local filesystem store (`recordprims-fs/v2`) at full parity with Go (400/400 `durable-record/v1` conformance vectors, bodies, plain and continuation streams, detached seals, compaction, reclamation, read-only/snapshot opens, `open_or_init`, `list_streams`); **no collection support**. crates.io availability follows the verified registry publication step for each release. |
+| `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned (`3leaps/crucible` `v0.2.16`), and later releases keep reading them. The contract itself is proposed and experimental upstream. |
+| Go module (`github.com/3leaps/recordprims`) | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
+| Rust crate (`recordprims`) | Supported for the local filesystem store (`recordprims-fs/v2`) at full parity with Go (400/400 `durable-record/v1` conformance vectors, bodies, plain and continuation streams, detached seals, compaction, reclamation, read-only/snapshot opens, `open_or_init`, `list_streams`); **no collection support**. crates.io availability follows the verified registry publication step for each release. |
+| Go `collection` package (`github.com/3leaps/recordprims/collection`) | Experimental, Go only. Implements `record-collection/v0` shape, `AppendCollection`, and serving-mode `Verify` as a cryptographic pin manifest (exact `Pin`s only, writable `*Store` only); verified `complete_at_write` closure is not offered in this release. May change in a `0.3.x` release while the contract is proposed. |
+| Local filesystem store format (`recordprims-fs/v2`) | Later `0.x` releases open stores written by `0.1.x` and `0.2.x`, or a store-format change ships with a documented migration and a changelog entry. |
 | Bucket stratum (`internal/stratum/bucketcas`) | Experimental and internal; no public API, not tested against a cloud storage provider. |
-| TypeScript and Python bindings | Planned. |
+| TypeScript and Python bindings | Planned (built on the verified Rust core). |
 
-Not claimed: use of one store from more than one host, network or cloud
-storage, survival of power loss, or verified at-write collection closure.
+### Non-claims and boundaries
 
-The Go module implements the `durable-record/v1` store (`recordprims-fs/v2`),
-passing all 400 vectors of the pinned `3leaps/crucible` `v0.2.16` contract: a
-verified, confined store root, the per-operation store lock, single-step
-`OpenOrInit`, read-only and snapshot opens (`OpenReadOnly`, `OpenSnapshot`,
-`ListStreams`), content-addressed bodies with designated-stream lifecycle and
-removal eligibility, streams (`OpenExisting`, `OpenStream`,
-`OpenExistingStream`, `Append`, `Retire`, `Protect`, `Reconcile`, `Head`,
-`Revisions`, `Release`, `ReadServed`), continuations, detached stream seals,
-sealed-continuation compaction with predecessor reclamation, and watermarked
-local stream indexes.
+- **Single-host local filesystem only:** one store is used from one host on a
+  local filesystem; no multi-host distributed coordination or cloud/network
+  storage backend is claimed.
+- **Process-loss durability, not power-loss survival:** an accepted write with a
+  receipt survives the writer process being killed (`survives_process_loss`);
+  survival of hardware power loss is not claimed.
+- **Not a query engine or raw telemetry firehose:** build disposable SQL or
+  analytical projections above `recordprims`.
+- **No verified at-write collection closure** in `record-collection/v0`.
+- **No cursor- or offset-based incremental stream tailing yet:** reads use
+  full-stream `Release` or known `record_id` / `Pin` lookups (`Head`,
+  `Revisions`, `ReadServed`).
 
-The Rust crate implements the same `recordprims-fs/v2` local-filesystem store
-at parity with Go, passing all 400 vectors of the pinned `3leaps/crucible`
-`v0.2.16` contract in its own ledger (`conformance/v1-ledger-rust.json`):
-verified store root, per-operation store lock, single-step `open_or_init`,
-read-only and snapshot opens (`open_read_only`, `open_snapshot`, `list_streams`,
-`ReadOnlyStore`, `ReadOnlyStream`, `OwnedReadOnlyStream`), content-addressed
-bodies, plain and continuation streams (`open`, `open_existing`, `open_stream`,
-`open_existing_stream`, `OwnedStream`, `append`, `retire`, `protect`, `head`,
-`revisions`, `reconcile`, `release`, `read_served`, `continuation_state`,
-`establish_restrictions`, `resolve_source_pin`), detached stream seals
-(`seal_stream`, `verify_stream_seal`), sealed-continuation compaction with
-predecessor reclamation (`seal_and_compact_stream`, `reclaim_sealed_ancestor`),
-and storage usage (`storage_usage`). A differential check (`make crosscheck`)
-runs the same operations through both implementations and requires identical
-bytes, and each opens stores the other wrote without rewriting indexes. The
-TypeScript and Python bindings come in later releases.
+## Capabilities at a glance (Go and Rust parity)
 
-The Go module also includes the experimental `collection` package
-(`github.com/3leaps/recordprims/collection`) implementing the proposed
+Both the pure-Go module (`conformance/v1-ledger.json`) and the Rust crate
+(`conformance/v1-ledger-rust.json`) pass all 400 vectors of the pinned
+`3leaps/crucible` `v0.2.16` contract over the same `recordprims-fs/v2` layout:
+
+- **Store lifecycle & confinement:** verified, root-confined store with
+  symlink/permission checks, per-operation advisory store lock, single-step
+  `OpenOrInit` / `open_or_init` (`InitializedByOpen` / `initialized_by_open`),
+  `Init` / `init`, `Open` / `open`, and `OpenExisting` / `open_existing`.
+- **Read-only inspection & discovery:** zero-mutation `OpenReadOnly` /
+  `open_read_only` (`LOCK_SH`, `ReadOnlyStore`, `ReadOnlyStream`, Rust
+  `OwnedReadOnlyStream`), lockless `OpenSnapshot` / `open_snapshot` for
+  quiescent copies, and `ListStreams` / `list_streams`.
+- **Streams, revisions, & holds:** plain and continuation streams in
+  single-revision or revisioned mode (`OpenStream`, `OpenExistingStream`, Rust
+  `OwnedStream`), `Append`, `Retire`, `Protect`, `Reconcile`, `Head`,
+  `Revisions`, `Release`, `ReadServed`, `ContinuationState`,
+  `EstablishRestrictions`, and `ResolveSourcePin`.
+- **Content-addressed bodies:** `PutBody` / `put_body` and `RemoveBody` /
+  `remove_body` with designated-stream lifecycle, hold awareness, and removal
+  eligibility.
+- **Seals, compaction, & footprint:** detached stream seals (`SealStream`,
+  `VerifyStreamSeal`), sealed-continuation compaction with predecessor
+  reclamation (`SealAndCompactStream`, `ReclaimSealedAncestor`), watermarked
+  local stream indexes, and storage accounting (`StorageUsage`).
+- **Cross-language verification:** `make crosscheck` executes identical
+  operation scripts through Go and Rust, requiring byte-identical on-disk output
+  and verifying bidirectional cross-open without rewriting derived indexes.
+
+**Experimental Go-only `collection` package:**
+`github.com/3leaps/recordprims/collection` implements the proposed
 `record-collection/v0` contract (shape layer, `AppendCollection`, and
-serving-mode `Verify`). Groupings above the 10,000-member contract bound
-compose exact pins of child collection records; see
-[docs/collection-of-collections.md](docs/collection-of-collections.md). The
-Rust crate does not implement collections.
+serving-mode `Verify`) for bounded sets and ordered lists of exact `Pin`s (up to
+10,000 direct members; larger groupings compose child collection pins — see
+[docs/collection-of-collections.md](docs/collection-of-collections.md)).
 
-For everyday store lifecycle, per-operation locking, optimistic CAS conflict
-handling, torn-tail recovery, and disk-growth compaction patterns, see
-[docs/using-recordprims.md](docs/using-recordprims.md). Storage backends sit
-behind an internal seam; the guarantees a backend must provide are described in
-[docs/storage-strata.md](docs/storage-strata.md).
+## Documentation and examples
 
-## Examples
+### Guides
+
+- **[Why recordprims](docs/why-recordprims.md)** — five target use cases,
+  comparisons with SQLite / JSONL / brokers / object storage, polyglot parity,
+  and explicit non-goals.
+- **[Using recordprims](docs/using-recordprims.md)** — store opener selection,
+  per-operation locking and CAS `RevisionConflict` retries, torn-tail recovery,
+  and disk-growth compaction.
+- **[Storage strata](docs/storage-strata.md)** — filesystem confinement,
+  `OpenOrInit` / `OpenReadOnly` / `OpenSnapshot` guarantees, and internal
+  backend contracts.
+- **[Collections above 10,000 members](docs/collection-of-collections.md)** —
+  composing nested `record-collection/v0` pin manifests in Go.
+- **[ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindings.md)** —
+  pure-Go + Rust twin design and planned TypeScript/Python bindings.
+
+### Runnable examples
 
 - **Go:** [`examples/project-record-writer`](examples/project-record-writer/)
   records project decisions and updates through the public Go API and reads
   them back as structured data or Markdown. It is a separate module with no
-  compatibility promise, and is not part of a release.
+  compatibility promise and is not part of a release.
 - **Rust:** [`crates/recordprims/examples/revisioned-cas.rs`](crates/recordprims/examples/revisioned-cas.rs)
   demonstrates `open_or_init`, per-operation locking across two handles,
   `read_served` delivery verification, CAS `RevisionConflict` handling, and
@@ -103,8 +160,8 @@ behind an internal seam; the guarantees a backend must provide are described in
 Each release has one signed tag, `vX.Y.Z`, as the common source for the Go
 module and (starting in `0.1.1`) the `recordprims` Rust crate; crates.io
 availability follows the separate verified registry publication step after the
-GitHub release is published. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for recent releases,
-[CHANGELOG.md](CHANGELOG.md) for the full history, and
+GitHub release is published. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for recent
+releases, [CHANGELOG.md](CHANGELOG.md) for the full history, and
 [docs/security/README.md](docs/security/README.md) for how to verify a release.
 
 ## License
