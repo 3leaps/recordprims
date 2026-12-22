@@ -26,9 +26,10 @@ rewriting derived indexes.
   the same host cooperate via `Mode::Revisioned` compare-and-swap
   (`WriteOutcome::RevisionConflict` returns the authoritative head pin).
 - **Crash honesty and reconciliation:** every write carries an idempotency key
-  and returns a typed `Receipt`; indeterminate errors reconcile via `reconcile`
-  instead of blind retries, and torn journal tails fail closed with
-  `Error::DamagedTail` rather than silently truncating.
+  and returns a typed `Receipt`; indeterminate errors check for a recorded
+  receipt via `reconcile` (`found` within the idempotency window, or `unknown`
+  when unresolved) instead of blind fresh-key retries, and torn journal tails
+  fail closed with `Error::DamagedTail` rather than silently truncating.
 - **Structural holds (`protect`):** block serving, export, and reuse
   (`read_served` / `release`) while keeping records readable for authorized
   audit.

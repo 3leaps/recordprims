@@ -33,7 +33,9 @@ Instead of bolting idempotency, retention, and holds onto application code:
   write carries an idempotency key and returns a typed receipt (`Appended`,
   `Revised`, `RevisionConflict`, `IdempotencyConflict`, and so on). If a writer
   is interrupted and receives an indeterminate error, `Reconcile` / `reconcile`
-  determines whether the original write landed instead of forcing blind retries.
+  checks for a matching `found` receipt within the idempotency window, or
+  explicitly reports `unknown` (leaving the outcome unresolved rather than
+  authorizing a blind fresh-key retry).
 - **Explicit torn-tail refusal:** a damaged journal tail is never silently
   truncated or auto-repaired; opens fail closed with `ErrDamagedTail` /
   `Error::DamagedTail` naming the exact last valid cut offset for operator
@@ -74,10 +76,12 @@ writers.
 
 Financial, usage, or entitlement journals benefit from single-revision streams
 (`ModeSingleRevision` / `Mode::SingleRevision`) where records are never
-overwritten in place. Keyed idempotent writes and `Reconcile` prevent duplicate
-postings across crashes, detached stream seals anchor period closes, and
-sealed-continuation compaction reclaims old segments on retention schedules
-while keeping the seal and provenance chain intact.
+overwritten in place. Keyed idempotent writes guard against duplicate postings
+under the same key within the idempotency window, and `Reconcile` surfaces a
+`found` receipt when provable or `unknown` when unresolved so callers avoid
+blind fresh-key retries across crashes; detached stream seals anchor period
+closes, and sealed-continuation compaction reclaims old segments on retention
+schedules while keeping the seal and provenance chain intact.
 
 ### 3. Governance, decision, and compliance records
 

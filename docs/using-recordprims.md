@@ -96,8 +96,16 @@ coordinate concurrent writers with compare-and-swap (CAS):
 If an operation returns an indeterminate error (`IsIndeterminate(err)` /
 `err.is_indeterminate()`), durable state may or may not have changed. Do not
 blindly submit a new idempotency key; call `Stream.Reconcile(key, attemptedAt)`
-/ `stream.reconcile(key, attempted_at)` to determine whether the original write
-landed.
+/ `stream.reconcile(key, attempted_at)` to check whether a receipt for that key
+is recorded within the idempotency window:
+
+- **`result == "found"`:** returns the matching receipt and confirms the
+  original write's outcome.
+- **`result == "unknown"`** (for example, `reason == "coverage_unprovable"` or
+  an attempt outside the idempotency window): leaves the outcome **unresolved**.
+  An `unknown` result does not prove the write failed and does not authorize
+  retrying with a fresh idempotency key; inspect domain state (`Head` /
+  `Revisions`) or escalate to operator review before issuing a new key.
 
 See the runnable examples:
 
@@ -117,18 +125,27 @@ operations on that stream fail determinately with:
 ### Operator recovery procedure
 
 1. **Quiesce writers** so no process holds or contends on the store lock.
-2. **Preserve evidence** by copying `streams/<stream-id>/journal.ndjson` to a
+2. **Identify and verify the stream journal.** Each stream directory lives at
+   `streams/<stream-hash>/`, where `<stream-hash>` is the first 16 bytes of
+   SHA-256 of the UTF-8 stream ID encoded as 32 lowercase hex characters (for
+   example, `printf '%s' '<stream-id>' | shasum -a 256 | cut -c1-32` on macOS
+   or `sha256sum` on Linux). Before copying or truncating, verify that
+   `streams/<stream-hash>/journal.ndjson` starts with a `stream_opened` header
+   naming `"stream":"<stream-id>"` and that its current byte length matches
+   `last_cut_offset + damaged_bytes_count`.
+3. **Preserve evidence** by copying `streams/<stream-hash>/journal.ndjson` to a
    quarantine location outside the store directory.
-3. **Truncate the journal** `streams/<stream-id>/journal.ndjson` to **exactly
+4. **Truncate the journal** `streams/<stream-hash>/journal.ndjson` to **exactly
    `last_cut_offset` bytes**, then `fsync` both `journal.ndjson` and its parent
-   stream directory `streams/<stream-id>/`.
-4. **Reopen through a writable `Store`** (`OpenExisting` / `open_existing` and
+   stream directory `streams/<stream-hash>/`.
+5. **Reopen through a writable `Store`** (`OpenExisting` / `open_existing` and
    `OpenExistingStream` / `open_existing_stream`). The derived per-stream cache
    files (`heads.idx`, `keys.idx`, `records.idx`) are watermarked against the
    journal and automatically rebuild when out of sync with the truncated
    journal.
-5. **Reconcile in-flight writes** using `Reconcile` / `reconcile` for any
-   idempotency key whose write outcome was interrupted.
+6. **Reconcile in-flight writes** using `Reconcile` / `reconcile` for any
+   idempotency key whose write outcome was interrupted (handling both `found`
+   and unresolved `unknown` results as described above).
 
 ## 4. Managing disk growth for frequent or large revisions
 
@@ -140,10 +157,14 @@ or large payloads should combine three built-in mechanisms:
    `journal.ndjson` compact. Keep high-frequency ephemeral drafts (for example,
    unsaved UI keystrokes) outside the store and append intentional checkpoints.
 2. **Monitor footprint with `StorageUsage` / `storage_usage`.**
-   Both `Store.StorageUsage()` / `store.storage_usage()` and
-   `Stream.StorageUsage()` / `stream.storage_usage()` (also available on
-   `ReadOnlyStore` / `ReadOnlyStream`) report journal, index, and body byte
-   counts so applications can trigger compaction on size or revision thresholds.
+   `Store.StorageUsage()` / `store.storage_usage()` (`StoreStorageUsage`, also
+   available on `ReadOnlyStore`) reports store-wide external body bytes
+   (`BodyBytes` / `body_bytes`) alongside per-stream journal, index, and
+   seal-metadata bytes. `Stream.StorageUsage()` / `stream.storage_usage()`
+   (`StreamStorageUsage`, also available on `ReadOnlyStream`) reports that
+   stream's journal, derived-index, and seal-metadata byte counts (body bytes
+   are accounted store-wide on `StoreStorageUsage` only). Use these metrics to
+   trigger compaction on size or revision thresholds.
 3. **Compact via sealed continuations and reclaim predecessors.**
    - Call `Store.SealAndCompactStream` / `store.seal_and_compact_stream` to
      seal the active source stream, open a continuation destination stream bound
