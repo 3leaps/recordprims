@@ -128,14 +128,27 @@ impl Drop for TempDirGuard {
 }
 
 fn temp_store_dir() -> io::Result<(TempDirGuard, PathBuf)> {
+    let base = env::temp_dir();
+    let pid = process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let parent = env::temp_dir().join(format!("recordprims-example-{}-{nanos}", process::id()));
-    fs::create_dir_all(&parent)?;
-    let store_dir = parent.join("store");
-    Ok((TempDirGuard(parent), store_dir))
+    for attempt in 0u32..100 {
+        let parent = base.join(format!("recordprims-example-{pid}-{nanos}-{attempt}"));
+        match fs::create_dir(&parent) {
+            Ok(()) => {
+                let store_dir = parent.join("store");
+                return Ok((TempDirGuard(parent), store_dir));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary example directory",
+    ))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

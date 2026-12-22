@@ -258,9 +258,13 @@ impl ReadOnlyStore {
     /// Discover every content stream in the store (excluding the designated
     /// body-removal stream) sorted in bytewise UTF-8 order by stream ID.
     ///
-    /// Fails closed on the entire call if any content stream directory is
-    /// quarantined (`SEALED`), corrupt, hash-mismatched, or carries an invalid
-    /// seal or reclaimed predecessor document. Healthy streams remain directly
+    /// Fails closed on the entire call if discovery detects a quarantine marker
+    /// (`SEALED`), a stray entry under `streams/`, a missing or invalid `seq=1`
+    /// `stream_opened` header, a hash mismatch, an invalid `stream-seal.json`
+    /// or `reclaimed.json` document, or a failed replay on a detached-sealed
+    /// stream. For live unsealed streams, discovery inspects only the `seq=1`
+    /// header; verifying the rest of a live journal (such as detecting a torn
+    /// tail) requires opening the stream. Healthy streams remain directly
     /// accessible by ID through [`ReadOnlyStore::open_existing_stream`]. Errors
     /// never disclose host paths or internal stream directory digests.
     pub fn list_streams(&self) -> Result<Vec<StreamInfo>, Error> {
@@ -473,9 +477,13 @@ impl Store {
     /// Discover every content stream in the store (excluding the designated
     /// body-removal stream) sorted in bytewise UTF-8 order by stream ID.
     ///
-    /// Fails closed on the entire call if any content stream directory is
-    /// quarantined (`SEALED`), corrupt, hash-mismatched, or carries an invalid
-    /// seal or reclaimed predecessor document. Healthy streams remain directly
+    /// Fails closed on the entire call if discovery detects a quarantine marker
+    /// (`SEALED`), a stray entry under `streams/`, a missing or invalid `seq=1`
+    /// `stream_opened` header, a hash mismatch, an invalid `stream-seal.json`
+    /// or `reclaimed.json` document, or a failed replay on a detached-sealed
+    /// stream. For live unsealed streams, discovery inspects only the `seq=1`
+    /// header; verifying the rest of a live journal (such as detecting a torn
+    /// tail) requires opening the stream. Healthy streams remain directly
     /// accessible by ID through [`Store::open_existing_stream`]. Errors never
     /// disclose host paths or internal stream directory digests.
     pub fn list_streams(&self) -> Result<Vec<StreamInfo>, Error> {

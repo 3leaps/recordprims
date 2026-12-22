@@ -116,12 +116,17 @@ root:
   pre-`0.1.3` store before its first mutation), it returns a determinate
   `not_found` I/O error on `"lock"`.
 - **Whole-call fail-closed stream discovery (`ListStreams` / `list_streams`):**
-  normal detached-sealed, compacted, and reclaimed streams list cleanly with
-  `Sealed: true`, whereas any quarantined (`SEALED`), corrupt, hash-mismatched,
-  or invalid-seal/reclaimed stream directory causes `ListStreams` /
-  `list_streams` to fail closed for the entire call without disclosing host
-  paths or internal stream hashes. Healthy streams remain directly accessible
-  by stream ID through `OpenExistingStream` / `open_existing_stream`.
+  detached-sealed streams and sealed or reclaimed compaction predecessors list
+  cleanly with `Sealed: true`. Discovery fails closed for the entire call
+  (without disclosing host paths or internal stream hashes) when it detects a
+  quarantine `SEALED` marker, a stray entry under `streams/`, a missing or
+  invalid `seq=1` `stream_opened` header, a hash mismatch, an invalid
+  `stream-seal.json` or `reclaimed.json` document, or a failed replay on a
+  detached-sealed stream. For live unsealed streams, discovery inspects only
+  the `seq=1` header; verifying the rest of a live journal (such as detecting a
+  torn tail) requires opening the stream. Healthy streams remain directly
+  accessible by stream ID through `OpenExistingStream` /
+  `open_existing_stream`.
 - **Offline / frozen snapshot (`OpenSnapshot` / `open_snapshot`):** opens a
   frozen copy or offline snapshot with zero OS locking and without requiring a
   `lock` file, while preserving full confined-root verification (ownership,

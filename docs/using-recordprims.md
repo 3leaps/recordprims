@@ -29,13 +29,17 @@ whether it expects to create, mutate, or inspect a store:
 Use `ListStreams` / `list_streams` on either a `Store` or `ReadOnlyStore` to
 discover existing streams (`ID`, `Mode`, `Continues`, `Sealed`, `Reclaimed`)
 without opening each stream ahead of time. `ListStreams` / `list_streams`
-**fails closed on the entire call** if any content stream directory is
-corrupt, hash-mismatched, or carries a quarantine `SEALED` marker (normal
-detached-sealed, compacted, and reclaimed streams list cleanly with
-`Sealed: true`). When discovery fails on one damaged or quarantined stream,
-**healthy streams remain directly accessible by known stream ID** via
-`OpenExistingStream` / `open_existing_stream`; see §3 below for locating the
-offending stream directory.
+**fails closed on the entire call** when discovery detects invalid discovery
+metadata (a stray entry under `streams/`, a missing or invalid `seq=1`
+`stream_opened` header, a hash mismatch, an invalid `stream-seal.json` or
+`reclaimed.json` document, or a failed replay on a detached-sealed stream) or a
+quarantine `SEALED` marker; sealed streams and sealed/reclaimed compaction
+predecessors list cleanly with `Sealed: true`. For live unsealed streams,
+discovery inspects only the `seq=1` header — verifying the rest of a live
+journal (including detecting a torn tail) requires opening the stream. When
+discovery fails on one stream directory, **healthy streams remain directly
+accessible by known stream ID** via `OpenExistingStream` /
+`open_existing_stream`; see §3 below for locating the offending directory.
 
 ### `OpenOrInit` / `open_or_init` notes
 
@@ -190,14 +194,18 @@ operations on that stream fail determinately with:
    idempotency key whose write outcome was interrupted (handling both `found`
    and unresolved `unknown` results as described above).
 
-### Locating a corrupt or quarantined stream when `ListStreams` fails closed
+### Locating an offending stream when `ListStreams` fails closed
 
-`ListStreams` / `list_streams` refuses the entire call if any directory under
-`streams/` is quarantined (`SEALED`), corrupt, hash-mismatched, or carries an
-invalid `stream-seal.json` / `reclaimed.json`, and intentionally omits host
-paths and internal stream hashes from its error text. Healthy streams still
-open directly by stream ID via `OpenExistingStream` / `open_existing_stream`.
-To identify the offending directory under `<store>/streams/`:
+`ListStreams` / `list_streams` refuses the entire call when discovery detects a
+quarantine marker (`SEALED`), a stray entry under `streams/`, a missing or
+invalid `seq=1` `stream_opened` header, a hash mismatch, an invalid
+`stream-seal.json` or `reclaimed.json` document, or a failed replay on a
+detached-sealed stream, and intentionally omits host paths and internal stream
+hashes from its error text. (For live unsealed streams, `ListStreams` checks
+only the `seq=1` header; verifying the remainder of a live journal, such as
+detecting a torn tail, requires opening the stream.) Healthy streams still open
+directly by stream ID via `OpenExistingStream` / `open_existing_stream`. To
+identify the offending directory under `<store>/streams/`:
 
 1. **Check for a quarantine marker or stray file:** inspect `streams/` for any
    non-directory entry or any `streams/<stream-hash>/SEALED` marker file.
