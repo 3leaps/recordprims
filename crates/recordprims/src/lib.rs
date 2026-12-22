@@ -11,7 +11,7 @@ mod body;
 mod canon;
 mod compaction;
 mod error;
-pub mod fsroot;
+mod fsroot;
 mod index;
 mod instant;
 mod jfile;

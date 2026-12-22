@@ -255,24 +255,24 @@ pub enum Error {
 
 impl Error {
     /// Construct a `StoreInvalid` error.
-    pub fn store_invalid(detail: impl Into<String>) -> Self {
+    pub(crate) fn store_invalid(detail: impl Into<String>) -> Self {
         Self::StoreInvalid(detail.into())
     }
 
     /// Construct a `Schema` error.
-    pub fn schema(detail: impl Into<String>) -> Self {
+    pub(crate) fn schema(detail: impl Into<String>) -> Self {
         Self::Schema(detail.into())
     }
 
     /// Construct a `JournalInvalid` error with a contract refusal reason.
-    pub fn journal_invalid(reason: impl Into<String>) -> Self {
+    pub(crate) fn journal_invalid(reason: impl Into<String>) -> Self {
         Self::JournalInvalid {
             reason: reason.into(),
         }
     }
 
     /// Construct a path-free `Io` error by classifying `err`.
-    pub fn io(op: &'static str, err: &io::Error, indeterminate: bool) -> Self {
+    pub(crate) fn io(op: &'static str, err: &io::Error, indeterminate: bool) -> Self {
         Self::Io {
             op,
             class: classify_io(err),
@@ -281,7 +281,7 @@ impl Error {
     }
 
     /// Attach a cleanup I/O error while preserving the primary error's code and determinacy.
-    pub fn with_cleanup_io(self, op: &'static str, err: &io::Error) -> Self {
+    pub(crate) fn with_cleanup_io(self, op: &'static str, err: &io::Error) -> Self {
         Self::WithCleanupIo {
             primary: Box::new(self),
             op,
