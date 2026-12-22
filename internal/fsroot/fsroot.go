@@ -599,6 +599,46 @@ func (r *Root) OpenLockFile(name string, opts Options) (*os.File, error) {
 	return f, nil
 }
 
+// OpenLockFileReadOnly opens an existing store lock file read-only through the
+// confined root, never creating it, refusing symlinks, special files, and
+// hardlinks, and verifying the opened handle.
+func (r *Root) OpenLockFileReadOnly(name string, opts Options) (*os.File, error) {
+	if err := validName(name); err != nil {
+		return nil, err
+	}
+	if err := r.checkComponentsVerified(name, opts); err != nil {
+		return nil, err
+	}
+	fi, err := r.r.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return nil, ErrSymlink
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, ErrSpecialFile
+	}
+	f, err := r.r.OpenFile(name, os.O_RDONLY|oNoFollow, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err = f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := checkObject(fi, false, opts); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := checkHandle(f, false, opts); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // ReadDirNames lists, sorted, the entries of a verified directory within the
 // root (or the root itself for ".").
 func (r *Root) ReadDirNames(name string, opts Options) ([]string, error) {

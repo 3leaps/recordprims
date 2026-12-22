@@ -23,11 +23,20 @@ func Acquire(path string, timeout time.Duration) (release func() error, err erro
 	return acquire(func() (func() error, error) { return tryAcquire(path) }, timeout)
 }
 
-// AcquireFile takes the lock on an already-open file handle (opened through
-// the confined store root), waiting up to timeout. The returned function
-// releases the lock; it does not close f.
+// AcquireFile takes the exclusive lock on an already-open file handle (opened
+// through the confined store root), waiting up to timeout. The returned
+// function releases the lock; it does not close f.
 func AcquireFile(f FileLocker, timeout time.Duration) (release func() error, err error) {
 	return acquire(func() (func() error, error) { return tryLockFile(f) }, timeout)
+}
+
+// AcquireFileShared takes a shared (reader) lock on an already-open file handle
+// (opened read-only through the confined store root), waiting up to timeout.
+// Multiple shared locks may be held concurrently; any exclusive lock excludes
+// shared locks and vice versa. The returned function releases the lock; it does
+// not close f.
+func AcquireFileShared(f FileLocker, timeout time.Duration) (release func() error, err error) {
+	return acquire(func() (func() error, error) { return tryLockFileShared(f) }, timeout)
 }
 
 func acquire(try func() (func() error, error), timeout time.Duration) (func() error, error) {

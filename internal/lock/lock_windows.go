@@ -42,3 +42,18 @@ func tryLockFile(f FileLocker) (func() error, error) {
 	}
 	return func() error { return windows.UnlockFileEx(h, 0, 1, 0, ol) }, nil
 }
+
+// tryLockFileShared takes a non-blocking shared LockFileEx lock on the first
+// byte of an open file (omitting LOCKFILE_EXCLUSIVE_LOCK).
+func tryLockFileShared(f FileLocker) (func() error, error) {
+	h := windows.Handle(f.Fd())
+	ol := new(windows.Overlapped)
+	err := windows.LockFileEx(h, windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ol)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_IO_PENDING) {
+			return nil, ErrLocked
+		}
+		return nil, err
+	}
+	return func() error { return windows.UnlockFileEx(h, 0, 1, 0, ol) }, nil
+}

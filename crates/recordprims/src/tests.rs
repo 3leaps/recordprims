@@ -3690,3 +3690,848 @@ mod compaction_tests {
         );
     }
 }
+
+mod readonly_tests {
+    use super::*;
+    use crate::error::{DamagedTailKind, IoClass};
+    use crate::store::{stream_dir, stream_hash, DIR_STREAMS};
+    use crate::{
+        open_read_only, open_snapshot, Authorization, CompactedRecord, CompactionOutcome,
+        CompactionRequest, FrameHeader, FrameKind, FrameReader, Mode, ReadOnlyOptions,
+        ReadOnlyStore, ReleaseOutcome, ReleaseSink, SealOutcome, SealStreamRequest,
+        ServedReadOutcome, SnapshotOptions, UseClosure, UsePurpose, UseRequest, Write,
+        WriteOutcome,
+    };
+    use std::io::Write as _;
+
+    struct FnSink<F>(F);
+
+    impl<F> ReleaseSink for FnSink<F>
+    where
+        F: FnMut(&FrameHeader, &[u8]) -> Result<(), Error>,
+    {
+        fn frame(&mut self, h: &FrameHeader, r: &mut FrameReader<'_>) -> Result<(), Error> {
+            let mut b = Vec::new();
+            r.read_to_end(&mut b)
+                .map_err(|e| Error::io("read", &e, false))?;
+            (self.0)(h, &b)
+        }
+    }
+
+    fn op_prov() -> Provenance {
+        Provenance {
+            actor_kind: "human".into(),
+            actor: "ops-ro-test".into(),
+            supervisor: String::new(),
+            model: String::new(),
+            tool: "test".into(),
+        }
+    }
+
+    fn op_auth() -> Authorization {
+        Authorization {
+            r#ref: "ticket-ro-1".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+        }
+    }
+
+    fn rec_json(
+        stream: &str,
+        id: &str,
+        rev: u64,
+        payload: &str,
+        body: Option<&BodyRef>,
+    ) -> Vec<u8> {
+        let mut s = format!(
+            r#"{{"v":1,"stream":"{stream}","record_id":"{id}","revision":{rev},"provenance":{{"actor_kind":"process","actor":"ro-test"}},"classification":{{"retention":"standard","sensitivity":"0-public"}},"payload_contract":"contract: test/v1","#
+        );
+        if let Some(b) = body {
+            s.push_str(&format!(
+                r#""body":{{"digest":"{}","length":{},"media_type":"{}"}}"#,
+                b.digest, b.length, b.media_type
+            ));
+        } else {
+            s.push_str(&format!(r#""payload":{{"v":"{payload}"}}"#));
+        }
+        s.push('}');
+        s.into_bytes()
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dst, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_recursive(&sp, &dp);
+            } else {
+                fs::copy(&sp, &dp).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&dp, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+        }
+    }
+
+    fn write_0600(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    fn assert_sanitized(err: &Error, dir: &Path, sh: &str) {
+        let msg = err.to_string();
+        let dir_s = dir.to_string_lossy();
+        assert!(
+            !msg.contains(dir_s.as_ref()),
+            "error leaked store path {dir_s:?}: {msg:?}"
+        );
+        if !sh.is_empty() {
+            assert!(
+                !msg.contains(sh),
+                "error leaked stream digest {sh:?}: {msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_read_only_and_snapshot_full_surface() {
+        // Use a deterministic historical timestamp far from wall clock to prove
+        // injected `clock` works on `open_read_only` and `open_snapshot` (e.g. `reconcile`).
+        let (rw, td, clk) = open_body_store();
+        assert!(rw.list_streams().unwrap().is_empty());
+
+        let body_bytes = b"hello rust read-only body";
+        let (bref, lease) = rw
+            .put_body(Cursor::new(body_bytes.as_slice()), "text/plain")
+            .unwrap();
+
+        let z_st = rw
+            .open_stream("z.live", Mode::SingleRevision, None)
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let z_rec = z_st
+            .append(&Write {
+                record: rec_json("z.live", "r-z", 1, "", Some(&bref)),
+                idempotency_key: "k-z-1".into(),
+                lease: Some(lease),
+                imported_from: None,
+            })
+            .unwrap();
+        assert_eq!(z_rec.outcome, WriteOutcome::Appended);
+        let z_pin = z_rec.pin.unwrap();
+
+        let a_st = rw.open_stream("a.sealed", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let a_rec = a_st
+            .append(&Write {
+                record: rec_json("a.sealed", "r-a", 1, "v1", None),
+                idempotency_key: "k-a-1".into(),
+                ..Write::default()
+            })
+            .unwrap();
+        assert_eq!(a_rec.outcome, WriteOutcome::Appended);
+        clk.advance(Duration::from_secs(1));
+        let seal_res = rw
+            .seal_stream(&SealStreamRequest {
+                stream: "a.sealed".into(),
+                provenance: op_prov(),
+                authorization: op_auth(),
+                pending_obligations: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(seal_res.outcome, SealOutcome::Sealed);
+
+        let pred_st = rw.open_stream("m.pred", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let p_rec = pred_st
+            .append(&Write {
+                record: rec_json("m.pred", "r-m", 1, "orig", None),
+                idempotency_key: "k-m-1".into(),
+                ..Write::default()
+            })
+            .unwrap();
+        let p_pin = p_rec.pin.unwrap();
+        clk.advance(Duration::from_secs(1));
+        let comp = rw
+            .seal_and_compact_stream(&CompactionRequest {
+                source_stream: "m.pred".into(),
+                destination_stream: "m.succ".into(),
+                mode: Mode::Revisioned,
+                records: vec![CompactedRecord {
+                    record: rec_json("m.succ", "r-m", 1, "orig", None),
+                    source_pin: p_pin.clone(),
+                    idempotency_key: "k-imp-1".into(),
+                }],
+                allow_drop_unretired: false,
+                pending_obligations: Vec::new(),
+                reviewer: op_prov(),
+                authorization: op_auth(),
+                note: String::new(),
+                reclaim_predecessor: true,
+                archive_dir: String::new(),
+                fault_hook: None,
+            })
+            .unwrap();
+        assert_eq!(comp.outcome, CompactionOutcome::Compacted);
+
+        let verify_ro = |ro: ReadOnlyStore| {
+            assert_eq!(ro.store_id(), rw.store_id());
+            assert_eq!(ro.idempotency_window(), rw.idempotency_window());
+            assert_eq!(ro.profile().runtime.stratum, "journal-files");
+
+            let list = ro.list_streams().unwrap();
+            let ids: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(ids, vec!["a.sealed", "m.pred", "m.succ", "z.live"]);
+
+            assert_eq!(list[0].mode, Some(Mode::Revisioned));
+            assert!(list[0].sealed && !list[0].reclaimed && list[0].continues.is_none());
+
+            assert_eq!(list[1].mode, None);
+            assert!(list[1].sealed && list[1].reclaimed && list[1].continues.is_none());
+
+            assert_eq!(list[2].mode, Some(Mode::Revisioned));
+            assert!(!list[2].sealed && !list[2].reclaimed);
+            assert_eq!(
+                list[2].continues.as_ref().map(|c| c.stream.as_str()),
+                Some("m.pred")
+            );
+
+            assert_eq!(list[3].mode, Some(Mode::SingleRevision));
+            assert!(!list[3].sealed && !list[3].reclaimed && list[3].continues.is_none());
+
+            assert_eq!(
+                ro.open_existing_stream("no.such.stream").unwrap_err(),
+                Error::StreamNotFound
+            );
+            assert!(matches!(
+                ro.open_existing_stream(DEFAULT_BODY_REMOVAL_STREAM),
+                Err(Error::Schema(_))
+            ));
+            assert_eq!(
+                ro.open_existing_stream("m.pred").unwrap_err(),
+                Error::StreamSealed
+            );
+
+            let ro_z = ro.open_existing_stream("z.live").unwrap();
+            assert_eq!(ro_z.id(), "z.live");
+            assert_eq!(ro_z.mode(), Mode::SingleRevision);
+
+            let owned_z = ro.open_existing_stream_owned("z.live").unwrap();
+            assert_eq!(owned_z.id(), "z.live");
+            assert_eq!(owned_z.mode(), Mode::SingleRevision);
+
+            let ro_a = ro.open_existing_stream("a.sealed").unwrap();
+            assert_eq!(ro_a.mode(), Mode::Revisioned);
+            let ro_succ = ro.open_existing_stream("m.succ").unwrap();
+
+            assert_eq!(ro_z.head("r-z").unwrap().unwrap().pin, z_pin);
+            assert_eq!(owned_z.revisions("r-z").unwrap().len(), 1);
+            assert_eq!(
+                owned_z.reconcile("k-z-1", clk.now()).unwrap().result,
+                "found"
+            );
+
+            let mut got_frames = 0usize;
+            let mut got_body = Vec::new();
+            let mut sink = FnSink(|h: &FrameHeader, b: &[u8]| {
+                got_frames += 1;
+                if h.kind == FrameKind::Body {
+                    got_body.extend_from_slice(b);
+                }
+                Ok(())
+            });
+            let rel = owned_z
+                .release(
+                    &UseRequest {
+                        purpose: UsePurpose::Serve,
+                        selection: Vec::new(),
+                        closure: UseClosure::FullContent,
+                    },
+                    Some(&mut sink),
+                )
+                .unwrap();
+            assert_eq!(rel.outcome, ReleaseOutcome::Released);
+            assert_eq!(got_frames, 2);
+            assert_eq!(got_body, body_bytes);
+
+            let sr = ro_z
+                .read_served(&z_pin, UseClosure::MetadataOnly, None)
+                .unwrap();
+            assert_eq!(sr.outcome, ServedReadOutcome::Served);
+            assert_eq!(sr.frames, 1);
+
+            let seal = ro.verify_stream_seal("a.sealed").unwrap().unwrap();
+            assert_eq!(seal.stream, "a.sealed");
+            let cs = ro_succ.continuation_state().unwrap();
+            assert!(cs.is_continuation && !cs.review_pending);
+            let resolved = ro_succ.resolve_source_pin(&p_pin).unwrap().unwrap();
+            assert_eq!(resolved.stream, "m.succ");
+            let su = ro_a.storage_usage().unwrap();
+            assert!(su.sealed && su.logical_journal_bytes > 0);
+            let stu = ro.storage_usage().unwrap();
+            assert_eq!(stu.body_bytes, body_bytes.len() as i64);
+
+            // Drop borrowed stream refs, then test OwnedReadOnlyStream close fencing.
+            drop(ro_z);
+            drop(ro_a);
+            drop(ro_succ);
+
+            ro.close().unwrap();
+            assert_eq!(ro.list_streams().unwrap_err(), Error::Closed);
+            assert_eq!(owned_z.head("r-z").unwrap_err(), Error::Closed);
+        };
+
+        let ro = open_read_only(
+            td.path(),
+            ReadOnlyOptions {
+                clock: Some(clk.clone()),
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_ro(ro);
+
+        // OwnedReadOnlyStream survives dropping ReadOnlyStore (without close).
+        let ro_drop = open_read_only(
+            td.path(),
+            ReadOnlyOptions {
+                clock: Some(clk.clone()),
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let owned_keep = ro_drop.open_existing_stream_owned("z.live").unwrap();
+        drop(ro_drop);
+        assert_eq!(owned_keep.head("r-z").unwrap().unwrap().pin, z_pin);
+
+        // Snapshot open without lock file.
+        let snap_td = TempStoreDir::new();
+        copy_dir_recursive(td.path(), snap_td.path());
+        fs::remove_file(snap_td.path().join(FILE_LOCK)).unwrap();
+        let snap = open_snapshot(
+            snap_td.path(),
+            SnapshotOptions {
+                clock: Some(clk.clone()),
+                fs: test_fs(),
+            },
+        )
+        .unwrap();
+        verify_ro(snap);
+        assert!(
+            !snap_td.path().join(FILE_LOCK).exists(),
+            "open_snapshot must not create lock"
+        );
+    }
+
+    #[test]
+    fn open_read_only_missing_lock_refuses_without_fallback() {
+        let (rw, td, _) = open_body_store();
+        drop(rw);
+        let lock_path = td.path().join(FILE_LOCK);
+        fs::remove_file(&lock_path).unwrap();
+
+        let err = open_read_only(
+            td.path(),
+            ReadOnlyOptions {
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            Error::Io {
+                op: "lock",
+                class: IoClass::NotFound,
+                indeterminate: false,
+            }
+        );
+        assert!(!is_indeterminate(&err));
+        assert!(
+            !lock_path.exists(),
+            "open_read_only must not create missing lock file"
+        );
+
+        let snap = open_snapshot(
+            td.path(),
+            SnapshotOptions {
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        snap.close().unwrap();
+    }
+
+    #[test]
+    fn open_read_only_shared_lock_contention_and_delivery_scope() {
+        let (rw, td, _) = open_body_store();
+        let st = rw
+            .open_stream("obs.lock", Mode::SingleRevision, None)
+            .unwrap();
+        st.append(&Write {
+            record: rec_json("obs.lock", "r-1", 1, "hello", None),
+            idempotency_key: "k-1".into(),
+            ..Write::default()
+        })
+        .unwrap();
+        drop(rw);
+
+        let root = Root::open(td.path(), test_fs()).unwrap();
+        let lf = root.open_lock_file(FILE_LOCK, test_fs()).unwrap();
+        let ex_guard = FileLock::acquire(&lf, Duration::ZERO).unwrap();
+
+        // Open-time LOCK_SH contention fails fast with Error::Locked.
+        assert_eq!(
+            open_read_only(
+                td.path(),
+                ReadOnlyOptions {
+                    lock_timeout: Duration::ZERO,
+                    fs: test_fs(),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err(),
+            Error::Locked
+        );
+        drop(ex_guard);
+        drop(lf);
+
+        // Concurrent external LOCK_SH allows open_read_only and reads in parallel.
+        let rf = root.open_lock_file_read_only(FILE_LOCK, test_fs()).unwrap();
+        let sh_guard = FileLock::acquire_shared(&rf, Duration::ZERO).unwrap();
+        let ro = open_read_only(
+            td.path(),
+            ReadOnlyOptions {
+                lock_timeout: Duration::ZERO,
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rs = ro.open_existing_stream("obs.lock").unwrap();
+        assert!(rs.head("r-1").unwrap().is_some());
+        drop(sh_guard);
+        drop(rf);
+
+        // LOCK_SH is held across the entire ReleaseSink callback: writer is excluded,
+        // while a second ReadOnlyStore reads concurrently.
+        let ro2 = open_read_only(
+            td.path(),
+            ReadOnlyOptions {
+                lock_timeout: Duration::ZERO,
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut checked = false;
+        let mut sink = FnSink(|_: &FrameHeader, _: &[u8]| {
+            checked = true;
+            let wf = root.open_lock_file(FILE_LOCK, test_fs()).unwrap();
+            assert!(
+                matches!(FileLock::acquire(&wf, Duration::ZERO), Err(None)),
+                "writer LOCK_EX must fail while ReadOnlyStream::release holds LOCK_SH"
+            );
+            assert_eq!(ro2.list_streams().unwrap().len(), 1);
+            Ok(())
+        });
+        let rel = rs
+            .release(
+                &UseRequest {
+                    purpose: UsePurpose::Serve,
+                    selection: Vec::new(),
+                    closure: UseClosure::MetadataOnly,
+                },
+                Some(&mut sink),
+            )
+            .unwrap();
+        assert_eq!(rel.outcome, ReleaseOutcome::Released);
+        assert!(checked);
+
+        // After release returns, LOCK_EX succeeds immediately.
+        let wf = root.open_lock_file(FILE_LOCK, test_fs()).unwrap();
+        let ex_after = FileLock::acquire(&wf, Duration::ZERO).unwrap();
+        ex_after.release().unwrap();
+    }
+
+    #[test]
+    fn read_only_zero_write_and_archival_permissions() {
+        let (rw, td, _) = open_body_store();
+        let st = rw
+            .open_stream("obs.zero", Mode::SingleRevision, None)
+            .unwrap();
+        st.append(&Write {
+            record: rec_json("obs.zero", "r-1", 1, "ok", None),
+            idempotency_key: "k-1".into(),
+            ..Write::default()
+        })
+        .unwrap();
+        drop(rw);
+
+        let sdir = td.path().join(stream_dir("obs.zero"));
+        for idx in ["heads.idx", "keys.idx", "records.idx"] {
+            let _ = fs::remove_file(sdir.join(idx));
+        }
+        let stale_tmp = sdir.join(".tmp-stale-test");
+        write_0600(&stale_tmp, b"keep-me");
+
+        #[cfg(unix)]
+        let mut locked_dirs = Vec::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fn walk(dir: &Path, dirs: &mut Vec<PathBuf>, files: &mut Vec<PathBuf>) {
+                dirs.push(dir.to_path_buf());
+                for e in fs::read_dir(dir).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        walk(&p, dirs, files);
+                    } else {
+                        files.push(p);
+                    }
+                }
+            }
+            let mut files = Vec::new();
+            walk(td.path(), &mut locked_dirs, &mut files);
+            for f in &files {
+                fs::set_permissions(f, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            for d in locked_dirs.iter().rev() {
+                fs::set_permissions(d, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        }
+
+        let ro = open_read_only(
+            td.path(),
+            ReadOnlyOptions {
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ro.list_streams().unwrap().len(), 1);
+        let rs = ro.open_existing_stream("obs.zero").unwrap();
+        assert!(rs.head("r-1").unwrap().is_some());
+        rs.release(
+            &UseRequest {
+                purpose: UsePurpose::Serve,
+                selection: Vec::new(),
+                closure: UseClosure::MetadataOnly,
+            },
+            None,
+        )
+        .unwrap();
+        drop(rs);
+        ro.close().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in &locked_dirs {
+                let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+            }
+            fn restore_files(dir: &Path) {
+                for e in fs::read_dir(dir).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        restore_files(&p);
+                    } else {
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+            restore_files(td.path());
+        }
+
+        for idx in ["heads.idx", "keys.idx", "records.idx"] {
+            assert!(!sdir.join(idx).exists(), "must not recreate {idx}");
+        }
+        assert_eq!(fs::read(&stale_tmp).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn open_snapshot_damaged_tail_option_b1_and_reentry_refused() {
+        let (rw, td, _) = open_body_store();
+        let st = rw
+            .open_stream("obs.re", Mode::SingleRevision, None)
+            .unwrap();
+        st.append(&Write {
+            record: rec_json("obs.re", "r-1", 1, "ok", None),
+            idempotency_key: "k-1".into(),
+            ..Write::default()
+        })
+        .unwrap();
+        drop(rw);
+
+        // Reentry refused on both open_read_only and open_snapshot.
+        for ro in [
+            open_read_only(
+                td.path(),
+                ReadOnlyOptions {
+                    fs: test_fs(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            open_snapshot(
+                td.path(),
+                SnapshotOptions {
+                    fs: test_fs(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ] {
+            let owned = ro.open_existing_stream_owned("obs.re").unwrap();
+            let ro_c = ro.clone();
+            let owned_c = owned.clone();
+            let mut sink = FnSink(|_: &FrameHeader, _: &[u8]| {
+                assert_eq!(owned_c.head("r-1").unwrap_err(), Error::SinkReentered);
+                assert_eq!(ro_c.list_streams().unwrap_err(), Error::SinkReentered);
+                assert_eq!(ro_c.close().unwrap_err(), Error::SinkReentered);
+                Ok(())
+            });
+            let res = owned
+                .release(
+                    &UseRequest {
+                        purpose: UsePurpose::Serve,
+                        selection: Vec::new(),
+                        closure: UseClosure::MetadataOnly,
+                    },
+                    Some(&mut sink),
+                )
+                .unwrap();
+            assert_eq!(res.outcome, ReleaseOutcome::Released);
+            ro.close().unwrap();
+        }
+
+        // Option B1: torn tail in crash-consistent snapshot fails closed with DamagedTail.
+        let jpath = td.path().join(stream_dir("obs.re")).join("journal.ndjson");
+        let mut f = fs::OpenOptions::new().append(true).open(&jpath).unwrap();
+        f.write_all(br#"{"v":1,"seq":3,"partial":true"#).unwrap();
+        drop(f);
+
+        let snap = open_snapshot(
+            td.path(),
+            SnapshotOptions {
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            snap.open_existing_stream("obs.re"),
+            Err(Error::DamagedTail {
+                kind: DamagedTailKind::TornLine,
+                last_cut_seq: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn list_streams_fail_closed_precedence_and_sanitized_errors() {
+        let (rw, td, clk) = open_body_store();
+        for sid in ["b.0", "a.2", "a.10", "a.1"] {
+            rw.open_stream(sid, Mode::SingleRevision, None).unwrap();
+        }
+        let ids: Vec<String> = rw
+            .list_streams()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["a.1", "a.10", "a.2", "b.0"]);
+
+        // Crash-overlap reclaimed precedence: valid reclaimed + leftover journal -> reclaimed.
+        let pred = rw.open_stream("s.pred", Mode::Revisioned, None).unwrap();
+        clk.advance(Duration::from_secs(1));
+        let rc = pred
+            .append(&Write {
+                record: rec_json("s.pred", "r-1", 1, "x", None),
+                idempotency_key: "k-1".into(),
+                ..Write::default()
+            })
+            .unwrap();
+        let pred_sh = stream_hash("s.pred");
+        let pred_dir = td.path().join(DIR_STREAMS).join(&pred_sh);
+        let saved_journal = fs::read(pred_dir.join("journal.ndjson")).unwrap();
+        clk.advance(Duration::from_secs(1));
+        rw.seal_and_compact_stream(&CompactionRequest {
+            source_stream: "s.pred".into(),
+            destination_stream: "s.succ".into(),
+            mode: Mode::Revisioned,
+            records: vec![CompactedRecord {
+                record: rec_json("s.succ", "r-1", 1, "x", None),
+                source_pin: rc.pin.unwrap(),
+                idempotency_key: "k-imp".into(),
+            }],
+            allow_drop_unretired: false,
+            pending_obligations: Vec::new(),
+            reviewer: op_prov(),
+            authorization: op_auth(),
+            note: String::new(),
+            reclaim_predecessor: true,
+            archive_dir: String::new(),
+            fault_hook: None,
+        })
+        .unwrap();
+        write_0600(&pred_dir.join("journal.ndjson"), &saved_journal);
+        let list = rw.list_streams().unwrap();
+        let pred_info = list.iter().find(|s| s.id == "s.pred").unwrap();
+        assert!(pred_info.reclaimed && pred_info.sealed && pred_info.mode.is_none());
+
+        // Tampered reclaimed.json with valid leftover journal.ndjson -> fail closed, no fallback!
+        let saved_reclaimed = fs::read(pred_dir.join("reclaimed.json")).unwrap();
+        write_0600(&pred_dir.join("reclaimed.json"), br#"{"v":1,"mac":"bad"}"#);
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &pred_sh);
+        assert_eq!(
+            err,
+            Error::JournalInvalid {
+                reason: "continuation".into(),
+            }
+        );
+        write_0600(&pred_dir.join("reclaimed.json"), &saved_reclaimed);
+        fs::remove_file(pred_dir.join("journal.ndjson")).unwrap();
+
+        // SEALED quarantine fails closed.
+        let q_sh = stream_hash("a.1");
+        let q_sealed = td.path().join(DIR_STREAMS).join(&q_sh).join("SEALED");
+        write_0600(&q_sealed, b"quarantined\n");
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &q_sh);
+        assert_eq!(err, Error::StreamSealed);
+        fs::remove_file(&q_sealed).unwrap();
+
+        // Hash mismatch, CRLF, missing LF, empty, stray file -> all fail closed & sanitized.
+        let fake_sh = "b".repeat(32);
+        let fake_dir = td.path().join(DIR_STREAMS).join(&fake_sh);
+        fs::create_dir(&fake_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let write_fake = |bytes: &[u8]| {
+            let p = fake_dir.join("journal.ndjson");
+            fs::write(&p, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+        write_fake(&saved_journal);
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &fake_sh);
+        assert_eq!(
+            err,
+            Error::JournalInvalid {
+                reason: "stream_mismatch".into(),
+            }
+        );
+
+        let crlf: Vec<u8> = saved_journal
+            .iter()
+            .flat_map(|&b| {
+                if b == b'\n' {
+                    vec![b'\r', b'\n']
+                } else {
+                    vec![b]
+                }
+            })
+            .collect();
+        write_fake(&crlf);
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &fake_sh);
+        assert_eq!(
+            err,
+            Error::JournalInvalid {
+                reason: "ingest".into(),
+            }
+        );
+
+        let first_nl = saved_journal.iter().position(|&b| b == b'\n').unwrap();
+        write_fake(&saved_journal[..first_nl]);
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &fake_sh);
+        assert_eq!(
+            err,
+            Error::JournalInvalid {
+                reason: "ingest".into(),
+            }
+        );
+
+        write_fake(b"");
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &fake_sh);
+        assert_eq!(
+            err,
+            Error::JournalInvalid {
+                reason: "empty".into(),
+            }
+        );
+
+        // Line 1 exceeding 16 MiB (wire::MAX_LINE_BYTES) refused as local_limit.
+        let mut oversize = vec![b'a'; crate::wire::MAX_LINE_BYTES + 2];
+        *oversize.last_mut().unwrap() = b'\n';
+        write_fake(&oversize);
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &fake_sh);
+        assert_eq!(
+            err,
+            Error::JournalInvalid {
+                reason: "local_limit".into(),
+            }
+        );
+
+        // Directory marker file at SEALED refused as StoreInvalid on Unix and Windows.
+        let sealed_dir = fake_dir.join("SEALED");
+        fs::create_dir(&sealed_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sealed_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &fake_sh);
+        assert!(matches!(err, Error::StoreInvalid(_)));
+        fs::remove_dir(&sealed_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sealed_path = fake_dir.join("SEALED");
+            fs::write(&sealed_path, b"x\n").unwrap();
+            fs::set_permissions(&sealed_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = rw.list_streams().unwrap_err();
+            assert_sanitized(&err, td.path(), &fake_sh);
+            assert!(matches!(err, Error::StoreInvalid(_)));
+            fs::remove_file(&sealed_path).unwrap();
+        }
+
+        fs::remove_dir_all(&fake_dir).unwrap();
+        let stray_name = "c".repeat(32);
+        let stray_path = td.path().join(DIR_STREAMS).join(&stray_name);
+        write_0600(&stray_path, b"stray");
+        let err = rw.list_streams().unwrap_err();
+        assert_sanitized(&err, td.path(), &stray_name);
+        assert!(matches!(err, Error::StoreInvalid(_)));
+    }
+}

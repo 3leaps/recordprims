@@ -369,6 +369,26 @@ pub(crate) fn open_lock_file(
     Ok(File::from(fd))
 }
 
+pub(crate) fn open_lock_file_read_only(
+    root_fd: &OwnedFd,
+    parts: &[&str],
+    opts: Options,
+) -> Result<File, FsRootError> {
+    let (parent, leaf) = resolve_parent(root_fd, parts, opts)?;
+    let base = parent.as_ref().unwrap_or(root_fd);
+    check_final_leaf(base, leaf, false, "lock")?;
+    let fd = openat(
+        base,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| map_traverse_errno("lock", e))?;
+    verify_fd(&fd, false, opts)?;
+    clear_nonblock(&fd, "lock")?;
+    Ok(File::from(fd))
+}
+
 pub(crate) fn mkdir_verified(
     root_fd: &OwnedFd,
     parts: &[&str],
@@ -496,6 +516,16 @@ pub(crate) fn same_file(a: &File, b: &File) -> bool {
 /// Attempt a non-blocking exclusive `flock` on `file`.
 pub(crate) fn try_lock_file(file: &File) -> Result<(), Option<io::Error>> {
     match flock(file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(()),
+        #[allow(unreachable_patterns)]
+        Err(Errno::WOULDBLOCK | Errno::AGAIN) => Err(None),
+        Err(e) => Err(Some(e.into())),
+    }
+}
+
+/// Attempt a non-blocking shared `flock` on `file`.
+pub(crate) fn try_lock_file_shared(file: &File) -> Result<(), Option<io::Error>> {
+    match flock(file, FlockOperation::NonBlockingLockShared) {
         Ok(()) => Ok(()),
         #[allow(unreachable_patterns)]
         Err(Errno::WOULDBLOCK | Errno::AGAIN) => Err(None),

@@ -15,6 +15,7 @@ cargo build --quiet --locked --example recordprims-driver
 "$PYTHON_BIN" -I -B - <<'PY'
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -926,9 +927,98 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
         if collect_tree(writer_dir, "streams") != before:
             raise SystemExit(f"crosscheck: {label} rewrote compaction stream files on a read")
 
+    # 7. Read-only / snapshot / ListStreams differential parity + bidirectional
+    # zero-rewrite Go<->Rust OpenReadOnly & OpenSnapshot cross-open.
+    def ro_cross_read(store_dir, open_op):
+        return {
+            "id": f"ro-cross-read-{open_op}",
+            "store_dir": store_dir,
+            "steps": [
+                {"op": open_op},
+                {"op": "ro_list_streams"},
+                {"op": "ro_verify_stream_seal", "stream": "s.1"},
+                {"op": "ro_verify_stream_seal", "stream": "s.2"},
+                {"op": "ro_verify_stream_seal", "stream": "s.3"},
+                {"op": "ro_open_existing_stream", "stream": "no.such.stream"},
+                {"op": "ro_open_existing_stream", "stream": "bodies"},
+                {"op": "ro_open_existing_stream", "stream": "s.1"},
+                {"op": "ro_open_existing_stream", "stream": "s.4"},
+                {"op": "ro_continuation_state", "stream": "s.4"},
+                {"op": "ro_head", "stream": "s.4", "record_id": "r-keep"},
+                {"op": "ro_revisions", "stream": "s.4", "record_id": "r-keep"},
+                {"op": "ro_resolve_source_pin", "stream": "s.4", "pin": p1_keep},
+                {"op": "ro_resolve_source_pin", "stream": "s.4", "pin": p2_keep},
+                {"op": "ro_resolve_source_pin", "stream": "s.4", "pin": p3_keep},
+                {"op": "ro_release", "stream": "s.4", "purpose": "serve", "closure": "full_content"},
+                {"op": "ro_read_served", "stream": "s.4", "pin": p4_keep, "closure": "full_content"},
+                {"op": "ro_stream_storage_usage", "stream": "s.4"},
+                {"op": "ro_store_storage_usage"},
+                {"op": "ro_close"},
+                {"op": "ro_list_streams"},
+            ],
+        }
+
+    # Remove derived indexes on a copy to also prove OpenReadOnly/OpenSnapshot
+    # never recreate missing indexes and work cleanly without writes.
+    for writer_dir, reader, label in ((go_cdir, rust_driver, "Rust reading Go"), (rs_cdir, go_driver, "Go reading Rust")):
+        before_streams = collect_tree(writer_dir, "streams")
+        own = go_driver if reader == rust_driver else rust_driver
+        want_ro = run_driver(own, [ro_cross_read(writer_dir, "open_read_only")])
+        got_ro = run_driver(reader, [ro_cross_read(writer_dir, "open_read_only")])
+        if want_ro != got_ro:
+            raise SystemExit(f"crosscheck: {label} OpenReadOnly cross-read diverged:\n  writer: {want_ro[0]}\n  reader: {got_ro[0]}")
+        if collect_tree(writer_dir, "streams") != before_streams:
+            raise SystemExit(f"crosscheck: {label} OpenReadOnly modified stream files")
+
+        ro_rows = json.loads(got_ro[0])["results"]
+        listed = [s["id"] for s in ro_rows[1]["data"]["streams"]]
+        if listed != ["s.1", "s.2", "s.3", "s.4"]:
+            raise SystemExit(f"crosscheck: {label} unexpected ro_list_streams: {listed}")
+        if [ro_rows[5].get("error_code"), ro_rows[6].get("error_code"), ro_rows[7].get("error_code"), ro_rows[-1].get("error_code")] != [
+            "stream_not_found", "schema", "stream_sealed", "closed"
+        ]:
+            raise SystemExit(f"crosscheck: {label} unexpected OpenReadOnly error codes: {ro_rows}")
+
+    # Missing-lock refusal for OpenReadOnly vs lockless success for OpenSnapshot
+    # (plus zero-write index verification on a lockless snapshot copy).
+    snap_copy = os.path.join(work_dir, "ro-snap-copy")
+    shutil.copytree(go_cdir, snap_copy)
+    for root_d, dirnames, filenames in os.walk(snap_copy):
+        os.chmod(root_d, 0o700)
+        for fn in filenames:
+            os.chmod(os.path.join(root_d, fn), 0o600)
+    os.remove(os.path.join(snap_copy, "lock"))
+    for root_d, _, filenames in os.walk(os.path.join(snap_copy, "streams")):
+        for fn in filenames:
+            if fn.endswith(".idx"):
+                os.remove(os.path.join(root_d, fn))
+
+    snap_before = collect_tree(snap_copy, "streams")
+    missing_lock_scen = {
+        "id": "ro-missing-lock",
+        "store_dir": snap_copy,
+        "steps": [{"op": "open_read_only"}],
+    }
+    go_ml = run_driver(go_driver, [missing_lock_scen])
+    rs_ml = run_driver(rust_driver, [missing_lock_scen])
+    if go_ml != rs_ml:
+        raise SystemExit(f"crosscheck: missing-lock OpenReadOnly diverged:\n  Go:   {go_ml[0]}\n  Rust: {rs_ml[0]}")
+    ml_row = json.loads(go_ml[0])["results"][0]
+    if ml_row.get("ok") or ml_row.get("error_code") != "io_error" or ml_row.get("indeterminate") is not False:
+        raise SystemExit(f"crosscheck: unexpected missing-lock OpenReadOnly result: {ml_row}")
+    if os.path.exists(os.path.join(snap_copy, "lock")):
+        raise SystemExit("crosscheck: OpenReadOnly created missing lock file")
+
+    go_snap = run_driver(go_driver, [ro_cross_read(snap_copy, "open_snapshot")])
+    rs_snap = run_driver(rust_driver, [ro_cross_read(snap_copy, "open_snapshot")])
+    if go_snap != rs_snap:
+        raise SystemExit(f"crosscheck: OpenSnapshot diverged:\n  Go:   {go_snap[0]}\n  Rust: {rs_snap[0]}")
+    if collect_tree(snap_copy, "streams") != snap_before or os.path.exists(os.path.join(snap_copy, "lock")):
+        raise SystemExit("crosscheck: OpenSnapshot wrote to snapshot directory")
+
 print(
     f"[ok] crosscheck ({len(boundary_cases)} boundary scenarios, "
-    "byte-identical store/body/stream/compaction layout, Go<->Rust cross-open, "
+    "byte-identical store/body/stream/compaction/readonly layout, Go<->Rust cross-open, "
     f"{len(inputs)} producer instants)"
 )
 PY

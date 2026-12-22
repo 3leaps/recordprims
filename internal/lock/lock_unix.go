@@ -38,3 +38,14 @@ func tryLockFile(f FileLocker) (func() error, error) {
 	}
 	return func() error { return syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }, nil
 }
+
+// tryLockFileShared takes a non-blocking shared flock on an open file.
+func tryLockFileShared(f FileLocker) (func() error, error) {
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrLocked
+		}
+		return nil, err
+	}
+	return func() error { return syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }, nil
+}

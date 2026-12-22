@@ -19,11 +19,24 @@ pub struct FileLock<'a> {
 }
 
 impl<'a> FileLock<'a> {
-    /// Acquire the advisory lock on `file`, retrying up to `timeout` when held by another handle/process.
+    /// Acquire an exclusive advisory lock on `file`, retrying up to `timeout` when held by another handle/process.
     pub fn acquire(file: &'a File, timeout: Duration) -> Result<Self, Option<io::Error>> {
+        Self::acquire_with(file, timeout, imp::try_lock_file)
+    }
+
+    /// Acquire a shared (reader) advisory lock on `file`, retrying up to `timeout` when held exclusively by another handle/process.
+    pub fn acquire_shared(file: &'a File, timeout: Duration) -> Result<Self, Option<io::Error>> {
+        Self::acquire_with(file, timeout, imp::try_lock_file_shared)
+    }
+
+    fn acquire_with(
+        file: &'a File,
+        timeout: Duration,
+        try_lock: fn(&File) -> Result<(), Option<io::Error>>,
+    ) -> Result<Self, Option<io::Error>> {
         let deadline = Instant::now() + timeout;
         loop {
-            match imp::try_lock_file(file) {
+            match try_lock(file) {
                 Ok(()) => {
                     return Ok(Self {
                         file,

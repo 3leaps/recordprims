@@ -489,6 +489,16 @@ pub(crate) fn stat_verified(
     opts: Options,
 ) -> Result<u64, FsRootError> {
     let (p, _held) = resolve_verified_path(root, parts, opts)?;
+    if !want_dir {
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                return Err(FsRootError::Symlink);
+            }
+            if meta.is_dir() {
+                return Err(FsRootError::NotRegular);
+            }
+        }
+    }
     let f = open_handle_no_reparse(&p, want_dir)?;
     verify_file_handle(&f, want_dir)
 }
@@ -603,6 +613,30 @@ pub(crate) fn open_lock_file(
         }
         Err(e) => Err(FsRootError::Io("open", e)),
     }
+}
+
+pub(crate) fn open_lock_file_read_only(
+    root: &WinRoot,
+    parts: &[&str],
+    opts: Options,
+) -> Result<File, FsRootError> {
+    let (p, _held) = resolve_verified_path(root, parts, opts)?;
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() {
+            return Err(FsRootError::Symlink);
+        }
+        if meta.is_dir() {
+            return Err(FsRootError::NotRegular);
+        }
+    }
+    let f = OpenOptions::new()
+        .access_mode(GENERIC_READ | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&p)
+        .map_err(|e| FsRootError::Io("lock", e))?;
+    verify_file_handle(&f, false)?;
+    Ok(f)
 }
 
 pub(crate) fn mkdir_verified(
@@ -748,6 +782,26 @@ pub(crate) fn try_lock_file(file: &File) -> Result<(), Option<io::Error>> {
         }
     }
     let _ = null::<u8>();
+    Err(Some(err))
+}
+
+pub(crate) fn try_lock_file_shared(file: &File) -> Result<(), Option<io::Error>> {
+    let raw = file.as_raw_handle() as HANDLE;
+    // SAFETY: `raw` is a live file handle and `ol` is a zero-initialized stack `OVERLAPPED`
+    // that is only read synchronously because `LOCKFILE_FAIL_IMMEDIATELY` is set.
+    let ok = unsafe {
+        let mut ol: OVERLAPPED = zeroed();
+        LockFileEx(raw, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut ol) != 0
+    };
+    if ok {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if let Some(code) = err.raw_os_error() {
+        if code as u32 == ERROR_LOCK_VIOLATION || code as u32 == ERROR_IO_PENDING {
+            return Err(None);
+        }
+    }
     Err(Some(err))
 }
 
@@ -992,5 +1046,63 @@ mod tests {
             verify_owner_and_dacl(check.as_raw_handle() as HANDLE),
             Err(FsRootError::Perm)
         ));
+    }
+
+    #[test]
+    fn open_lock_file_read_only_and_shared_lock_semantics() {
+        let td = WinTempDir::new("ro-lock");
+        let opts = Options::default();
+        let root = open_root_dir(&td.0, opts).expect("open root");
+        let lock_path = td.0.join("lock");
+
+        // Missing lock must fail with NotFound and must not create the file.
+        let missing = open_lock_file_read_only(&root, &["lock"], opts);
+        assert!(matches!(
+            missing,
+            Err(FsRootError::Io("lock", ref e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(
+            !lock_path.exists(),
+            "read-only lock open must not create lock"
+        );
+
+        // Create the lock file with owner-only DACL via the normal writer path.
+        let writer = open_lock_file(&root, &["lock"], opts).expect("create lock");
+        // Concurrent read-only open must succeed alongside the open writer handle
+        // (proving FILE_SHARE_READ | FILE_SHARE_WRITE compatibility).
+        let reader1 = open_lock_file_read_only(&root, &["lock"], opts).expect("ro open 1");
+        let reader2 = open_lock_file_read_only(&root, &["lock"], opts).expect("ro open 2");
+
+        // Multiple shared locks succeed concurrently; exclusive lock is excluded.
+        try_lock_file_shared(&reader1).expect("shared lock 1");
+        try_lock_file_shared(&reader2).expect("shared lock 2");
+        assert!(matches!(try_lock_file(&writer), Err(None)));
+        unlock_file(&reader1).expect("unlock shared 1");
+        assert!(matches!(try_lock_file(&writer), Err(None)));
+        unlock_file(&reader2).expect("unlock shared 2");
+
+        // Exclusive lock excludes shared lock.
+        try_lock_file(&writer).expect("exclusive lock");
+        assert!(matches!(try_lock_file_shared(&reader1), Err(None)));
+        unlock_file(&writer).expect("unlock exclusive");
+        drop(writer);
+        drop(reader1);
+        drop(reader2);
+
+        // Read-only lock open and shared lock work even with FILE_ATTRIBUTE_READONLY.
+        let mut perms = fs::metadata(&lock_path).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&lock_path, perms).expect("set readonly");
+        let ro_locked = open_lock_file_read_only(&root, &["lock"], opts)
+            .expect("open FILE_ATTRIBUTE_READONLY lock");
+        try_lock_file_shared(&ro_locked).expect("shared lock on readonly file");
+        unlock_file(&ro_locked).expect("unlock readonly file");
+        drop(ro_locked);
+
+        // Clear readonly so WinTempDir cleanup succeeds cleanly.
+        let mut perms = fs::metadata(&lock_path).expect("meta").permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&lock_path, perms).expect("clear readonly");
     }
 }

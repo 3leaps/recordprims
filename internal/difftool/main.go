@@ -37,6 +37,11 @@ type handleEntry struct {
 	streams map[string]*recordprims.Stream
 }
 
+type roHandleEntry struct {
+	store   *recordprims.ReadOnlyStore
+	streams map[string]*recordprims.ReadOnlyStream
+}
+
 type scenarioInput struct {
 	ID       string      `json:"id"`
 	StoreDir string      `json:"store_dir,omitempty"`
@@ -257,8 +262,12 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 		cleanup = true
 	}
 	handles := map[string]*handleEntry{}
+	roHandles := map[string]*roHandleEntry{}
 	defer func() {
 		for _, h := range handles {
+			_ = h.store.Close()
+		}
+		for _, h := range roHandles {
 			_ = h.store.Close()
 		}
 		if cleanup {
@@ -355,6 +364,62 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			he, ok := handles[hname]
 			if !ok {
 				return scenarioOutput{}, fmt.Errorf("unknown handle %q", hname)
+			}
+			if err := he.store.Close(); err != nil {
+				results = append(results, classifyErr(st.Op, err))
+				continue
+			}
+			results = append(results, stepOutput{Op: st.Op, OK: true})
+
+		case "open_read_only", "open_snapshot":
+			targetDir := resolveDir(storeDir, st.Subdir)
+			fsOpts := recordprims.FSOptions{AllowTmpfs: true, AllowOverlay: true}
+			var clk recordprims.Clock
+			if st.At != "" {
+				t0, err := recordprims.ParseInstant(st.At)
+				if err != nil {
+					results = append(results, classifyErr(st.Op, err))
+					continue
+				}
+				clk = &stepClock{now: t0}
+			}
+			var (
+				ro  *recordprims.ReadOnlyStore
+				err error
+			)
+			if st.Op == "open_read_only" {
+				opts := recordprims.ReadOnlyOptions{Clock: clk, FS: fsOpts}
+				if st.LockTimeoutMS != nil {
+					opts.LockTimeout = time.Duration(*st.LockTimeoutMS) * time.Millisecond
+				}
+				ro, err = recordprims.OpenReadOnly(targetDir, opts)
+			} else {
+				ro, err = recordprims.OpenSnapshot(targetDir, recordprims.SnapshotOptions{Clock: clk, FS: fsOpts})
+			}
+			if err != nil {
+				results = append(results, classifyErr(st.Op, err))
+				continue
+			}
+			if old, ok := roHandles[hname]; ok {
+				_ = old.store.Close()
+			}
+			roHandles[hname] = &roHandleEntry{store: ro, streams: map[string]*recordprims.ReadOnlyStream{}}
+			prof := ro.Profile()
+			results = append(results, stepOutput{
+				Op:                st.Op,
+				OK:                true,
+				StoreIDLen:        len(ro.StoreID()),
+				WindowMS:          ro.IdempotencyWindow().Milliseconds(),
+				Stratum:           prof.Runtime.Stratum,
+				FailureModel:      prof.Runtime.FailureModel,
+				CommitStrategy:    prof.Runtime.CommitStrategy,
+				BodyRemovalStream: prof.Runtime.BodyRemovalStream,
+			})
+
+		case "ro_close":
+			he, ok := roHandles[hname]
+			if !ok {
+				return scenarioOutput{}, fmt.Errorf("unknown ro handle %q", hname)
 			}
 			if err := he.store.Close(); err != nil {
 				results = append(results, classifyErr(st.Op, err))
@@ -535,12 +600,30 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 
 		case "open_stream", "open_existing_stream", "append", "retire", "protect", "head", "revisions", "reconcile", "release", "read_served",
 			"continuation_state", "establish_restrictions", "resolve_source_pin", "stream_storage_usage",
-			"seal_stream", "verify_stream_seal", "seal_and_compact_stream", "reclaim_sealed_ancestor", "store_storage_usage":
+			"seal_stream", "verify_stream_seal", "seal_and_compact_stream", "reclaim_sealed_ancestor", "store_storage_usage", "list_streams":
 			he, ok := handles[hname]
 			if !ok {
 				return scenarioOutput{}, fmt.Errorf("unknown handle %q", hname)
 			}
 			data, err := runStreamOp(ctx, storeDir, he, st)
+			if err != nil {
+				results = append(results, classifyErr(st.Op, err))
+				continue
+			}
+			raw, err := canonData(data)
+			if err != nil {
+				return scenarioOutput{}, err
+			}
+			results = append(results, stepOutput{Op: st.Op, OK: true, Data: raw})
+
+		case "ro_list_streams", "ro_verify_stream_seal", "ro_store_storage_usage", "ro_open_existing_stream",
+			"ro_head", "ro_revisions", "ro_release", "ro_read_served", "ro_continuation_state",
+			"ro_resolve_source_pin", "ro_stream_storage_usage":
+			he, ok := roHandles[hname]
+			if !ok {
+				return scenarioOutput{}, fmt.Errorf("unknown ro handle %q", hname)
+			}
+			data, err := runROOp(ctx, he, st)
 			if err != nil {
 				results = append(results, classifyErr(st.Op, err))
 				continue
@@ -843,22 +926,14 @@ func runStreamOp(ctx context.Context, storeDir string, he *handleEntry, st stepI
 		if err != nil {
 			return nil, err
 		}
-		streams := make([]map[string]any, 0, len(u.Streams))
-		for _, su := range u.Streams {
-			streams = append(streams, streamUsageData(su))
+		return storeUsageData(u), nil
+
+	case "list_streams":
+		items, err := he.store.ListStreams()
+		if err != nil {
+			return nil, err
 		}
-		return map[string]any{
-			"logical_journal_bytes":          u.LogicalJournalBytes,
-			"active_logical_journal_bytes":   u.ActiveLogicalJournalBytes,
-			"sealed_logical_journal_bytes":   u.SealedLogicalJournalBytes,
-			"derived_index_bytes":            u.DerivedIndexBytes,
-			"seal_metadata_bytes":            u.SealMetadataBytes,
-			"body_bytes":                     u.BodyBytes,
-			"temp_rewrite_bytes":             u.TempRewriteBytes,
-			"max_single_index_rewrite_bytes": u.MaxSingleIndexRewriteBytes,
-			"physical_allocated_bytes":       u.PhysicalAllocatedBytes,
-			"streams":                        streams,
-		}, nil
+		return streamInfoListData(items), nil
 	}
 
 	if st.Op == "open_stream" || st.Op == "open_existing_stream" {
@@ -1111,4 +1186,225 @@ func runStreamOp(ctx context.Context, storeDir string, he *handleEntry, st stepI
 		return streamUsageData(u), nil
 	}
 	return nil, fmt.Errorf("unsupported stream op %q", st.Op)
+}
+
+func storeUsageData(u recordprims.StoreStorageUsage) map[string]any {
+	streams := make([]map[string]any, 0, len(u.Streams))
+	for _, su := range u.Streams {
+		streams = append(streams, streamUsageData(su))
+	}
+	return map[string]any{
+		"logical_journal_bytes":          u.LogicalJournalBytes,
+		"active_logical_journal_bytes":   u.ActiveLogicalJournalBytes,
+		"sealed_logical_journal_bytes":   u.SealedLogicalJournalBytes,
+		"derived_index_bytes":            u.DerivedIndexBytes,
+		"seal_metadata_bytes":            u.SealMetadataBytes,
+		"body_bytes":                     u.BodyBytes,
+		"temp_rewrite_bytes":             u.TempRewriteBytes,
+		"max_single_index_rewrite_bytes": u.MaxSingleIndexRewriteBytes,
+		"physical_allocated_bytes":       u.PhysicalAllocatedBytes,
+		"streams":                        streams,
+	}
+}
+
+func streamInfoListData(items []recordprims.StreamInfo) map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		m := map[string]any{
+			"id":        it.ID,
+			"sealed":    it.Sealed,
+			"reclaimed": it.Reclaimed,
+		}
+		if it.Mode != "" {
+			m["mode"] = string(it.Mode)
+		}
+		if it.Continues != nil {
+			m["continues"] = continuesData(*it.Continues)
+		}
+		out = append(out, m)
+	}
+	return map[string]any{"streams": out}
+}
+
+func runROOp(ctx context.Context, he *roHandleEntry, st stepInput) (any, error) {
+	switch st.Op {
+	case "ro_list_streams":
+		items, err := he.store.ListStreams()
+		if err != nil {
+			return nil, err
+		}
+		return streamInfoListData(items), nil
+	case "ro_verify_stream_seal":
+		seal, found, err := he.store.VerifyStreamSeal(st.Stream)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return map[string]any{"found": false}, nil
+		}
+		return map[string]any{"found": true, "seal": sealData(seal)}, nil
+	case "ro_store_storage_usage":
+		u, err := he.store.StorageUsage()
+		if err != nil {
+			return nil, err
+		}
+		return storeUsageData(u), nil
+	case "ro_open_existing_stream":
+		s, err := he.store.OpenExistingStream(st.Stream)
+		if err != nil {
+			return nil, err
+		}
+		he.streams[st.Stream] = s
+		return map[string]any{"id": s.ID(), "mode": string(s.Mode())}, nil
+	}
+	s, ok := he.streams[st.Stream]
+	if !ok {
+		return nil, fmt.Errorf("%w: ro stream %q not opened in this scenario", recordprims.ErrSchema, st.Stream)
+	}
+	switch st.Op {
+	case "ro_head":
+		hi, found, err := s.Head(st.RecordID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return map[string]any{"found": false}, nil
+		}
+		m := map[string]any{"found": true, "pin": pinData(hi.Pin), "retired": hi.Retired}
+		if hi.ImportedFrom != nil {
+			m["imported_from"] = sourcePinData(*hi.ImportedFrom)
+		}
+		return m, nil
+	case "ro_revisions":
+		revs, err := s.Revisions(st.RecordID)
+		if err != nil {
+			return nil, err
+		}
+		out := []map[string]any{}
+		for _, rv := range revs {
+			m := map[string]any{
+				"pin": pinData(rv.Pin), "payload_contract": rv.PayloadContract,
+				"has_body": rv.HasBody, "retired": rv.Retired, "at": rv.At,
+			}
+			if rv.Supersedes != nil {
+				m["supersedes"] = pinData(*rv.Supersedes)
+			}
+			if rv.ImportedFrom != nil {
+				m["imported_from"] = sourcePinData(*rv.ImportedFrom)
+			}
+			out = append(out, m)
+		}
+		return map[string]any{"revisions": out}, nil
+	case "ro_release":
+		sink := &collectSink{}
+		res, err := s.Release(ctx, recordprims.UseRequest{
+			Purpose: recordprims.UsePurpose(st.Purpose), Selection: st.Selection, Closure: recordprims.UseClosure(st.Closure),
+		}, sink)
+		if err != nil {
+			return nil, err
+		}
+		selOut := []map[string]any{}
+		for _, p := range res.Selection {
+			selOut = append(selOut, pinData(p))
+		}
+		omOut := []map[string]any{}
+		for _, p := range res.Omitted {
+			omOut = append(omOut, pinData(p))
+		}
+		frames := sink.frames
+		if frames == nil {
+			frames = []map[string]any{}
+		}
+		out := map[string]any{
+			"outcome": string(res.Outcome), "cut": res.Cut, "selection": selOut, "omitted": omOut,
+			"frames_completed": res.FramesCompleted, "frames": frames,
+		}
+		if res.RefusalReason != "" {
+			out["refusal_reason"] = res.RefusalReason
+		}
+		return out, nil
+	case "ro_read_served":
+		var pin recordprims.Pin
+		if st.Pin != nil {
+			pin = *st.Pin
+		}
+		sink := &collectSink{}
+		var rs recordprims.ReleaseSink = sink
+		if st.NoSink {
+			rs = nil
+		}
+		res, err := s.ReadServed(ctx, pin, recordprims.UseClosure(st.Closure), rs)
+		if err != nil {
+			return nil, err
+		}
+		frames := sink.frames
+		if frames == nil {
+			frames = []map[string]any{}
+		}
+		out := map[string]any{
+			"outcome": string(res.Outcome), "frame_count": res.Frames,
+			"frames_completed": res.FramesCompleted, "frames": frames,
+		}
+		if res.Reason != "" {
+			out["reason"] = res.Reason
+		}
+		if res.Cut != nil {
+			out["cut"] = *res.Cut
+		}
+		if res.Delivery != "" {
+			out["delivery"] = string(res.Delivery)
+		}
+		if res.FrameInFlight != nil {
+			out["frame_in_flight"] = *res.FrameInFlight
+		}
+		return out, nil
+	case "ro_continuation_state":
+		cs, err := s.ContinuationState()
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{
+			"is_continuation":                  cs.IsContinuation,
+			"review_pending":                   cs.ReviewPending,
+			"destination_applied_state_digest": cs.DestinationAppliedStateDigest,
+			"destination_cut_seq":              cs.DestinationCutSeq,
+			"source_sealed":                    cs.SourceSealed,
+		}
+		if cs.Continues != nil {
+			out["continues"] = continuesData(*cs.Continues)
+		}
+		if cs.SourceStateDigest != "" {
+			out["source_state_digest"] = cs.SourceStateDigest
+		}
+		if cs.SourceSealDigest != "" {
+			out["source_seal_digest"] = cs.SourceSealDigest
+		}
+		if cs.LastReviewSeq != 0 {
+			out["last_review_seq"] = cs.LastReviewSeq
+		}
+		if cs.LastReviewAt != "" {
+			out["last_review_at"] = cs.LastReviewAt
+		}
+		return out, nil
+	case "ro_resolve_source_pin":
+		var pin recordprims.Pin
+		if st.Pin != nil {
+			pin = *st.Pin
+		}
+		resolved, found, err := s.ResolveSourcePin(pin)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return map[string]any{"found": false}, nil
+		}
+		return map[string]any{"found": true, "pin": pinData(resolved)}, nil
+	case "ro_stream_storage_usage":
+		u, err := s.StorageUsage()
+		if err != nil {
+			return nil, err
+		}
+		return streamUsageData(u), nil
+	}
+	return nil, fmt.Errorf("unsupported ro op %q", st.Op)
 }

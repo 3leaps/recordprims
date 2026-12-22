@@ -31,6 +31,33 @@ them.
 The declared failure model is `survives_process_loss`: an accepted write with a
 receipt survives the writer process being killed. Power loss is not claimed.
 
+### Read-only and offline snapshot access
+
+Two explicit read-only entry points expose the filesystem stratum without
+creating or modifying any file, directory, or derived index inside the store
+root:
+
+- **Concurrent read-only (`OpenReadOnly` / `open_read_only`):** acquires a
+  shared advisory lock (`LOCK_SH` / shared `LockFileEx`) on the existing `lock`
+  file during open-time metadata validation (`STORE`, `profile.json`,
+  `attempt.key`, `diag.key`) and for the duration of each logical read call
+  (including the full `Release` / `ReadServed` decision and frame-delivery
+  loop). Multiple concurrent readers run in parallel and serialize cleanly
+  against an exclusive writer (`LOCK_EX`), returning `ErrLocked` when
+  `LockTimeout` expires. Consistency is per logical read call: successive calls
+  may observe different cuts as writers commit between calls. `OpenReadOnly`
+  never creates `lock` and never falls back to lockless access: if `lock` is
+  missing (for example on a pre-`0.1.3` store before its first mutation), it
+  returns a determinate `not_found` I/O error on `"lock"`.
+- **Offline / frozen snapshot (`OpenSnapshot` / `open_snapshot`):** opens a
+  frozen copy or offline snapshot with zero OS locking and without requiring a
+  `lock` file, while preserving full confined-root verification (ownership,
+  permissions, symlink/hardlink refusal, filesystem allowlist) and in-process
+  reentry/close fencing. Callers must ensure no writer is mutating the target
+  directory concurrently. If a stream journal in a crash-consistent snapshot
+  carries a torn final line or incomplete atomic group, reads fail closed with
+  `ErrDamagedTail` (`Error::DamagedTail`) rather than serving a prefix.
+
 ## Object-store stratum (`ndjson-cas`)
 
 The object-store stratum keeps each stream as segmented NDJSON objects plus a
