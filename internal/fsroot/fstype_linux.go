@@ -21,8 +21,12 @@ func checkFSType(r *Root, opts Options) error {
 		return err
 	}
 	defer d.Close()
+	return checkFSTypeFD(int(d.Fd()), opts)
+}
+
+func checkFSTypeFD(fd int, opts Options) error {
 	var st syscall.Statfs_t
-	if err := syscall.Fstatfs(int(d.Fd()), &st); err != nil {
+	if err := syscall.Fstatfs(fd, &st); err != nil {
 		return err
 	}
 	switch uint64(st.Type) {

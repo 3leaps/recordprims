@@ -31,6 +31,62 @@ them.
 The declared failure model is `survives_process_loss`: an accepted write with a
 receipt survives the writer process being killed. Power loss is not claimed.
 
+### Atomic open-or-initialize (`OpenOrInit` / `open_or_init`)
+
+`OpenOrInit` (Go) and `open_or_init` (Rust) replace consumer-maintained
+check-then-initialize sequences with a single race-free, parent-confined
+primitive:
+
+- **Parent creation is the caller's responsibility (never `MkdirAll`):**
+  `OpenOrInit` creates at most the single final directory component (`leaf`)
+  inside an already-existing, non-symlink parent directory with owner-only
+  permissions from creation (`0700` on Unix; a protected owner-only DACL via
+  relative `NtCreateFile` `FILE_CREATE` on Windows) and never mutates
+  permissions or DACLs on a pre-existing entry. Any `..` path segment is
+  refused. If the parent directory does not exist, `OpenOrInit` fails
+  determinately with `IOError{Op: "open", Class: "not_found"}` (within
+  `OpenOrInit`, `not_found` means only a missing parent). On macOS, `/tmp`,
+  `/var`, and `/etc` are symlinks and are refused when used as the immediate
+  parent; place stores under a real application state directory (for example
+  `~/Library/Application Support/<app>/<store>`, `~/.local/state/<app>/<store>`,
+  or `%LOCALAPPDATA%\<app>\<store>`). A world-writable parent remains a
+  trusted-ancestor assumption for directory renames, while owner and mode/DACL
+  checks fail closed on any swapped leaf.
+- **Exclusive serialization & `InitializedByOpen` signal:** `OpenOrInit`
+  acquires the exclusive store lock (`LOCK_EX` / exclusive `LockFileEx`) before
+  deciding whether to initialize or open, so concurrent callers serialize
+  cleanly without racing partial metadata. Callers that require pre-existing
+  history must use `OpenExisting` / `open_existing`; after `OpenOrInit`
+  returns, `Store.InitializedByOpen()` / `Store::initialized_by_open()` reports
+  whether this call initialized a new store (`true`) or opened an existing one
+  (`false`).
+- **No auto-repair — operator remedy for incomplete initialization:** When
+  `STORE` is absent and initialization artifacts (`attempt.key`, `diag.key`,
+  `profile.json`, `streams`, or `bodies`) are present, `OpenOrInit` refuses
+  determinately with `ErrIncompleteInit` (wrapping `ErrStoreInvalid`; Rust
+  `Error::is_incomplete_init()` / `STORE_INVALID_INCOMPLETE_INIT`). Because
+  `STORE` is written last, no store existed and no records were accepted; a
+  crash during first initialization requires a human operator to inspect and
+  remove the directory before the next start — `recordprims` never repairs or
+  deletes it automatically.
+- **Foreign directories & `lock`-only cases:** A non-empty directory without
+  `STORE` and without store initialization artifacts (including a directory
+  containing a non-empty file named `lock`) refuses determinately with
+  `ErrDirectoryNotEmpty` (wrapping `ErrStoreInvalid`; Rust
+  `Error::is_directory_not_empty()` / `STORE_INVALID_DIR_NOT_EMPTY`) without
+  creating a `lock` file. By contrast, a directory containing **only** an empty
+  0-byte `lock` file is initialized cleanly: this covers both recovery from a
+  crash after `lock` creation before `attempt.key` and (indistinguishably) a
+  foreign directory holding only an empty 0-byte file named `lock`.
+- **Fixed creation options (`IdempotencyWindow`, `BodyRemovalStream`):** When
+  opening an existing store, leaving `IdempotencyWindow` or `BodyRemovalStream`
+  unset accepts the store's persisted values. Passing an explicit value is an
+  assertion about the existing store (these settings are fixed at creation and
+  never rewritten); `IdempotencyWindow` assertions compare integer millisecond
+  values (`Milliseconds()` / `as_millis()`), and any mismatch refuses
+  determinately with `ErrStoreInvalid`. Leave both unset unless you intend to
+  assert.
+
 ### Read-only and offline snapshot access
 
 Two explicit read-only entry points expose the filesystem stratum without

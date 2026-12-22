@@ -10,47 +10,69 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_SUCCESS, GENERIC_ALL,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, MAX_PATH,
+    CloseHandle, LocalFree, RtlNtStatusToDosError, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION,
+    ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, MAX_PATH, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, SET_ACCESS,
     SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetTokenInformation, IsWellKnownSid,
-    TokenOwner, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
-    WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_OWNER, TOKEN_QUERY,
-    TOKEN_USER,
+    AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetTokenInformation,
+    InitializeSecurityDescriptor, IsWellKnownSid, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
+    WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_OWNER,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
     GetVolumeInformationByHandleW, LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, READ_CONTROL, WRITE_DAC,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
 
-use crate::fsroot::{FsRootError, Options};
+use crate::fsroot::{classify_root_stat_err, FsRootError, Options, RootEntryScan};
+
+pub(crate) struct ParentSync;
+
+impl ParentSync {
+    pub(crate) fn sync(self) -> Result<(), FsRootError> {
+        Ok(())
+    }
+}
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 0x1;
 const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x6;
 const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0xA;
 const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xC;
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
 /// Retained handle and file-index identity for the verified store root directory.
 /// Holding `handle` open without `FILE_SHARE_DELETE` prevents the root directory
@@ -124,13 +146,20 @@ fn open_handle_no_reparse(path: &Path, want_dir: bool) -> Result<File, FsRootErr
     Ok(f)
 }
 
-fn file_info_by_handle(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, FsRootError> {
+fn file_info_by_handle(
+    file: &File,
+    want_dir: bool,
+) -> Result<BY_HANDLE_FILE_INFORMATION, FsRootError> {
     let raw = file.as_raw_handle() as HANDLE;
     // SAFETY: `raw` is a live file handle owned by `file` for the duration of this call;
     // `GetFileType` and `GetFileInformationByHandle` read the kernel handle state.
     unsafe {
         if GetFileType(raw) != FILE_TYPE_DISK {
-            return Err(FsRootError::NotRegular);
+            return Err(if want_dir {
+                FsRootError::NotDir
+            } else {
+                FsRootError::NotRegular
+            });
         }
         let mut info: BY_HANDLE_FILE_INFORMATION = zeroed();
         if GetFileInformationByHandle(raw, &mut info) == 0 {
@@ -141,7 +170,7 @@ fn file_info_by_handle(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, FsRoot
 }
 
 fn verify_file_handle(file: &File, want_dir: bool) -> Result<u64, FsRootError> {
-    let info = file_info_by_handle(file)?;
+    let info = file_info_by_handle(file, want_dir)?;
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(FsRootError::Symlink);
     }
@@ -439,13 +468,263 @@ fn verify_volume_fs_type(file: &File) -> Result<(), FsRootError> {
 pub(crate) fn open_root_dir(path: &Path, _opts: Options) -> Result<WinRoot, FsRootError> {
     let f = open_handle_no_reparse(path, true)?;
     verify_volume_fs_type(&f)?;
-    let info = file_info_by_handle(&f)?;
+    let info = file_info_by_handle(&f, true)?;
     Ok(WinRoot {
         handle: f,
         volume_serial: info.dwVolumeSerialNumber,
         file_index_high: info.nFileIndexHigh,
         file_index_low: info.nFileIndexLow,
     })
+}
+
+fn map_nt_status(op: &'static str, status: NTSTATUS) -> FsRootError {
+    if status == STATUS_REPARSE_POINT_ENCOUNTERED {
+        return FsRootError::Symlink;
+    }
+    if status == STATUS_NOT_A_DIRECTORY {
+        return FsRootError::NotDir;
+    }
+    if status == STATUS_OBJECT_NAME_INVALID {
+        return FsRootError::Path;
+    }
+    if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND {
+        return FsRootError::Io(op, io::Error::from(io::ErrorKind::NotFound));
+    }
+    // SAFETY: `RtlNtStatusToDosError` is a pure value-conversion routine in `ntdll.dll`.
+    let dos = unsafe { RtlNtStatusToDosError(status) };
+    FsRootError::Io(op, io::Error::from_raw_os_error(dos as i32))
+}
+
+fn open_relative_dir_handle(parent: &File, leaf: &OsStr) -> Result<File, FsRootError> {
+    let mut wide: Vec<u16> = leaf.encode_wide().collect();
+    let byte_len = u16::try_from(wide.len().saturating_mul(2)).map_err(|_| FsRootError::Path)?;
+    let ustr = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle() as HANDLE,
+        ObjectName: &ustr,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    let mut h: HANDLE = null_mut();
+    // SAFETY: `IO_STATUS_BLOCK` is a plain Win32 POD struct with zero-initialized state.
+    let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
+    // SAFETY: `parent` is a live directory handle, `ustr` points into `wide` for the
+    // duration of the call, and `NtCreateFile` initializes `h` on success (`status == 0`).
+    let status = unsafe {
+        NtCreateFile(
+            &mut h,
+            SYNCHRONIZE | FILE_GENERIC_READ | READ_CONTROL,
+            &oa,
+            &mut iosb,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            null(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(map_nt_status("open", status));
+    }
+    // SAFETY: `NtCreateFile` returned `STATUS_SUCCESS` and transferred exclusive ownership of `h`.
+    let file = unsafe { File::from_raw_handle(h as _) };
+    let info = file_info_by_handle(&file, true)?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(FsRootError::Symlink);
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(FsRootError::NotDir);
+    }
+    Ok(file)
+}
+
+fn create_relative_dir_handle(
+    parent: &File,
+    leaf: &OsStr,
+) -> Result<File, (NTSTATUS, FsRootError)> {
+    let (user_buf, owner_buf) = current_token_sids().map_err(|e| (0, e))?;
+    // SAFETY: `user_buf` was populated by `GetTokenInformation(..., TokenUser, ...)` and is 8-byte aligned.
+    let user_sid = unsafe { (&*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+    // SAFETY: `owner_buf` was populated by `GetTokenInformation(..., TokenOwner, ...)` and is 8-byte aligned.
+    let default_owner_sid = unsafe { (&*(owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner };
+
+    let mut wide: Vec<u16> = leaf.encode_wide().collect();
+    let byte_len =
+        u16::try_from(wide.len().saturating_mul(2)).map_err(|_| (0, FsRootError::Path))?;
+    let ustr = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: wide.as_mut_ptr(),
+    };
+
+    // SAFETY: `user_sid` and `default_owner_sid` stay live in `user_buf`/`owner_buf`.
+    // `SetEntriesInAclW` allocates `dacl` via `LocalAlloc`, wrapped in `AclGuard` so it
+    // is freed after `NtCreateFile` returns. `sd` points to `dacl` only for the call.
+    let status_and_handle: Result<HANDLE, (NTSTATUS, FsRootError)> = unsafe {
+        let same_sid = EqualSid(user_sid, default_owner_sid) != 0;
+        let entries = [
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: GENERIC_ALL,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: null_mut(),
+                    MultipleTrusteeOperation: 0,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: default_owner_sid as *mut u16,
+                },
+            },
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: GENERIC_ALL,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: null_mut(),
+                    MultipleTrusteeOperation: 0,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: user_sid as *mut u16,
+                },
+            },
+        ];
+        let count: u32 = if same_sid { 1 } else { 2 };
+        let mut dacl: *mut ACL = null_mut();
+        let rc_acl = SetEntriesInAclW(count, entries.as_ptr(), null(), &mut dacl);
+        if rc_acl != ERROR_SUCCESS || dacl.is_null() {
+            return Err((
+                0,
+                FsRootError::Io("mkdir", io::Error::from_raw_os_error(rc_acl as i32)),
+            ));
+        }
+        let _acl_guard = AclGuard(dacl);
+
+        let mut sd: SECURITY_DESCRIPTOR = zeroed();
+        let sd_ptr = &mut sd as *mut SECURITY_DESCRIPTOR as PSECURITY_DESCRIPTOR;
+        if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
+            return Err((0, FsRootError::Io("mkdir", io::Error::last_os_error())));
+        }
+        if SetSecurityDescriptorDacl(sd_ptr, 1, dacl, 0) == 0 {
+            return Err((0, FsRootError::Io("mkdir", io::Error::last_os_error())));
+        }
+        if SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
+            return Err((0, FsRootError::Io("mkdir", io::Error::last_os_error())));
+        }
+
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle() as HANDLE,
+            ObjectName: &ustr,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: &sd,
+            SecurityQualityOfService: null(),
+        };
+        let mut h: HANDLE = null_mut();
+        let mut iosb: IO_STATUS_BLOCK = zeroed();
+        let status = NtCreateFile(
+            &mut h,
+            SYNCHRONIZE | FILE_GENERIC_READ | READ_CONTROL,
+            &oa,
+            &mut iosb,
+            null(),
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_OPEN_FOR_BACKUP_INTENT
+                | FILE_OPEN_REPARSE_POINT,
+            null(),
+            0,
+        );
+        if status != 0 {
+            return Err((status, map_nt_status("mkdir", status)));
+        }
+        Ok(h)
+    };
+    let raw_h = status_and_handle?;
+    // SAFETY: `NtCreateFile` returned `STATUS_SUCCESS` and transferred exclusive ownership of `raw_h`.
+    let file = unsafe { File::from_raw_handle(raw_h as _) };
+    let info = file_info_by_handle(&file, true).map_err(|e| (0, e))?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err((0, FsRootError::Symlink));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err((0, FsRootError::NotDir));
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_or_create_leaf(
+    _clean: &Path,
+    parent: &Path,
+    leaf: &OsStr,
+    _opts: Options,
+) -> Result<(WinRoot, Option<ParentSync>), FsRootError> {
+    // Open parent without FILE_SHARE_DELETE and without owner/DACL checks
+    // (legitimate Windows parents carry inherited ACEs).
+    let parent_file = OpenOptions::new()
+        .access_mode(SYNCHRONIZE | FILE_GENERIC_READ)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent)
+        .map_err(|e| match classify_root_stat_err(parent, e) {
+            FsRootError::Io(_, ioe) => FsRootError::Io("open", ioe),
+            other => other,
+        })?;
+    let pinfo = file_info_by_handle(&parent_file, true)?;
+    if (pinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(FsRootError::ParentSymlink);
+    }
+    if (pinfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(FsRootError::NotDir);
+    }
+
+    // Try opening an existing leaf relative to the held parent handle first.
+    let leaf_file = match open_relative_dir_handle(&parent_file, leaf) {
+        Ok(f) => f,
+        Err(e) if e.is_not_found() => {
+            // Verify parent volume is local NTFS/ReFS before creating anything.
+            verify_volume_fs_type(&parent_file)?;
+            match create_relative_dir_handle(&parent_file, leaf) {
+                Ok(f) => f,
+                Err((status, _)) if status == STATUS_OBJECT_NAME_COLLISION => {
+                    // Raced with another creator: open existing without mutating DACL.
+                    open_relative_dir_handle(&parent_file, leaf).map_err(|e| {
+                        if e.is_not_found() {
+                            FsRootError::LeafVanished
+                        } else {
+                            e
+                        }
+                    })?
+                }
+                Err((_, ce)) => return Err(ce),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+
+    verify_file_handle(&leaf_file, true)?;
+    verify_volume_fs_type(&leaf_file)?;
+    let info = file_info_by_handle(&leaf_file, true)?;
+    drop(parent_file);
+    Ok((
+        WinRoot {
+            handle: leaf_file,
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index_high: info.nFileIndexHigh,
+            file_index_low: info.nFileIndexLow,
+        },
+        None,
+    ))
 }
 
 /// Resolve `parts` relative to the open `root` handle, keeping every traversed
@@ -458,7 +737,7 @@ fn resolve_verified_path(
     _opts: Options,
 ) -> Result<(PathBuf, Vec<File>), FsRootError> {
     verify_file_handle(&root.handle, true)?;
-    let info = file_info_by_handle(&root.handle)?;
+    let info = file_info_by_handle(&root.handle, true)?;
     if info.dwVolumeSerialNumber != root.volume_serial
         || info.nFileIndexHigh != root.file_index_high
         || info.nFileIndexLow != root.file_index_low
@@ -588,7 +867,7 @@ pub(crate) fn open_lock_file(
             return Ok(f);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(FsRootError::Io("open", e)),
+        Err(e) => return Err(FsRootError::Io("lock", e)),
     }
     match OpenOptions::new()
         .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
@@ -607,11 +886,11 @@ pub(crate) fn open_lock_file(
             Ok(f)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let f = open_existing().map_err(|oe| FsRootError::Io("open", oe))?;
+            let f = open_existing().map_err(|oe| FsRootError::Io("lock", oe))?;
             verify_file_handle(&f, false)?;
             Ok(f)
         }
-        Err(e) => Err(FsRootError::Io("open", e)),
+        Err(e) => Err(FsRootError::Io("lock", e)),
     }
 }
 
@@ -732,6 +1011,39 @@ pub(crate) fn is_dir_empty_in_root(
         None => Ok(true),
         Some(Ok(_)) => Ok(false),
         Some(Err(e)) => Err(FsRootError::Io("read", e)),
+    }
+}
+
+pub(crate) fn scan_root_entries(
+    root: &WinRoot,
+    opts: Options,
+) -> Result<RootEntryScan, FsRootError> {
+    let map_read = |e: FsRootError| match e {
+        FsRootError::Io(_, ioe) => FsRootError::Io("read", ioe),
+        other => other,
+    };
+    let (p, _held) = resolve_verified_path(root, &[], opts).map_err(map_read)?;
+    let _dir = open_handle_no_reparse(&p, true).map_err(map_read)?;
+    let rd = fs::read_dir(&p).map_err(|e| FsRootError::Io("read", e))?;
+    let mut scan = RootEntryScan::default();
+    for entry in rd {
+        let entry = entry.map_err(|e| FsRootError::Io("read", e))?;
+        let fname = entry.file_name();
+        scan.observe_str(fname.to_str());
+    }
+    Ok(scan)
+}
+
+pub(crate) fn lstat_exists_in_root(
+    root: &WinRoot,
+    leaf: &str,
+    opts: Options,
+) -> Result<bool, FsRootError> {
+    let (p, _held) = resolve_verified_path(root, &[leaf], opts)?;
+    match fs::symlink_metadata(&p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(FsRootError::Io("stat", e)),
     }
 }
 

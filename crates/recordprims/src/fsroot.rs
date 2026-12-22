@@ -30,6 +30,8 @@ pub(crate) enum FsRootError {
     NotRegular,
     MultipleLink,
     Symlink,
+    ParentSymlink,
+    LeafVanished,
     Owner,
     Perm,
     FsType,
@@ -54,6 +56,8 @@ impl FsRootError {
             Self::NotRegular => refused("store entry is not a regular file"),
             Self::MultipleLink => refused("hardlinked file refused"),
             Self::Symlink => refused("symlink"),
+            Self::ParentSymlink => refused("parent is a symlink"),
+            Self::LeafVanished => refused("leaf vanished during open"),
             Self::Owner => refused("wrong owner"),
             Self::Perm => refused("group or other permissions"),
             Self::FsType => refused("filesystem type not allowed"),
@@ -73,6 +77,14 @@ impl FsRootError {
         self.into_store_error("open", false)
     }
 
+    /// Maps an [`Root::open_or_create`] failure: missing parent stays
+    /// determinate `Error::Io { op: "open", class: IoClass::NotFound }`, while
+    /// structural/permission/symlink/filesystem refusals map to
+    /// `Error::StoreInvalid`.
+    pub(crate) fn into_open_or_create_error(self) -> Error {
+        self.into_store_error("open", false)
+    }
+
     pub(crate) fn is_not_found(&self) -> bool {
         matches!(self, Self::Io(_, e) if e.kind() == io::ErrorKind::NotFound)
     }
@@ -85,11 +97,89 @@ impl FsRootError {
                 | Self::NotRegular
                 | Self::MultipleLink
                 | Self::Symlink
+                | Self::ParentSymlink
+                | Self::LeafVanished
                 | Self::Owner
                 | Self::Perm
                 | Self::FsType
                 | Self::Path
         )
+    }
+}
+
+/// Summary of root-directory entries classified using raw OS names (non-UTF-8
+/// names set `has_other` rather than failing the listing).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RootEntryScan {
+    pub(crate) has_store: bool,
+    pub(crate) has_lock: bool,
+    pub(crate) has_known_artifact: bool,
+    pub(crate) has_other: bool,
+}
+
+impl RootEntryScan {
+    #[allow(dead_code)]
+    pub(crate) fn observe_raw(&mut self, raw: &[u8]) {
+        match raw {
+            b"STORE" => self.has_store = true,
+            b"lock" => self.has_lock = true,
+            b"attempt.key" | b"diag.key" | b"profile.json" | b"streams" | b"bodies" => {
+                self.has_known_artifact = true;
+            }
+            _ => self.has_other = true,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_str(&mut self, name: Option<&str>) {
+        let Some(s) = name else {
+            self.has_other = true;
+            return;
+        };
+        #[cfg(windows)]
+        {
+            if s.eq_ignore_ascii_case("STORE") {
+                self.has_store = true;
+            } else if s.eq_ignore_ascii_case("lock") {
+                self.has_lock = true;
+            } else if s.eq_ignore_ascii_case("attempt.key")
+                || s.eq_ignore_ascii_case("diag.key")
+                || s.eq_ignore_ascii_case("profile.json")
+                || s.eq_ignore_ascii_case("streams")
+                || s.eq_ignore_ascii_case("bodies")
+            {
+                self.has_known_artifact = true;
+            } else {
+                self.has_other = true;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.observe_raw(s.as_bytes());
+        }
+    }
+}
+
+/// Confined handle to a verified store root directory returned by
+/// [`Root::open_or_create`], carrying an optional parent durability barrier.
+pub(crate) struct EnsuredRoot {
+    pub(crate) root: Root,
+    parent_sync: Option<imp::ParentSync>,
+}
+
+impl EnsuredRoot {
+    /// Flush the parent directory entry if it was not already synced during
+    /// creation.
+    pub(crate) fn sync_parent(&mut self) -> Result<(), FsRootError> {
+        if let Some(ps) = self.parent_sync.take() {
+            ps.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Release any retained parent directory handle and return the confined `Root`.
+    pub(crate) fn into_root(self) -> Root {
+        self.root
     }
 }
 
@@ -121,6 +211,39 @@ impl Root {
             other => other,
         })?;
         Ok(Self { inner })
+    }
+
+    /// Ensure the single leaf directory `dir` exists inside an existing
+    /// non-symlink parent directory (never creating ancestors and never
+    /// mutating permissions/DACLs of pre-existing entries), and open `dir` as
+    /// a verified confined `Root`.
+    pub(crate) fn open_or_create(dir: &Path, opts: Options) -> Result<EnsuredRoot, FsRootError> {
+        let clean = clean_root_target(dir)?;
+        if has_dot_dot_segment(&clean) {
+            return Err(FsRootError::Path);
+        }
+        let (parent, leaf) = split_parent_leaf(&clean)?;
+        let (inner, parent_sync) = imp::open_or_create_leaf(&clean, &parent, &leaf, opts)?;
+        Ok(EnsuredRoot {
+            root: Self { inner },
+            parent_sync,
+        })
+    }
+
+    /// Classify entries in the root directory using raw OS names so non-UTF-8
+    /// filenames set `has_other` rather than failing the listing.
+    pub(crate) fn scan_root_entries(&self, opts: Options) -> Result<RootEntryScan, FsRootError> {
+        imp::scan_root_entries(&self.inner, opts)
+    }
+
+    /// Check whether a single top-level entry exists inside the root without
+    /// following symlinks.
+    pub(crate) fn lstat_exists(&self, name: &str, opts: Options) -> Result<bool, FsRootError> {
+        let parts = clean_parts(name)?;
+        if parts.len() != 1 {
+            return Err(FsRootError::Path);
+        }
+        imp::lstat_exists_in_root(&self.inner, parts[0], opts)
     }
 
     /// Verify a relative entry (`want_dir == true` for directory, `false` for regular file)
@@ -307,7 +430,7 @@ fn clean_root_target(dir: &Path) -> Result<PathBuf, FsRootError> {
     }
 }
 
-fn classify_root_stat_err(clean: &Path, err: io::Error) -> FsRootError {
+pub(crate) fn classify_root_stat_err(clean: &Path, err: io::Error) -> FsRootError {
     if imp::is_symlink_loop(&err) {
         return FsRootError::Symlink;
     }
@@ -381,4 +504,147 @@ fn clean_parts(rel: &str) -> Result<Vec<&str>, FsRootError> {
         return Err(FsRootError::Path);
     }
     Ok(parts)
+}
+
+fn has_dot_dot_segment(clean: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        clean
+            .as_os_str()
+            .as_bytes()
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"..")
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+        wide.split(|&c| c == u16::from(b'/') || c == u16::from(b'\\'))
+            .any(|seg| seg == [u16::from(b'.'), u16::from(b'.')])
+    }
+}
+
+fn split_parent_leaf(clean: &Path) -> Result<(PathBuf, std::ffi::OsString), FsRootError> {
+    if clean.as_os_str().is_empty() {
+        return Err(FsRootError::Path);
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = clean.as_os_str().as_bytes();
+        if bytes.contains(&0) {
+            return Err(FsRootError::Path);
+        }
+        let floor = usize::from(bytes.first() == Some(&b'/'));
+        if bytes.len() <= floor {
+            return Err(FsRootError::Path);
+        }
+        let sep_idx = bytes[floor..]
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map(|i| floor + i);
+        let (parent_bytes, leaf_bytes) = match sep_idx {
+            None => {
+                if floor == 0 {
+                    (&b"."[..], bytes)
+                } else {
+                    (&bytes[..floor], &bytes[floor..])
+                }
+            }
+            Some(idx) => {
+                let mut pend = idx;
+                while pend > floor && bytes[pend - 1] == b'/' {
+                    pend -= 1;
+                }
+                (&bytes[..pend], &bytes[idx + 1..])
+            }
+        };
+        if leaf_bytes.is_empty()
+            || leaf_bytes == b"."
+            || leaf_bytes == b".."
+            || leaf_bytes.contains(&b'/')
+            || leaf_bytes.contains(&b'\\')
+            || leaf_bytes.contains(&b':')
+            || leaf_bytes.contains(&0)
+        {
+            return Err(FsRootError::Path);
+        }
+        let parent = clean_root_target(Path::new(OsStr::from_bytes(parent_bytes)))?;
+        Ok((parent, OsStr::from_bytes(leaf_bytes).to_os_string()))
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(FsRootError::Path);
+        }
+        let is_sep = |c: u16| c == u16::from(b'/') || c == u16::from(b'\\');
+        let floor = if wide.len() >= 2 && wide[1] == u16::from(b':') {
+            if wide.len() == 2 || !is_sep(wide[2]) {
+                // Refuse bare drive ("C:") and drive-relative ("C:store").
+                return Err(FsRootError::Path);
+            }
+            3usize
+        } else if wide.len() >= 2 && is_sep(wide[0]) && is_sep(wide[1]) {
+            // UNC prefix \\server\share\... — refuse bare \\server or \\server\share.
+            let mut i = 2;
+            while i < wide.len() && !is_sep(wide[i]) {
+                i += 1;
+            }
+            if i >= wide.len() {
+                return Err(FsRootError::Path);
+            }
+            i += 1;
+            while i < wide.len() && !is_sep(wide[i]) {
+                i += 1;
+            }
+            if i >= wide.len() {
+                return Err(FsRootError::Path);
+            }
+            i + 1
+        } else if wide.first().copied().is_some_and(is_sep) {
+            1usize
+        } else {
+            0usize
+        };
+        if wide.len() <= floor {
+            return Err(FsRootError::Path);
+        }
+        let sep_idx = wide[floor..]
+            .iter()
+            .rposition(|&c| is_sep(c))
+            .map(|i| floor + i);
+        let (parent_wide, leaf_wide) = match sep_idx {
+            None => {
+                if floor == 0 {
+                    (vec![u16::from(b'.')], wide.as_slice())
+                } else {
+                    (wide[..floor].to_vec(), &wide[floor..])
+                }
+            }
+            Some(idx) => {
+                let mut pend = idx;
+                while pend > floor && is_sep(wide[pend - 1]) {
+                    pend -= 1;
+                }
+                (wide[..pend].to_vec(), &wide[idx + 1..])
+            }
+        };
+        if leaf_wide.is_empty()
+            || leaf_wide == [u16::from(b'.')]
+            || leaf_wide == [u16::from(b'.'), u16::from(b'.')]
+            || leaf_wide
+                .iter()
+                .any(|&c| is_sep(c) || c == u16::from(b':') || c == 0)
+        {
+            return Err(FsRootError::Path);
+        }
+        let parent_os = OsString::from_wide(&parent_wide);
+        let parent = clean_root_target(Path::new(&parent_os))?;
+        Ok((parent, OsString::from_wide(leaf_wide)))
+    }
 }

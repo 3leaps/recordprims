@@ -376,13 +376,7 @@ func syncDir(r *Root, name string) error { return nil }
 // allowedWindowsFS is the Windows filesystem allowlist.
 var allowedWindowsFS = map[string]bool{"NTFS": true, "ReFS": true}
 
-// checkFSType admits local NTFS and ReFS volumes, read from the pinned root
-// handle. Network shares are refused even when the server reports NTFS.
-func checkFSType(r *Root, opts Options) error {
-	h, err := r.pin.handle()
-	if err != nil {
-		return err
-	}
+func checkVolumeHandle(h windows.Handle) error {
 	name := make([]uint16, windows.MAX_PATH+1)
 	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, nil, &name[0], uint32(len(name))); err != nil {
 		return err
@@ -398,6 +392,16 @@ func checkFSType(r *Root, opts Options) error {
 		return ErrFSType
 	}
 	return nil
+}
+
+// checkFSType admits local NTFS and ReFS volumes, read from the pinned root
+// handle. Network shares are refused even when the server reports NTFS.
+func checkFSType(r *Root, opts Options) error {
+	h, err := r.pin.handle()
+	if err != nil {
+		return err
+	}
+	return checkVolumeHandle(h)
 }
 
 func finalPath(h windows.Handle) (string, error) {
@@ -525,4 +529,269 @@ func openRootVerified(clean string, li fs.FileInfo) (*os.Root, rootPin, error) {
 		return nil, rootPin{}, ErrSymlink
 	}
 	return r, newRootPin(h), nil
+}
+
+func buildOwnerOnlyDirSD() (*windows.SECURITY_DESCRIPTOR, error) {
+	p, err := currentPrincipal()
+	if err != nil {
+		return nil, err
+	}
+	entries := []windows.EXPLICIT_ACCESS{{
+		AccessPermissions: windows.GENERIC_ALL,
+		AccessMode:        windows.SET_ACCESS,
+		Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+			TrusteeValue: windows.TrusteeValueFromSID(p.defaultOwner),
+		},
+	}}
+	if !p.user.Equals(p.defaultOwner) {
+		entries = append(entries, windows.EXPLICIT_ACCESS{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+				TrusteeValue: windows.TrusteeValueFromSID(p.user),
+			},
+		})
+	}
+	dacl, err := windows.ACLFromEntries(entries, nil)
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return nil, err
+	}
+	if err := sd.SetDACL(dacl, true, false); err != nil {
+		return nil, err
+	}
+	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
+		return nil, err
+	}
+	relSD, err := sd.ToSelfRelative()
+	runtime.KeepAlive(dacl)
+	runtime.KeepAlive(sd)
+	if err != nil {
+		return nil, err
+	}
+	return relSD, nil
+}
+
+func createRelativeDirHandle(parent windows.Handle, leaf string, sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
+	uname, err := windows.NewNTUnicodeString(leaf)
+	if err != nil {
+		return windows.InvalidHandle, ErrBadName
+	}
+	oa := &windows.OBJECT_ATTRIBUTES{
+		Length:             uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory:      parent,
+		ObjectName:         uname,
+		Attributes:         windows.OBJ_CASE_INSENSITIVE,
+		SecurityDescriptor: sd,
+	}
+	var h windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	ntErr := windows.NtCreateFile(
+		&h,
+		windows.SYNCHRONIZE|windows.FILE_GENERIC_READ|windows.READ_CONTROL,
+		oa,
+		&iosb,
+		nil,
+		windows.FILE_ATTRIBUTE_DIRECTORY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		windows.FILE_CREATE,
+		windows.FILE_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT,
+		0,
+		0,
+	)
+	runtime.KeepAlive(uname)
+	runtime.KeepAlive(oa)
+	runtime.KeepAlive(sd)
+	if ntErr != nil {
+		return windows.InvalidHandle, ntErr
+	}
+	ft, ferr := windows.GetFileType(h)
+	if ferr != nil {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, ferr
+	}
+	if ft != windows.FILE_TYPE_DISK {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, ErrSpecialFile
+	}
+	var info windows.ByHandleFileInformation
+	if gerr := windows.GetFileInformationByHandle(h, &info); gerr != nil {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, gerr
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, ErrSymlink
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, ErrSpecialFile
+	}
+	return h, nil
+}
+
+func openOrCreateLeaf(clean, parent, leaf string, opts Options) (*EnsuredRoot, error) {
+	parentp, err := windows.UTF16PtrFromString(parent)
+	if err != nil {
+		return nil, ErrBadName
+	}
+	// Open parent without FILE_SHARE_DELETE and without owner/DACL checks
+	// (legitimate Windows parents carry inherited ACEs).
+	parentH, err := windows.CreateFile(
+		parentp,
+		windows.SYNCHRONIZE|windows.FILE_GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		cerr := classifyRootStatErr(parent, err)
+		if errors.Is(cerr, fs.ErrNotExist) {
+			return nil, &OpError{Op: "open", Err: fs.ErrNotExist}
+		}
+		return nil, cerr
+	}
+	defer windows.CloseHandle(parentH)
+
+	ft, ferr := windows.GetFileType(parentH)
+	if ferr != nil {
+		return nil, &OpError{Op: "stat", Err: ferr}
+	}
+	if ft != windows.FILE_TYPE_DISK {
+		return nil, ErrSpecialFile
+	}
+	var pinfo windows.ByHandleFileInformation
+	if gerr := windows.GetFileInformationByHandle(parentH, &pinfo); gerr != nil {
+		return nil, &OpError{Op: "stat", Err: gerr}
+	}
+	if pinfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return nil, ErrParentSymlink
+	}
+	if pinfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return nil, ErrSpecialFile
+	}
+
+	// First try opening an existing leaf relative to the held parent handle.
+	leafH, err := openRelativeDirHandle(parentH, leaf)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		// Leaf does not exist: verify parent volume is local NTFS/ReFS before
+		// creating anything.
+		if err := checkVolumeHandle(parentH); err != nil {
+			return nil, err
+		}
+		sd, err := buildOwnerOnlyDirSD()
+		if err != nil {
+			return nil, &OpError{Op: "mkdir", Err: err}
+		}
+		leafH, err = createRelativeDirHandle(parentH, leaf, sd)
+		if err != nil {
+			var st windows.NTStatus
+			if errors.As(err, &st) && st == windows.STATUS_OBJECT_NAME_COLLISION {
+				// Raced with another creator: open existing without mutating DACL.
+				leafH, err = openRelativeDirHandle(parentH, leaf)
+				if err != nil {
+					if errors.Is(err, fs.ErrNotExist) {
+						return nil, ErrLeafVanished
+					}
+					return nil, err
+				}
+			} else {
+				mapped := mapNtOpenErr(err)
+				if errors.Is(mapped, ErrSymlink) || errors.Is(mapped, ErrSpecialFile) || errors.Is(mapped, ErrBadName) {
+					return nil, mapped
+				}
+				return nil, &OpError{Op: "mkdir", Err: mapped}
+			}
+		}
+	}
+
+	var infoA windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(leafH, &infoA); err != nil {
+		windows.CloseHandle(leafH)
+		return nil, &OpError{Op: "stat", Err: err}
+	}
+	if infoA.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		windows.CloseHandle(leafH)
+		return nil, ErrSymlink
+	}
+	if infoA.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		windows.CloseHandle(leafH)
+		return nil, ErrSpecialFile
+	}
+	if err := checkSecurity(leafH, opts); err != nil {
+		windows.CloseHandle(leafH)
+		return nil, err
+	}
+	if err := checkVolumeHandle(leafH); err != nil {
+		windows.CloseHandle(leafH)
+		return nil, err
+	}
+
+	// Hold both parentH and leafH (without FILE_SHARE_DELETE) through the
+	// os.OpenRoot identity bind.
+	r, err := os.OpenRoot(clean)
+	if err != nil {
+		windows.CloseHandle(leafH)
+		cerr := classifyRootStatErr(clean, err)
+		if errors.Is(cerr, fs.ErrNotExist) {
+			return nil, ErrLeafVanished
+		}
+		return nil, cerr
+	}
+	d, err := r.Open(".")
+	if err != nil {
+		r.Close()
+		windows.CloseHandle(leafH)
+		return nil, err
+	}
+	var infoB windows.ByHandleFileInformation
+	err = windows.GetFileInformationByHandle(windows.Handle(d.Fd()), &infoB)
+	d.Close()
+	if err != nil {
+		r.Close()
+		windows.CloseHandle(leafH)
+		return nil, err
+	}
+	if infoB.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		infoA.VolumeSerialNumber != infoB.VolumeSerialNumber ||
+		infoA.FileIndexHigh != infoB.FileIndexHigh ||
+		infoA.FileIndexLow != infoB.FileIndexLow {
+		r.Close()
+		windows.CloseHandle(leafH)
+		return nil, ErrSymlink
+	}
+
+	root := &Root{r: r, pin: newRootPin(leafH)}
+	fi, err := r.Stat(".")
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	if err := checkObject(fi, true, opts); err != nil {
+		root.Close()
+		return nil, err
+	}
+	if err := root.checkDirHandle(".", opts); err != nil {
+		root.Close()
+		return nil, err
+	}
+	if err := checkFSType(root, opts); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return &EnsuredRoot{Root: root}, nil
 }

@@ -9,6 +9,15 @@
 use std::fmt;
 use std::io;
 
+/// Stable [`Error::StoreInvalid`] detail reported when [`crate::open_or_init`]
+/// finds store initialization artifacts without a committed `STORE` file.
+pub const STORE_INVALID_INCOMPLETE_INIT: &str = "incomplete store initialization";
+
+/// Stable [`Error::StoreInvalid`] detail reported when [`crate::init`] or
+/// [`crate::open_or_init`] meets a non-empty directory that is neither an
+/// initialized store nor an interrupted initialization.
+pub const STORE_INVALID_DIR_NOT_EMPTY: &str = "directory is not empty";
+
 /// Closed identifier for each published error class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -338,6 +347,31 @@ impl Error {
             Self::WithCleanupIo { primary, .. } => primary.body_incomplete_state(),
             _ => None,
         }
+    }
+
+    /// Returns the detail string if this error is (or wraps)
+    /// [`Error::StoreInvalid`] or [`Error::StoreInvalidAfterProgress`].
+    pub fn store_invalid_reason(&self) -> Option<&str> {
+        match self {
+            Self::StoreInvalid(detail) | Self::StoreInvalidAfterProgress(detail) => {
+                Some(detail.as_str())
+            }
+            Self::WithCleanupIo { primary, .. } => primary.store_invalid_reason(),
+            _ => None,
+        }
+    }
+
+    /// Reports whether this error is the determinate interrupted-initialization
+    /// refusal (`STORE` absent with store artifacts present).
+    pub fn is_incomplete_init(&self) -> bool {
+        self.store_invalid_reason() == Some(STORE_INVALID_INCOMPLETE_INIT)
+    }
+
+    /// Reports whether this error is the determinate foreign non-empty
+    /// directory refusal (`STORE` absent with non-store entries or non-empty
+    /// `lock` file present).
+    pub fn is_directory_not_empty(&self) -> bool {
+        self.store_invalid_reason() == Some(STORE_INVALID_DIR_NOT_EMPTY)
     }
 }
 

@@ -2895,6 +2895,8 @@ impl StoreInner {
             let archive_path = Path::new(&req.archive_dir);
             let map_arch_open_err = |e: FsRootError| match e {
                 FsRootError::Symlink
+                | FsRootError::ParentSymlink
+                | FsRootError::LeafVanished
                 | FsRootError::NotRegular
                 | FsRootError::NotDir
                 | FsRootError::MultipleLink
