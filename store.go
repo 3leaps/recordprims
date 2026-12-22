@@ -9,11 +9,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -121,6 +121,39 @@ type OpenOptions struct {
 	fs fsroot.Options
 }
 
+// OpenOrInitOptions configure OpenOrInit.
+type OpenOrInitOptions struct {
+	// LockTimeout bounds how long OpenOrInit (during initialization/open) and
+	// subsequent store mutations wait for the store lock held by another
+	// process. Zero fails fast with ErrLocked.
+	LockTimeout time.Duration
+	// Clock stamps created_at (when initializing) and acceptance times; nil
+	// uses the system clock.
+	Clock Clock
+	// PendingBodyTTL bounds an unconsumed body publication lease. Zero selects
+	// DefaultPendingBodyTTL (one hour).
+	PendingBodyTTL time.Duration
+	// FS configures local filesystem admission checks on the store root.
+	FS FSOptions
+
+	// IdempotencyWindow configures the key window when initializing a new
+	// store (zero selects DefaultIdempotencyWindow). When opening an existing
+	// store, zero accepts the store's persisted window, while any non-zero
+	// value is an assertion against the existing store (fixed at creation): if
+	// its millisecond duration differs, OpenOrInit refuses determinately with
+	// ErrStoreInvalid. Leave zero unless you intend to assert.
+	IdempotencyWindow time.Duration
+	// BodyRemovalStream names the designated body-removal stream when
+	// initializing a new store (empty selects DefaultBodyRemovalStream). When
+	// opening an existing store, empty accepts the store's persisted stream,
+	// while any non-empty value is an assertion against the existing store
+	// (fixed at creation): if it differs, OpenOrInit refuses determinately
+	// with ErrStoreInvalid. Leave empty unless you intend to assert.
+	BodyRemovalStream string
+
+	fs fsroot.Options
+}
+
 // Profile is the durable-record/v1 stratum profile persisted in profile.json.
 type Profile struct {
 	Capabilities []string       `json:"capabilities"`
@@ -186,16 +219,17 @@ const (
 
 // Store is an open record store.
 type Store struct {
-	root        *fsroot.Root
-	dir         string
-	meta        storeMeta
-	profile     Profile
-	profileNode *wire.Node
-	opts        OpenOptions
-	fso         fsroot.Options
-	appender    *jfile.Appender
-	lockMode    storeLockMode
-	noIndexSync bool
+	root              *fsroot.Root
+	dir               string
+	meta              storeMeta
+	profile           Profile
+	profileNode       *wire.Node
+	opts              OpenOptions
+	fso               fsroot.Options
+	appender          *jfile.Appender
+	lockMode          storeLockMode
+	noIndexSync       bool
+	initializedByOpen bool
 
 	attemptKey []byte
 	diagKey    []byte
@@ -302,14 +336,17 @@ func Init(dir string, opts InitOptions) error {
 	}
 	defer root.Close()
 
-	empty, err := isEmptyDir(dir)
+	empty, err := root.IsDirEmpty(".", fso)
 	if err != nil {
 		return ioErr("init", err, false)
 	}
 	if !empty {
-		return fmt.Errorf("%w: directory is not empty", ErrStoreInvalid)
+		return ErrDirectoryNotEmpty
 	}
+	return initLocked(root, fso, windowMS, bodyStream, clock, true)
+}
 
+func initLocked(root *fsroot.Root, fso fsroot.Options, windowMS int64, bodyStream string, clock Clock, createLock bool) error {
 	id := make([]byte, 16)
 	if _, err := io.ReadFull(rand.Reader, id); err != nil {
 		return fmt.Errorf("recordprims: entropy unavailable: %w", err)
@@ -349,10 +386,18 @@ func Init(dir string, opts InitOptions) error {
 		return err
 	}
 
-	// Pre-create the advisory lock file before STORE commits so stores initialized
-	// on 0.1.3+ always carry a regular lock file even before their first mutation.
-	if err := writeFileDurable(root, fileLock, nil); err != nil {
-		return err
+	if createLock {
+		// Pre-create the advisory lock file before STORE commits so stores initialized
+		// on 0.1.3+ always carry a regular lock file even before their first mutation.
+		if err := writeFileDurable(root, fileLock, nil); err != nil {
+			return err
+		}
+	} else {
+		// OpenOrInit already holds the exclusive lock on the lock file; ensure
+		// the root directory entry for lock is durable before STORE commits.
+		if err := root.SyncDir("."); err != nil {
+			return ioErr("fsync_dir", err, true)
+		}
 	}
 
 	meta := storeMeta{
@@ -456,6 +501,256 @@ func Open(dir string, opts OpenOptions) (*Store, error) {
 // ErrStoreInvalid.
 func OpenExisting(dir string, opts OpenOptions) (*Store, error) {
 	return openStoreAt(dir, opts, true)
+}
+
+// OpenOrInit opens an existing store at dir or initializes a new one there
+// atomically under the store's exclusive advisory lock.
+//
+// Creating the parent directory is the caller's job: OpenOrInit creates at
+// most the single final directory component inside an existing, non-symlink
+// parent with owner-only permissions (0700 on Unix; a protected owner-only
+// DACL on Windows), and never creates ancestor directories or mutates
+// permissions on a pre-existing entry. If the parent directory does not exist,
+// OpenOrInit returns a determinate *IOError with Op "open" and Class
+// "not_found" (within OpenOrInit, not_found means only a missing parent).
+//
+// Callers that require pre-existing history should use OpenExisting. After
+// OpenOrInit returns, Store.InitializedByOpen reports whether this call
+// initialized a new store or opened an existing one.
+//
+// If STORE is absent and initialization artifacts remain (for example after a
+// crash during first initialization), OpenOrInit refuses determinately with
+// ErrIncompleteInit (wrapping ErrStoreInvalid) without repairing: STORE is
+// written last so nothing was accepted, and an operator must inspect and
+// remove the directory before the next start. A foreign non-empty directory
+// (including a directory containing a non-empty file named lock) refuses with
+// ErrDirectoryNotEmpty (wrapping ErrStoreInvalid) without creating lock. A
+// directory containing only an empty 0-byte lock file (for example after a
+// crash right after lock creation before attempt.key, or a foreign empty file
+// named lock) is initialized.
+func OpenOrInit(dir string, opts OpenOrInitOptions) (*Store, error) {
+	// Phase 0: validate explicit options before touching the filesystem.
+	var (
+		hasExplicitWindow     bool
+		explicitWindowMS      int64
+		hasExplicitBodyStream bool
+		explicitBodyStream    string
+	)
+	if opts.IdempotencyWindow < 0 {
+		return nil, fmt.Errorf("%w: idempotency window must be positive", ErrSchema)
+	}
+	if opts.IdempotencyWindow > 0 {
+		ms := opts.IdempotencyWindow.Milliseconds()
+		if ms < 1 || ms > maxSafeInteger {
+			return nil, fmt.Errorf("%w: idempotency window out of domain", ErrSchema)
+		}
+		hasExplicitWindow = true
+		explicitWindowMS = ms
+	}
+	if opts.BodyRemovalStream != "" {
+		if !reStream.MatchString(opts.BodyRemovalStream) {
+			return nil, fmt.Errorf("%w: invalid body_removal_stream", ErrSchema)
+		}
+		hasExplicitBodyStream = true
+		explicitBodyStream = opts.BodyRemovalStream
+	}
+	clock := opts.Clock
+	if clock == nil {
+		clock = systemClock{}
+	}
+	pendingTTL := opts.PendingBodyTTL
+	if pendingTTL == 0 {
+		pendingTTL = DefaultPendingBodyTTL
+	}
+	fso := resolveFSOptions(opts.FS, opts.fs)
+
+	// Phases 1 & 2: lexical split, refuse any "..", parent-confined single-leaf ensure.
+	ensured, err := fsroot.OpenOrCreate(dir, fso)
+	if err != nil {
+		return nil, mapOpenOrCreateErr(err)
+	}
+	defer ensured.CloseParent()
+	root := ensured.Root
+	closeRoot := true
+	defer func() {
+		if closeRoot {
+			root.Close()
+		}
+	}()
+
+	// Phase 3a: pre-lock foreign-directory guard (hint only when lock is absent).
+	scan, err := scanRootDir(root, fso)
+	if err != nil {
+		return nil, ioErr("read", err, false)
+	}
+	if !scan.hasLock && !scan.hasStore && (scan.hasKnownArtifact || scan.hasOther) {
+		// Recheck lock directly through the held root before refusing; if a
+		// racing initializer just created lock, join LOCK_EX serialization.
+		_, lerr := root.Lstat(fileLock)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			if scan.hasKnownArtifact {
+				return nil, ErrIncompleteInit
+			}
+			return nil, ErrDirectoryNotEmpty
+		}
+		if lerr != nil && refusalReason(lerr) == "" {
+			return nil, ioErr("stat", lerr, false)
+		}
+	}
+
+	// Phase 3b: acquire exclusive store lock before deciding init vs open.
+	lf, rel, err := acquireRootLockExclusive(root, fso, opts.LockTimeout)
+	if err != nil {
+		return nil, err
+	}
+	released := false
+	releaseLock := func() {
+		if !released {
+			released = true
+			_ = rel()
+		}
+	}
+	defer releaseLock()
+
+	lfi, err := lf.Stat()
+	if err != nil {
+		return nil, ioErr("stat", err, false)
+	}
+	lockSize := lfi.Size()
+
+	// Fresh rescan under LOCK_EX.
+	scan, err = scanRootDir(root, fso)
+	if err != nil {
+		return nil, ioErr("read", err, false)
+	}
+
+	openOpts := OpenOptions{
+		LockTimeout:    opts.LockTimeout,
+		Clock:          clock,
+		PendingBodyTTL: pendingTTL,
+		FS:             opts.FS,
+		fs:             opts.fs,
+	}
+
+	// Case 1: existing store (STORE present).
+	if scan.hasStore {
+		s := &Store{
+			root:              root,
+			dir:               dir,
+			opts:              openOpts,
+			fso:               fso,
+			appender:          jfile.New(root, fso),
+			initializedByOpen: false,
+		}
+		if err := s.load(); err != nil {
+			return nil, err
+		}
+		if hasExplicitWindow && explicitWindowMS != s.meta.IdempotencyWindowMS {
+			return nil, fmt.Errorf("%w: idempotency window mismatch", ErrStoreInvalid)
+		}
+		if hasExplicitBodyStream && explicitBodyStream != s.profile.Runtime.BodyRemovalStream {
+			return nil, fmt.Errorf("%w: body_removal_stream mismatch", ErrStoreInvalid)
+		}
+		releaseLock()
+		closeRoot = false
+		return s, nil
+	}
+
+	// Case 2: uninitialized directory containing only the 0-byte lock file.
+	if !scan.hasKnownArtifact && !scan.hasOther && scan.hasLock && lockSize == 0 {
+		// Ensure parent directory durability barrier before initializing.
+		if err := ensured.SyncParent(); err != nil {
+			return nil, mapOpenOrCreateErr(err)
+		}
+		initWindowMS := DefaultIdempotencyWindow.Milliseconds()
+		if hasExplicitWindow {
+			initWindowMS = explicitWindowMS
+		}
+		initBodyStream := DefaultBodyRemovalStream
+		if hasExplicitBodyStream {
+			initBodyStream = explicitBodyStream
+		}
+		if err := initLocked(root, fso, initWindowMS, initBodyStream, clock, false); err != nil {
+			return nil, err
+		}
+		s := &Store{
+			root:              root,
+			dir:               dir,
+			opts:              openOpts,
+			fso:               fso,
+			appender:          jfile.New(root, fso),
+			initializedByOpen: true,
+		}
+		if err := s.load(); err != nil {
+			return nil, err
+		}
+		releaseLock()
+		closeRoot = false
+		return s, nil
+	}
+
+	// Case 3a / 3b: STORE absent with leftover artifacts or foreign entries.
+	if scan.hasKnownArtifact {
+		return nil, ErrIncompleteInit
+	}
+	return nil, ErrDirectoryNotEmpty
+}
+
+type rootDirScan struct {
+	hasStore         bool
+	hasLock          bool
+	hasKnownArtifact bool
+	hasOther         bool
+}
+
+func scanRootDir(root *fsroot.Root, fso fsroot.Options) (rootDirScan, error) {
+	names, err := root.ReadDirNames(".", fso)
+	if err != nil {
+		return rootDirScan{}, err
+	}
+	var sc rootDirScan
+	for _, name := range names {
+		key := name
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(name)
+			switch key {
+			case "store":
+				sc.hasStore = true
+			case "lock":
+				sc.hasLock = true
+			case "attempt.key", "diag.key", "profile.json", "streams", "bodies":
+				sc.hasKnownArtifact = true
+			default:
+				sc.hasOther = true
+			}
+			continue
+		}
+		switch key {
+		case fileStore:
+			sc.hasStore = true
+		case fileLock:
+			sc.hasLock = true
+		case fileAttemptKey, fileDiagKey, fileProfile, dirStreams, dirBodies:
+			sc.hasKnownArtifact = true
+		default:
+			sc.hasOther = true
+		}
+	}
+	return sc, nil
+}
+
+func mapOpenOrCreateErr(err error) error {
+	if errors.Is(err, fsroot.ErrSpecialFile) {
+		return fmt.Errorf("%w: not a directory", ErrStoreInvalid)
+	}
+	if r := refusalReason(err); r != "" {
+		return &refusedError{reason: r, indeterminate: false}
+	}
+	var opErr *fsroot.OpError
+	if errors.As(err, &opErr) {
+		return ioErr(opErr.Op, opErr.Err, false)
+	}
+	return ioErr("open", err, false)
 }
 
 func openStoreAt(dir string, opts OpenOptions, requireExisting bool) (*Store, error) {
@@ -584,6 +879,11 @@ func (s *Store) isClosed() bool {
 
 // StoreID returns the store's random identifier.
 func (s *Store) StoreID() string { return s.meta.StoreID }
+
+// InitializedByOpen reports whether the OpenOrInit call that returned this
+// handle initialized a new store (true) or opened an existing one (false).
+// Handles returned by Open and OpenExisting always report false.
+func (s *Store) InitializedByOpen() bool { return s.initializedByOpen }
 
 // Profile returns a deep copy of the store's declared stratum profile.
 func (s *Store) Profile() Profile {
@@ -722,19 +1022,6 @@ func readFileVerified(root *fsroot.Root, name string, fso fsroot.Options, max in
 	return b, nil
 }
 
-func isEmptyDir(dir string) (bool, error) {
-	f, err := os.Open(dir)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	_, err = f.Readdirnames(1)
-	if errors.Is(err, io.EOF) {
-		return true, nil
-	}
-	return false, err
-}
-
 // mapOpenErr maps root verification failures to ErrStoreInvalid, keeping the
 // reason as a class without the path.
 func mapOpenErr(err error) error {
@@ -763,6 +1050,10 @@ func (e *refusedError) Unwrap() error { return ErrStoreInvalid }
 // is not a refusal.
 func refusalReason(err error) string {
 	switch {
+	case errors.Is(err, fsroot.ErrParentSymlink):
+		return "parent is a symlink"
+	case errors.Is(err, fsroot.ErrLeafVanished):
+		return "leaf vanished during open"
 	case errors.Is(err, fsroot.ErrSymlink):
 		return "symlink"
 	case errors.Is(err, fsroot.ErrSpecialFile):

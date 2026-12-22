@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::body::DEFAULT_PENDING_BODY_TTL;
 use crate::canon;
-use crate::error::Error;
+use crate::error::{Error, STORE_INVALID_DIR_NOT_EMPTY, STORE_INVALID_INCOMPLETE_INIT};
 use crate::fsroot::{self, FsRootError, Root};
 use crate::instant::{format_instant, Clock, SystemClock};
 use crate::jfile::{Appender, JFileError};
@@ -146,6 +146,33 @@ pub struct OpenOptions {
     pub fs: fsroot::Options,
 }
 
+/// Options for [`open_or_init`].
+#[derive(Clone, Default)]
+pub struct OpenOrInitOptions {
+    /// Maximum time to wait for the store lock (`Duration::ZERO` tries once).
+    pub lock_timeout: Duration,
+    /// Optional clock override (`None` uses [`SystemClock`]).
+    pub clock: Option<Arc<dyn Clock>>,
+    /// Unconsumed body publication lease TTL (`Duration::ZERO` selects [`DEFAULT_PENDING_BODY_TTL`]).
+    pub pending_body_ttl: Duration,
+    /// Filesystem allowlist options.
+    pub fs: fsroot::Options,
+    /// Optional idempotency window (`None` or `Some(Duration::ZERO)` uses
+    /// [`DEFAULT_IDEMPOTENCY_WINDOW`] when initializing and accepts the
+    /// existing store's persisted window when opening). Any positive duration
+    /// is an assertion against an existing store (fixed at creation): if its
+    /// millisecond value differs, [`open_or_init`] refuses determinately with
+    /// [`Error::StoreInvalid`]. Leave unset unless you intend to assert.
+    pub idempotency_window: Option<Duration>,
+    /// Optional designated body-removal stream name (empty selects
+    /// [`DEFAULT_BODY_REMOVAL_STREAM`] when initializing and accepts the
+    /// existing store's persisted stream when opening). Any non-empty value is
+    /// an assertion against an existing store (fixed at creation): if it
+    /// differs, [`open_or_init`] refuses determinately with
+    /// [`Error::StoreInvalid`]. Leave empty unless you intend to assert.
+    pub body_removal_stream: String,
+}
+
 /// Coordinates of one record revision in a stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Pin {
@@ -199,6 +226,7 @@ pub(crate) struct StoreInner {
     pub(crate) appender: Appender,
     pub(crate) lock_mode: StoreLockMode,
     pub(crate) no_index_sync: bool,
+    pub(crate) initialized_by_open: bool,
     pub(crate) meta: StoreMeta,
     pub(crate) profile: Profile,
     pub(crate) profile_node: Node,
@@ -245,6 +273,13 @@ impl Store {
     /// Store's unique 128-bit identifier (32 lowercase hex characters).
     pub fn store_id(&self) -> &str {
         &self.inner.meta.store_id
+    }
+
+    /// Reports whether the [`open_or_init`] call that returned this handle
+    /// initialized a new store (`true`) or opened an existing one (`false`).
+    /// Handles returned by [`open`] and [`open_existing`] always report `false`.
+    pub fn initialized_by_open(&self) -> bool {
+        self.inner.initialized_by_open
     }
 
     /// Store's configured idempotency window.
@@ -390,9 +425,19 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
         .is_dir_empty(".", opts.fs)
         .map_err(|e| e.into_store_error("init", false))?
     {
-        return Err(Error::store_invalid("directory is not empty"));
+        return Err(Error::store_invalid(STORE_INVALID_DIR_NOT_EMPTY));
     }
+    init_locked(&root, opts.fs, window_ms, body_stream, clock.as_ref(), true)
+}
 
+fn init_locked(
+    root: &Root,
+    fso: fsroot::Options,
+    window_ms: i64,
+    body_stream: &str,
+    clock: &dyn Clock,
+    create_lock: bool,
+) -> Result<(), Error> {
     let mut id_bytes = [0u8; STORE_ID_BYTES];
     fill_random(&mut id_bytes)?;
     let created_at = format_instant(clock.now());
@@ -400,11 +445,11 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
     for name in [FILE_ATTEMPT_KEY, FILE_DIAG_KEY] {
         let mut k = [0u8; KEY_LEN];
         fill_random(&mut k)?;
-        write_file_durable(&root, name, &k, opts.fs)?;
+        write_file_durable(root, name, &k, fso)?;
     }
 
     for d in [DIR_STREAMS, DIR_BODIES] {
-        root.mkdir(d, opts.fs)
+        root.mkdir(d, fso)
             .map_err(|e| e.into_store_error("mkdir", true))?;
     }
 
@@ -413,12 +458,12 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
     let prof_bytes = wire::encode(&prof_node);
     let prof_digest =
         canon::digest(&prof_bytes).map_err(|_| Error::store_invalid("digest profile"))?;
-    write_file_durable(&root, FILE_PROFILE, &prof_bytes, opts.fs)?;
+    write_file_durable(root, FILE_PROFILE, &prof_bytes, fso)?;
 
-    let appender = Appender::new(opts.fs);
+    let appender = Appender::new(fso);
     create_stream_journal(
-        &root,
-        opts.fs,
+        root,
+        fso,
         &appender,
         body_stream,
         "single_revision",
@@ -428,9 +473,16 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
         true,
     )?;
 
-    // Pre-create the advisory lock file before STORE commits so stores initialized
-    // on 0.1.3+ always carry a regular lock file even before their first mutation.
-    write_file_durable(&root, FILE_LOCK, b"", opts.fs)?;
+    if create_lock {
+        // Pre-create the advisory lock file before STORE commits so stores initialized
+        // on 0.1.3+ always carry a regular lock file even before their first mutation.
+        write_file_durable(root, FILE_LOCK, b"", fso)?;
+    } else {
+        // open_or_init already holds the exclusive lock on the lock file;
+        // ensure the root directory entry for lock is durable before STORE commits.
+        root.sync_dir(".", fso)
+            .map_err(|e| e.into_store_error("fsync_dir", true))?;
+    }
 
     let meta_node = Node::object(vec![
         Member {
@@ -459,7 +511,7 @@ pub fn init(dir: impl AsRef<Path>, opts: InitOptions) -> Result<(), Error> {
         },
     ]);
     let meta_bytes = wire::encode(&meta_node);
-    write_file_durable(&root, FILE_STORE, &meta_bytes, opts.fs)?;
+    write_file_durable(root, FILE_STORE, &meta_bytes, fso)?;
     Ok(())
 }
 
@@ -483,6 +535,189 @@ pub fn open_existing(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Store, 
     open_store(dir.as_ref(), opts, true)
 }
 
+/// Open an existing `recordprims-fs/v2` store in `dir` or initialize a new one
+/// there atomically under the store's exclusive advisory lock.
+///
+/// Creating the parent directory is the caller's job: `open_or_init` creates at
+/// most the single final directory component inside an existing, non-symlink
+/// parent with owner-only permissions (`0o700` on Unix; a protected owner-only
+/// DACL on Windows), and never creates ancestor directories or mutates
+/// permissions on a pre-existing entry. If the parent directory does not exist,
+/// `open_or_init` returns a determinate [`Error::Io`] with `op: "open"` and
+/// `class: IoClass::NotFound` (within `open_or_init`, `not_found` means only a
+/// missing parent).
+///
+/// Callers that require pre-existing history should use [`open_existing`].
+/// After `open_or_init` returns, [`Store::initialized_by_open`] reports whether
+/// this call initialized a new store or opened an existing one.
+///
+/// If `STORE` is absent and initialization artifacts remain (for example after
+/// a crash during first initialization), `open_or_init` refuses determinately
+/// with [`Error::StoreInvalid`] carrying [`STORE_INVALID_INCOMPLETE_INIT`]
+/// ([`Error::is_incomplete_init`]) without repairing: `STORE` is written last
+/// so nothing was accepted, and an operator must inspect and remove the
+/// directory before the next start. A foreign non-empty directory (including a
+/// directory containing a non-empty file named `lock`) refuses with
+/// [`Error::StoreInvalid`] carrying [`STORE_INVALID_DIR_NOT_EMPTY`]
+/// ([`Error::is_directory_not_empty`]) without creating `lock`. A directory
+/// containing only an empty 0-byte `lock` file (for example after a crash right
+/// after `lock` creation before `attempt.key`, or a foreign empty file named
+/// `lock`) is initialized.
+pub fn open_or_init(dir: impl AsRef<Path>, opts: OpenOrInitOptions) -> Result<Store, Error> {
+    // Phase 0: validate explicit options before touching the filesystem.
+    let explicit_window_ms: Option<i64> = match opts.idempotency_window {
+        Some(d) if !d.is_zero() => {
+            let ms = i64::try_from(d.as_millis())
+                .ok()
+                .filter(|&ms| (1..=MAX_SAFE_INTEGER).contains(&ms))
+                .ok_or_else(|| Error::schema("idempotency window out of domain"))?;
+            Some(ms)
+        }
+        _ => None,
+    };
+    let explicit_body_stream: Option<&str> = if opts.body_removal_stream.is_empty() {
+        None
+    } else {
+        if !valid_stream_id(&opts.body_removal_stream) {
+            return Err(Error::schema("invalid body_removal_stream"));
+        }
+        Some(opts.body_removal_stream.as_str())
+    };
+    let fso = opts.fs;
+    let clock: Arc<dyn Clock> = opts.clock.unwrap_or_else(|| Arc::new(SystemClock));
+    let pending_body_ttl = if opts.pending_body_ttl.is_zero() {
+        DEFAULT_PENDING_BODY_TTL
+    } else {
+        opts.pending_body_ttl
+    };
+
+    // Phases 1 & 2: lexical split, refuse any "..", parent-confined single-leaf ensure.
+    let mut ensured =
+        Root::open_or_create(dir.as_ref(), fso).map_err(FsRootError::into_open_or_create_error)?;
+
+    // Phase 3a: pre-lock foreign-directory guard (hint only when lock is absent).
+    let scan = ensured
+        .root
+        .scan_root_entries(fso)
+        .map_err(|e| e.into_store_error("read", false))?;
+    if !scan.has_lock && !scan.has_store && (scan.has_known_artifact || scan.has_other) {
+        // Recheck lock directly through the held root before refusing; if a
+        // racing initializer just created lock, join LOCK_EX serialization.
+        let lock_exists = ensured
+            .root
+            .lstat_exists(FILE_LOCK, fso)
+            .map_err(|e| e.into_store_error("stat", false))?;
+        if !lock_exists {
+            if scan.has_known_artifact {
+                return Err(Error::store_invalid(STORE_INVALID_INCOMPLETE_INIT));
+            }
+            return Err(Error::store_invalid(STORE_INVALID_DIR_NOT_EMPTY));
+        }
+    }
+
+    // Phase 3b: acquire exclusive store lock before deciding init vs open.
+    let lf = ensured
+        .root
+        .open_lock_file(FILE_LOCK, fso)
+        .map_err(|e| e.into_store_error("lock", false))?;
+    let guard = FileLock::acquire(&lf, opts.lock_timeout).map_err(|e| match e {
+        None => Error::Locked,
+        Some(ioe) => Error::io("lock", &ioe, false),
+    })?;
+
+    let lock_size = lf
+        .metadata()
+        .map_err(|e| Error::io("stat", &e, false))?
+        .len();
+
+    // Fresh rescan under LOCK_EX.
+    let scan = ensured
+        .root
+        .scan_root_entries(fso)
+        .map_err(|e| e.into_store_error("read", false))?;
+
+    let outcome: Result<(LoadedStoreMeta, bool), Error> = if scan.has_store {
+        // Case 1: existing store (STORE present).
+        let loaded = load_store_metadata(&ensured.root, fso)?;
+        if let Some(ms) = explicit_window_ms {
+            if ms != loaded.meta.idempotency_window_ms {
+                Err(Error::store_invalid("idempotency window mismatch"))
+            } else if let Some(bs) = explicit_body_stream {
+                if bs != loaded.profile.runtime.body_removal_stream {
+                    Err(Error::store_invalid("body_removal_stream mismatch"))
+                } else {
+                    Ok((loaded, false))
+                }
+            } else {
+                Ok((loaded, false))
+            }
+        } else if let Some(bs) = explicit_body_stream {
+            if bs != loaded.profile.runtime.body_removal_stream {
+                Err(Error::store_invalid("body_removal_stream mismatch"))
+            } else {
+                Ok((loaded, false))
+            }
+        } else {
+            Ok((loaded, false))
+        }
+    } else if !scan.has_known_artifact && !scan.has_other && scan.has_lock && lock_size == 0 {
+        // Case 2: uninitialized directory containing only the 0-byte lock file.
+        ensured
+            .sync_parent()
+            .map_err(FsRootError::into_open_or_create_error)?;
+        let init_window_ms =
+            explicit_window_ms.unwrap_or(DEFAULT_IDEMPOTENCY_WINDOW.as_millis() as i64);
+        let init_body_stream = explicit_body_stream.unwrap_or(DEFAULT_BODY_REMOVAL_STREAM);
+        init_locked(
+            &ensured.root,
+            fso,
+            init_window_ms,
+            init_body_stream,
+            clock.as_ref(),
+            false,
+        )?;
+        let loaded = load_store_metadata(&ensured.root, fso)?;
+        Ok((loaded, true))
+    } else if scan.has_known_artifact {
+        // Case 3a: interrupted initialization leftovers without STORE.
+        Err(Error::store_invalid(STORE_INVALID_INCOMPLETE_INIT))
+    } else {
+        // Case 3b: foreign non-empty directory (or non-empty lock file without STORE).
+        Err(Error::store_invalid(STORE_INVALID_DIR_NOT_EMPTY))
+    };
+
+    let _ = guard.release();
+    drop(lf);
+
+    let (loaded, initialized_by_open) = outcome?;
+    let root = ensured.into_root();
+    Ok(Store {
+        inner: Arc::new(StoreInner {
+            root,
+            fso,
+            appender: Appender::new(fso),
+            lock_mode: StoreLockMode::Exclusive,
+            no_index_sync: false,
+            initialized_by_open,
+            meta: loaded.meta,
+            profile: loaded.profile,
+            profile_node: loaded.profile_node,
+            attempt_key: loaded.attempt_key,
+            diag_key: loaded.diag_key,
+            lock_timeout: opts.lock_timeout,
+            pending_body_ttl,
+            max_body_length: AtomicI64::new(MAX_SAFE_INTEGER),
+            clock,
+            mu: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            body_dirs_ready: AtomicBool::new(false),
+            release_thread: Mutex::new(None),
+            #[cfg(test)]
+            hook: Mutex::new(None),
+        }),
+    })
+}
+
 fn open_store(dir: &Path, opts: OpenOptions, require_existing: bool) -> Result<Store, Error> {
     let fso = opts.fs;
     let clock: Arc<dyn Clock> = opts.clock.unwrap_or_else(|| Arc::new(SystemClock));
@@ -504,14 +739,7 @@ fn open_store(dir: &Path, opts: OpenOptions, require_existing: bool) -> Result<S
     {
         return Err(Error::StoreNotFound);
     }
-    let meta = read_and_verify_meta(&root, fso)?;
-    let (prof, prof_node) = read_and_verify_profile(&root, fso, &meta)?;
-    let ak = read_key(&root, FILE_ATTEMPT_KEY, fso)?;
-    let dk = read_key(&root, FILE_DIAG_KEY, fso)?;
-    let mut attempt_key = [0u8; KEY_LEN];
-    let mut diag_key = [0u8; KEY_LEN];
-    attempt_key.copy_from_slice(&ak);
-    diag_key.copy_from_slice(&dk);
+    let loaded = load_store_metadata(&root, fso)?;
 
     Ok(Store {
         inner: Arc::new(StoreInner {
@@ -520,11 +748,12 @@ fn open_store(dir: &Path, opts: OpenOptions, require_existing: bool) -> Result<S
             appender: Appender::new(fso),
             lock_mode: StoreLockMode::Exclusive,
             no_index_sync: false,
-            meta,
-            profile: prof,
-            profile_node: prof_node,
-            attempt_key,
-            diag_key,
+            initialized_by_open: false,
+            meta: loaded.meta,
+            profile: loaded.profile,
+            profile_node: loaded.profile_node,
+            attempt_key: loaded.attempt_key,
+            diag_key: loaded.diag_key,
             lock_timeout: opts.lock_timeout,
             pending_body_ttl,
             max_body_length: AtomicI64::new(MAX_SAFE_INTEGER),
@@ -536,6 +765,35 @@ fn open_store(dir: &Path, opts: OpenOptions, require_existing: bool) -> Result<S
             #[cfg(test)]
             hook: Mutex::new(None),
         }),
+    })
+}
+
+pub(crate) struct LoadedStoreMeta {
+    pub(crate) meta: StoreMeta,
+    pub(crate) profile: Profile,
+    pub(crate) profile_node: Node,
+    pub(crate) attempt_key: [u8; KEY_LEN],
+    pub(crate) diag_key: [u8; KEY_LEN],
+}
+
+pub(crate) fn load_store_metadata(
+    root: &Root,
+    fso: fsroot::Options,
+) -> Result<LoadedStoreMeta, Error> {
+    let meta = read_and_verify_meta(root, fso)?;
+    let (profile, profile_node) = read_and_verify_profile(root, fso, &meta)?;
+    let ak = read_key(root, FILE_ATTEMPT_KEY, fso)?;
+    let dk = read_key(root, FILE_DIAG_KEY, fso)?;
+    let mut attempt_key = [0u8; KEY_LEN];
+    let mut diag_key = [0u8; KEY_LEN];
+    attempt_key.copy_from_slice(&ak);
+    diag_key.copy_from_slice(&dk);
+    Ok(LoadedStoreMeta {
+        meta,
+        profile,
+        profile_node,
+        attempt_key,
+        diag_key,
     })
 }
 

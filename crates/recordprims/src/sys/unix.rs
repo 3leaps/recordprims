@@ -3,6 +3,7 @@
 //! Safe Unix implementation of confined root operations, owner/mode and
 //! filesystem-type verification, and `flock` advisory locking via `rustix`.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -15,7 +16,138 @@ use rustix::fs::{
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
-use crate::fsroot::{FsRootError, Options};
+use crate::fsroot::{classify_root_stat_err, FsRootError, Options, RootEntryScan};
+
+pub(crate) struct ParentSync(OwnedFd);
+
+impl ParentSync {
+    pub(crate) fn sync(self) -> Result<(), FsRootError> {
+        fsync(&self.0).map_err(|e| FsRootError::Io("fsync_dir", e.into()))
+    }
+}
+
+/// Ensure the single leaf directory `leaf` exists inside existing non-symlink
+/// `parent` (without checking `parent`'s owner/mode, and checking `parent`'s
+/// filesystem allowlist before `mkdirat`), sync `parent` on create or `EEXIST`,
+/// and open+verify `leaf` relative to `parent`.
+pub(crate) fn open_or_create_leaf(
+    _clean: &Path,
+    parent: &Path,
+    leaf: &OsStr,
+    opts: Options,
+) -> Result<(OwnedFd, Option<ParentSync>), FsRootError> {
+    let parent_st = match statat(CWD, parent, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(e) => {
+            let ioe: io::Error = e.into();
+            return Err(match classify_root_stat_err(parent, ioe) {
+                FsRootError::Io(_, err) => FsRootError::Io("open", err),
+                other => other,
+            });
+        }
+    };
+    let pft = FileType::from_raw_mode(parent_st.st_mode);
+    if pft == FileType::Symlink {
+        return Err(FsRootError::ParentSymlink);
+    }
+    if pft != FileType::Directory {
+        return Err(FsRootError::NotDir);
+    }
+    let parent_fd = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        if e == Errno::LOOP || e == Errno::MLINK {
+            FsRootError::ParentSymlink
+        } else if e == Errno::NOTDIR {
+            if let Ok(st) = statat(CWD, parent, AtFlags::SYMLINK_NOFOLLOW) {
+                if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+                    return FsRootError::ParentSymlink;
+                }
+            }
+            FsRootError::NotDir
+        } else {
+            let ioe: io::Error = e.into();
+            match classify_root_stat_err(parent, ioe) {
+                FsRootError::Io(_, err) => FsRootError::Io("open", err),
+                other => other,
+            }
+        }
+    })?;
+    let opened_parent_st = fstat(&parent_fd).map_err(|e| FsRootError::Io("open", e.into()))?;
+    if opened_parent_st.st_dev != parent_st.st_dev || opened_parent_st.st_ino != parent_st.st_ino {
+        return Err(FsRootError::ParentSymlink);
+    }
+
+    let mut parent_synced = false;
+    match statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(lst) => {
+            let lft = FileType::from_raw_mode(lst.st_mode);
+            if lft == FileType::Symlink {
+                return Err(FsRootError::Symlink);
+            }
+            if lft != FileType::Directory {
+                return Err(FsRootError::NotDir);
+            }
+        }
+        Err(Errno::NOENT) => {
+            // Verify parent filesystem before creating anything so a refused
+            // filesystem never receives a new directory.
+            check_fs_type(&parent_fd, opts)?;
+            match mkdirat(&parent_fd, leaf, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(FsRootError::Io("mkdir", e.into())),
+            }
+            // Parent durability barrier for both creator and EEXIST loser.
+            fsync(&parent_fd).map_err(|e| FsRootError::Io("fsync_dir", e.into()))?;
+            parent_synced = true;
+        }
+        Err(e) => {
+            if e == Errno::LOOP || e == Errno::MLINK {
+                return Err(FsRootError::Symlink);
+            }
+            if e == Errno::NOTDIR {
+                return Err(FsRootError::NotDir);
+            }
+            return Err(FsRootError::Io("stat", e.into()));
+        }
+    }
+
+    let leaf_fd = openat(
+        &parent_fd,
+        leaf,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        if e == Errno::LOOP || e == Errno::MLINK {
+            FsRootError::Symlink
+        } else if e == Errno::NOTDIR {
+            if let Ok(st) = statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+                    return FsRootError::Symlink;
+                }
+            }
+            FsRootError::NotDir
+        } else if e == Errno::NOENT {
+            FsRootError::LeafVanished
+        } else {
+            FsRootError::Io("open", e.into())
+        }
+    })?;
+    verify_fd(&leaf_fd, true, opts)?;
+    check_fs_type(&leaf_fd, opts)?;
+
+    let parent_sync = if parent_synced {
+        None
+    } else {
+        Some(ParentSync(parent_fd))
+    };
+    Ok((leaf_fd, parent_sync))
+}
 
 /// Open and verify the store root directory at `path`.
 pub(crate) fn open_root_dir(path: &Path, opts: Options) -> Result<OwnedFd, FsRootError> {
@@ -355,17 +487,40 @@ pub(crate) fn open_lock_file(
             }
         }
         Err(Errno::NOENT) => {}
-        Err(e) => return Err(FsRootError::Io("open", e.into())),
+        Err(e) => return Err(FsRootError::Io("lock", e.into())),
     }
-    let fd = openat(
-        base,
-        leaf,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| map_traverse_errno("open", e))?;
+    // Open existing first; create with O_CREAT|O_EXCL only on ENOENT, falling
+    // back to open-existing on EEXIST. Avoids a Darwin/XNU kernel race where
+    // concurrent `openat(..., O_CREAT|O_NOFOLLOW)` returns spurious ENOENT.
+    let open_existing = || {
+        openat(
+            base,
+            leaf,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    };
+    let fd = match open_existing() {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => match openat(
+            base,
+            leaf,
+            OFlags::RDWR
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::EXIST) => open_existing().map_err(|e| map_traverse_errno("lock", e))?,
+            Err(e) => return Err(map_traverse_errno("lock", e)),
+        },
+        Err(e) => return Err(map_traverse_errno("lock", e)),
+    };
     verify_fd(&fd, false, opts)?;
-    clear_nonblock(&fd, "open")?;
+    clear_nonblock(&fd, "lock")?;
     Ok(File::from(fd))
 }
 
@@ -501,6 +656,39 @@ pub(crate) fn is_dir_empty_in_root(
         return Ok(false);
     }
     Ok(true)
+}
+
+pub(crate) fn scan_root_entries(
+    root_fd: &OwnedFd,
+    opts: Options,
+) -> Result<RootEntryScan, FsRootError> {
+    let dir_fd = resolve_dir(root_fd, &[], opts).map_err(|e| match e {
+        FsRootError::Io(_, ioe) => FsRootError::Io("read", ioe),
+        other => other,
+    })?;
+    let dir = Dir::read_from(&dir_fd).map_err(|e| FsRootError::Io("read", e.into()))?;
+    let mut scan = RootEntryScan::default();
+    for entry in dir {
+        let entry = entry.map_err(|e| FsRootError::Io("read", e.into()))?;
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        scan.observe_raw(name_bytes);
+    }
+    Ok(scan)
+}
+
+pub(crate) fn lstat_exists_in_root(
+    root_fd: &OwnedFd,
+    leaf: &str,
+    _opts: Options,
+) -> Result<bool, FsRootError> {
+    match statat(root_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(FsRootError::Io("stat", e.into())),
+    }
 }
 
 pub(crate) fn same_file(a: &File, b: &File) -> bool {

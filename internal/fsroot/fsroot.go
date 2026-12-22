@@ -37,14 +37,126 @@ const DirMode fs.FileMode = 0o700
 
 // Error kinds. Callers map these to the public error sets.
 var (
-	ErrSymlink      = errors.New("fsroot: symlink refused")
-	ErrSpecialFile  = errors.New("fsroot: special file refused")
-	ErrMultipleLink = errors.New("fsroot: hardlinked file refused")
-	ErrOwner        = errors.New("fsroot: wrong owner")
-	ErrMode         = errors.New("fsroot: group/other permissions refused")
-	ErrBadName      = errors.New("fsroot: invalid name")
-	ErrFSType       = errors.New("fsroot: filesystem type refused")
+	ErrSymlink       = errors.New("fsroot: symlink refused")
+	ErrParentSymlink = errors.New("fsroot: parent is a symlink")
+	ErrLeafVanished  = errors.New("fsroot: leaf vanished during open")
+	ErrSpecialFile   = errors.New("fsroot: special file refused")
+	ErrMultipleLink  = errors.New("fsroot: hardlinked file refused")
+	ErrOwner         = errors.New("fsroot: wrong owner")
+	ErrMode          = errors.New("fsroot: group/other permissions refused")
+	ErrBadName       = errors.New("fsroot: invalid name")
+	ErrFSType        = errors.New("fsroot: filesystem type refused")
 )
+
+// OpError tags a filesystem error with the operation name ("open", "mkdir",
+// "fsync_dir") while preserving errors.Is / errors.As on Err.
+type OpError struct {
+	Op  string
+	Err error
+}
+
+func (e *OpError) Error() string { return e.Op + ": " + e.Err.Error() }
+
+func (e *OpError) Unwrap() error { return e.Err }
+
+// EnsuredRoot holds a confined store root opened by OpenOrCreate together with
+// an optional parent durability barrier for callers that initialize the store.
+type EnsuredRoot struct {
+	Root        *Root
+	syncParent  func() error
+	closeParent func() error
+}
+
+// SyncParent flushes the parent directory entry when it has not already been
+// synced during OpenOrCreate. Safe to call at most once before CloseParent.
+func (e *EnsuredRoot) SyncParent() error {
+	if e == nil || e.syncParent == nil {
+		return nil
+	}
+	return e.syncParent()
+}
+
+// CloseParent releases any retained parent directory handle without closing
+// Root.
+func (e *EnsuredRoot) CloseParent() error {
+	if e == nil || e.closeParent == nil {
+		return nil
+	}
+	fn := e.closeParent
+	e.closeParent = nil
+	e.syncParent = nil
+	return fn()
+}
+
+// OpenOrCreate ensures the single leaf directory dir exists inside an existing
+// non-symlink parent directory (never creating ancestor directories and never
+// mutating permissions or DACLs of a pre-existing entry), and opens dir as a
+// verified confined Root.
+func OpenOrCreate(dir string, opts Options) (*EnsuredRoot, error) {
+	clean, err := cleanRootTarget(dir)
+	if err != nil {
+		return nil, err
+	}
+	if hasDotDotSegment(clean) {
+		return nil, ErrBadName
+	}
+	parent, leaf, err := splitParentLeaf(clean)
+	if err != nil {
+		return nil, err
+	}
+	return openOrCreateLeaf(clean, parent, leaf, opts)
+}
+
+func splitParentLeaf(clean string) (parent, leaf string, err error) {
+	if clean == "" || strings.ContainsRune(clean, '\x00') {
+		return "", "", ErrBadName
+	}
+	floor := 0
+	if vol := filepath.VolumeName(clean); vol != "" {
+		if len(clean) == len(vol) || !isPathSep(clean[len(vol)]) {
+			// Refuse bare volume roots ("C:", "\\server\share") and
+			// drive-relative paths ("C:store").
+			return "", "", ErrBadName
+		}
+		floor = len(vol) + 1
+	} else if isPathSep(clean[0]) {
+		floor = 1
+	}
+	if len(clean) <= floor {
+		return "", "", ErrBadName
+	}
+	sepIdx := -1
+	for i := len(clean) - 1; i >= floor; i-- {
+		if isPathSep(clean[i]) {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx < 0 {
+		if floor == 0 {
+			parent = "."
+			leaf = clean
+		} else {
+			parent = clean[:floor]
+			leaf = clean[floor:]
+		}
+	} else {
+		leaf = clean[sepIdx+1:]
+		pEnd := sepIdx
+		for pEnd > floor && isPathSep(clean[pEnd-1]) {
+			pEnd--
+		}
+		parent = clean[:pEnd]
+	}
+	if leaf == "" || leaf == "." || leaf == ".." || strings.ContainsAny(leaf, `/\:`) {
+		return "", "", ErrBadName
+	}
+	parent, err = cleanRootTarget(parent)
+	if err != nil {
+		return "", "", err
+	}
+	return parent, leaf, nil
+}
 
 // Root is a verified, confined store root.
 type Root struct {
@@ -579,7 +691,16 @@ func (r *Root) OpenLockFile(name string, opts Options) (*os.File, error) {
 			return nil, ErrSpecialFile
 		}
 	}
-	f, err := r.r.OpenFile(name, os.O_RDWR|os.O_CREATE|oNoFollow, FileMode)
+	// Open existing first; create exclusively on ErrNotExist and fall back to
+	// opening existing on ErrExist. Avoids the Darwin/XNU kernel race where
+	// concurrent openat(..., O_CREAT|O_NOFOLLOW) returns spurious ENOENT.
+	f, err := r.r.OpenFile(name, os.O_RDWR|oNoFollow, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		f, err = r.r.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL|oNoFollow, FileMode)
+		if errors.Is(err, fs.ErrExist) {
+			f, err = r.r.OpenFile(name, os.O_RDWR|oNoFollow, 0)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

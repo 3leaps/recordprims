@@ -175,6 +175,12 @@ func classifyErr(op string, err error) stepOutput {
 	var dt *recordprims.ErrDamagedTail
 	var ioe *recordprims.IOError
 	switch {
+	case errors.Is(err, recordprims.ErrIncompleteInit):
+		out.ErrorCode = "store_invalid"
+		out.Reason = "incomplete_init"
+	case errors.Is(err, recordprims.ErrDirectoryNotEmpty):
+		out.ErrorCode = "store_invalid"
+		out.Reason = "directory_not_empty"
 	case errors.Is(err, recordprims.ErrStoreInvalid):
 		out.ErrorCode = "store_invalid"
 	case errors.Is(err, recordprims.ErrStoreNotFound):
@@ -236,7 +242,7 @@ func resolveDir(base, subdir string) string {
 	if subdir == "" {
 		return base
 	}
-	return filepath.Join(base, filepath.FromSlash(subdir))
+	return base + string(filepath.Separator) + filepath.FromSlash(subdir)
 }
 
 func defaultClockTime(at string) (time.Time, error) {
@@ -358,6 +364,68 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 				FailureModel:      prof.Runtime.FailureModel,
 				CommitStrategy:    prof.Runtime.CommitStrategy,
 				BodyRemovalStream: prof.Runtime.BodyRemovalStream,
+			})
+
+		case "open_or_init":
+			t0, err := defaultClockTime(st.At)
+			if err != nil {
+				results = append(results, classifyErr(st.Op, err))
+				continue
+			}
+			clk := &stepClock{now: t0}
+			opts := recordprims.OpenOrInitOptions{
+				Clock:             clk,
+				BodyRemovalStream: st.BodyRemovalStream,
+				FS: recordprims.FSOptions{
+					AllowTmpfs:   true,
+					AllowOverlay: true,
+				},
+			}
+			if st.WindowMS != nil {
+				if *st.WindowMS > math.MaxInt64/int64(time.Millisecond) || *st.WindowMS < 0 {
+					opts.IdempotencyWindow = -1
+				} else {
+					opts.IdempotencyWindow = time.Duration(*st.WindowMS) * time.Millisecond
+				}
+			}
+			if st.PendingBodyTTLMS != nil {
+				opts.PendingBodyTTL = time.Duration(*st.PendingBodyTTLMS) * time.Millisecond
+			}
+			if st.LockTimeoutMS != nil {
+				opts.LockTimeout = time.Duration(*st.LockTimeoutMS) * time.Millisecond
+			}
+			targetDir := resolveDir(storeDir, st.Subdir)
+			s, err := recordprims.OpenOrInit(targetDir, opts)
+			if err != nil {
+				out := classifyErr(st.Op, err)
+				var ioe *recordprims.IOError
+				if out.ErrorCode == "io_error" && errors.As(err, &ioe) {
+					out.Reason = ioe.Op + "/" + ioe.Class
+				}
+				results = append(results, out)
+				continue
+			}
+			if old, ok := handles[hname]; ok {
+				_ = old.store.Close()
+			}
+			handles[hname] = &handleEntry{store: s, clock: clk, streams: map[string]*recordprims.Stream{}}
+			prof := s.Profile()
+			rawData, err := json.Marshal(map[string]any{
+				"initialized_by_open": s.InitializedByOpen(),
+			})
+			if err != nil {
+				return scenarioOutput{}, err
+			}
+			results = append(results, stepOutput{
+				Op:                st.Op,
+				OK:                true,
+				StoreIDLen:        len(s.StoreID()),
+				WindowMS:          s.IdempotencyWindow().Milliseconds(),
+				Stratum:           prof.Runtime.Stratum,
+				FailureModel:      prof.Runtime.FailureModel,
+				CommitStrategy:    prof.Runtime.CommitStrategy,
+				BodyRemovalStream: prof.Runtime.BodyRemovalStream,
+				Data:              rawData,
 			})
 
 		case "close":

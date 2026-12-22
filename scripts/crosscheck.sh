@@ -1016,9 +1016,141 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
     if collect_tree(snap_copy, "streams") != snap_before or os.path.exists(os.path.join(snap_copy, "lock")):
         raise SystemExit("crosscheck: OpenSnapshot wrote to snapshot directory")
 
+    # 8. OpenOrInit / open_or_init differential parity, programmatic Invariant (a)
+    # distinction (incomplete_init vs directory_not_empty), Invariant (b) option
+    # mismatch, missing parent (open/not_found), and Go<->Rust cross-open.
+    ooi_parent = os.path.join(work_dir, "ooi-parent")
+    os.mkdir(ooi_parent, 0o755)
+    ooi_go_leaf = os.path.join(ooi_parent, "store-go")
+    ooi_rs_leaf = os.path.join(ooi_parent, "store-rs")
+
+    def ooi_create_and_reopen(leaf_dir):
+        return {
+            "id": "ooi-create-reopen",
+            "store_dir": leaf_dir,
+            "steps": [
+                {
+                    "op": "open_or_init",
+                    "at": "2026-10-25T14:00:00.000000Z",
+                    "window_ms": 120000,
+                    "body_removal_stream": "custom-bodies",
+                },
+                {"op": "close"},
+                # Reopen with unset creation options -> accepts persisted values, initialized_by_open=false.
+                {"op": "open_or_init", "at": "2026-10-25T14:01:00.000000Z"},
+                {"op": "close"},
+                # Reopen with identical explicit options -> ok, initialized_by_open=false.
+                {
+                    "op": "open_or_init",
+                    "at": "2026-10-25T14:02:00.000000Z",
+                    "window_ms": 120000,
+                    "body_removal_stream": "custom-bodies",
+                },
+                {"op": "close"},
+                # Mismatched IdempotencyWindow -> determinate store_invalid.
+                {
+                    "op": "open_or_init",
+                    "at": "2026-10-25T14:03:00.000000Z",
+                    "window_ms": 60000,
+                },
+                # Mismatched BodyRemovalStream -> determinate store_invalid.
+                {
+                    "op": "open_or_init",
+                    "at": "2026-10-25T14:03:00.000000Z",
+                    "body_removal_stream": "other-bodies",
+                },
+            ],
+        }
+
+    go_ooi = run_driver(go_driver, [ooi_create_and_reopen(ooi_go_leaf)])
+    rs_ooi = run_driver(rust_driver, [ooi_create_and_reopen(ooi_rs_leaf)])
+    if go_ooi != rs_ooi:
+        raise SystemExit(
+            f"crosscheck: OpenOrInit create/reopen/mismatch diverged:\n  Go:   {go_ooi[0]}\n  Rust: {rs_ooi[0]}"
+        )
+    ooi_rows = json.loads(go_ooi[0])["results"]
+    if (
+        not ooi_rows[0]["data"]["initialized_by_open"]
+        or ooi_rows[2]["data"]["initialized_by_open"]
+        or ooi_rows[4]["data"]["initialized_by_open"]
+        or ooi_rows[6].get("error_code") != "store_invalid"
+        or ooi_rows[7].get("error_code") != "store_invalid"
+    ):
+        raise SystemExit(f"crosscheck: unexpected OpenOrInit create/reopen results: {ooi_rows}")
+
+    if read_bytes(ooi_go_leaf, "profile.json") != read_bytes(ooi_rs_leaf, "profile.json"):
+        raise SystemExit("crosscheck: OpenOrInit profile.json differs between Go and Rust")
+
+    # Bidirectional cross-open: Rust opens Go's OpenOrInit store and vice versa.
+    cross_ooi_steps = [
+        {"op": "open_or_init", "at": "2026-10-25T14:05:00.000000Z", "window_ms": 120000, "body_removal_stream": "custom-bodies"},
+        {"op": "close"},
+        {"op": "open_or_init", "at": "2026-10-25T14:05:00.000000Z", "window_ms": 99999},
+    ]
+    rs_on_go_ooi = run_driver(rust_driver, [{"id": "ooi-cross", "store_dir": ooi_go_leaf, "steps": cross_ooi_steps}])
+    go_on_rs_ooi = run_driver(go_driver, [{"id": "ooi-cross", "store_dir": ooi_rs_leaf, "steps": cross_ooi_steps}])
+    if rs_on_go_ooi != go_on_rs_ooi:
+        raise SystemExit(
+            f"crosscheck: OpenOrInit bidirectional cross-open diverged:\n  Rust-on-Go: {rs_on_go_ooi[0]}\n  Go-on-Rust: {go_on_rs_ooi[0]}"
+        )
+    if json.loads(rs_on_go_ooi[0])["results"][0]["data"]["initialized_by_open"]:
+        raise SystemExit("crosscheck: OpenOrInit cross-open falsely reported initialized_by_open=true")
+
+    # Programmatic Invariant (a) distinction, missing parent, and non-empty lock refusal.
+    incomplete_dir = os.path.join(ooi_parent, "incomplete")
+    os.mkdir(incomplete_dir, 0o700)
+    with open(os.path.join(incomplete_dir, "attempt.key"), "wb") as f:
+        f.write(b"\x00" * 32)
+    os.chmod(os.path.join(incomplete_dir, "attempt.key"), 0o600)
+
+    foreign_dir = os.path.join(ooi_parent, "foreign")
+    os.mkdir(foreign_dir, 0o700)
+    with open(os.path.join(foreign_dir, "notes.txt"), "wb") as f:
+        f.write(b"keep-me\n")
+    os.chmod(os.path.join(foreign_dir, "notes.txt"), 0o600)
+
+    nonempty_lock_dir = os.path.join(ooi_parent, "nonempty-lock")
+    os.mkdir(nonempty_lock_dir, 0o700)
+    with open(os.path.join(nonempty_lock_dir, "lock"), "wb") as f:
+        f.write(b"pid=12345\n")
+    os.chmod(os.path.join(nonempty_lock_dir, "lock"), 0o600)
+
+    ooi_refusal_scen = {
+        "id": "ooi-refusals",
+        "store_dir": ooi_parent,
+        "steps": [
+            {"op": "open_or_init", "subdir": "incomplete"},
+            {"op": "open_or_init", "subdir": "foreign"},
+            {"op": "open_or_init", "subdir": "nonempty-lock"},
+            {"op": "open_or_init", "subdir": "missing-parent/leaf"},
+            {"op": "open_or_init", "subdir": "sub/../leaf"},
+        ],
+    }
+    go_ref = run_driver(go_driver, [ooi_refusal_scen])
+    rs_ref = run_driver(rust_driver, [ooi_refusal_scen])
+    if go_ref != rs_ref:
+        raise SystemExit(
+            f"crosscheck: OpenOrInit refusal parity diverged:\n  Go:   {go_ref[0]}\n  Rust: {rs_ref[0]}"
+        )
+    ref_rows = json.loads(go_ref[0])["results"]
+    want_ref = [
+        ("store_invalid", "incomplete_init"),
+        ("store_invalid", "directory_not_empty"),
+        ("store_invalid", "directory_not_empty"),
+        ("io_error", "open/not_found"),
+        ("store_invalid", None),
+    ]
+    got_ref = [(r.get("error_code"), r.get("reason")) for r in ref_rows]
+    if got_ref != want_ref:
+        raise SystemExit(f"crosscheck: OpenOrInit refusal codes/reasons mismatch: got={got_ref} want={want_ref}")
+    if os.path.exists(os.path.join(foreign_dir, "lock")):
+        raise SystemExit("crosscheck: OpenOrInit created stray lock file in foreign directory")
+    if read_bytes(nonempty_lock_dir, "lock") != b"pid=12345\n":
+        raise SystemExit("crosscheck: OpenOrInit modified non-empty lock file")
+
 print(
     f"[ok] crosscheck ({len(boundary_cases)} boundary scenarios, "
-    "byte-identical store/body/stream/compaction/readonly layout, Go<->Rust cross-open, "
+    "byte-identical store/body/stream/compaction/readonly/open_or_init layout, Go<->Rust cross-open, "
     f"{len(inputs)} producer instants)"
 )
 PY

@@ -20,9 +20,8 @@ use crate::jfile::Appender;
 use crate::journal;
 use crate::shape;
 use crate::store::{
-    acquire_store_lock_shared, read_and_verify_meta, read_and_verify_profile, read_key, stream_dir,
-    stream_hash, valid_stream_id, Pin, Profile, Store, StoreInner, StoreLockMode, DIR_STREAMS,
-    FILE_ATTEMPT_KEY, FILE_DIAG_KEY, KEY_LEN,
+    acquire_store_lock_shared, load_store_metadata, stream_dir, stream_hash, valid_stream_id, Pin,
+    Profile, Store, StoreInner, StoreLockMode, DIR_STREAMS,
 };
 use crate::stream::{
     Continues, HeadInfo, Mode, Reconciliation, ReleaseResult, ReleaseSink, RevisionView,
@@ -167,6 +166,7 @@ pub fn open_read_only(
                 appender: Appender::new(fso),
                 lock_mode: StoreLockMode::Shared,
                 no_index_sync: true,
+                initialized_by_open: false,
                 meta: loaded.meta,
                 profile: loaded.profile,
                 profile_node: loaded.profile_node,
@@ -212,6 +212,7 @@ pub fn open_snapshot(dir: impl AsRef<Path>, opts: SnapshotOptions) -> Result<Rea
                 appender: Appender::new(fso),
                 lock_mode: StoreLockMode::Snapshot,
                 no_index_sync: true,
+                initialized_by_open: false,
                 meta: loaded.meta,
                 profile: loaded.profile,
                 profile_node: loaded.profile_node,
@@ -229,32 +230,6 @@ pub fn open_snapshot(dir: impl AsRef<Path>, opts: SnapshotOptions) -> Result<Rea
                 hook: Mutex::new(None),
             }),
         },
-    })
-}
-
-struct LoadedStoreMeta {
-    meta: crate::store::StoreMeta,
-    profile: Profile,
-    profile_node: wire::Node,
-    attempt_key: [u8; KEY_LEN],
-    diag_key: [u8; KEY_LEN],
-}
-
-fn load_store_metadata(root: &Root, fso: fsroot::Options) -> Result<LoadedStoreMeta, Error> {
-    let meta = read_and_verify_meta(root, fso)?;
-    let (profile, profile_node) = read_and_verify_profile(root, fso, &meta)?;
-    let ak = read_key(root, FILE_ATTEMPT_KEY, fso)?;
-    let dk = read_key(root, FILE_DIAG_KEY, fso)?;
-    let mut attempt_key = [0u8; KEY_LEN];
-    let mut diag_key = [0u8; KEY_LEN];
-    attempt_key.copy_from_slice(&ak);
-    diag_key.copy_from_slice(&dk);
-    Ok(LoadedStoreMeta {
-        meta,
-        profile,
-        profile_node,
-        attempt_key,
-        diag_key,
     })
 }
 

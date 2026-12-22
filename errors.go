@@ -60,6 +60,21 @@ var (
 	// durable step before the refusal.
 	ErrStoreInvalid = errors.New("recordprims: invalid store")
 
+	// ErrIncompleteInit is returned determinately when OpenOrInit finds store
+	// initialization artifacts (attempt.key, diag.key, profile.json, streams, or
+	// bodies) without a committed STORE file. It wraps ErrStoreInvalid
+	// (errors.Is(err, ErrStoreInvalid) is true). recordprims never repairs an
+	// interrupted first initialization; an operator must inspect and remove the
+	// directory before retrying.
+	ErrIncompleteInit error = &storeInvalidSentinel{reason: "incomplete store initialization"}
+
+	// ErrDirectoryNotEmpty is returned determinately when Init or OpenOrInit
+	// encounters a non-empty directory that is neither an initialized store nor
+	// an interrupted initialization (including a directory containing a non-empty
+	// file named lock without STORE). It wraps ErrStoreInvalid
+	// (errors.Is(err, ErrStoreInvalid) is true).
+	ErrDirectoryNotEmpty error = &storeInvalidSentinel{reason: "directory is not empty"}
+
 	// ErrStoreNotFound: OpenExisting found no initialized store at dir (the
 	// directory does not exist, or exists as a valid empty directory). A
 	// non-empty directory without valid store metadata is ErrStoreInvalid,
@@ -176,4 +191,16 @@ func IsIndeterminate(err error) bool {
 	}
 	var bi *ErrBodyIncomplete
 	return errors.As(err, &bi)
+}
+
+type storeInvalidSentinel struct {
+	reason string
+}
+
+func (e *storeInvalidSentinel) Error() string {
+	return ErrStoreInvalid.Error() + ": " + e.reason
+}
+
+func (e *storeInvalidSentinel) Unwrap() error {
+	return ErrStoreInvalid
 }

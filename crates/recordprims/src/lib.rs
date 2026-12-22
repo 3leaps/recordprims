@@ -28,6 +28,8 @@ pub mod wire;
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
+mod open_or_init_tests;
+#[cfg(test)]
 mod tests;
 
 pub use body::{
@@ -42,7 +44,10 @@ pub use compaction::{
     SealRefusalReason, SealStreamRequest, SealStreamResult, SealTrustProfile, StoreStorageUsage,
     StreamSeal, StreamStorageUsage,
 };
-pub use error::{is_indeterminate, DamagedTailKind, Error, ErrorCode, IoClass};
+pub use error::{
+    is_indeterminate, DamagedTailKind, Error, ErrorCode, IoClass, STORE_INVALID_DIR_NOT_EMPTY,
+    STORE_INVALID_INCOMPLETE_INIT,
+};
 pub use fsroot::Options as FsOptions;
 pub use instant::{
     format_instant, normalize_producer_instant, parse_instant, producer_instant, Clock, Instant,
@@ -55,9 +60,9 @@ pub use readonly::{
     ReadOnlyStream, SnapshotOptions, StreamInfo,
 };
 pub use store::{
-    init, open, open_existing, BodyRef, InitOptions, OpenOptions, Pin, Profile, ProfileBuild,
-    ProfileDeletion, ProfileRuntime, Store, DEFAULT_BODY_REMOVAL_STREAM,
-    DEFAULT_IDEMPOTENCY_WINDOW,
+    init, open, open_existing, open_or_init, BodyRef, InitOptions, OpenOptions, OpenOrInitOptions,
+    Pin, Profile, ProfileBuild, ProfileDeletion, ProfileRuntime, Store,
+    DEFAULT_BODY_REMOVAL_STREAM, DEFAULT_IDEMPOTENCY_WINDOW,
 };
 pub use stream::{
     Continues, FrameHeader, FrameKind, FrameReader, HeadInfo, Mode, OwnedStream, ProtectionReceipt,

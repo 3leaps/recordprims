@@ -14,14 +14,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use recordprims::wire::{self, Kind, Member, Node};
 use recordprims::{
     format_instant, init, is_indeterminate, normalize_producer_instant, open, open_existing,
-    open_read_only, open_snapshot, parse_instant, Authorization, Clock, CompactedRecord,
-    CompactionRequest, Continues, Error, FileLock, FrameHeader, FrameKind, FrameReader, FsOptions,
-    InitOptions, Instant, Mode, OpenOptions, OwnedReadOnlyStream, OwnedStream, Pin,
-    ProtectionRequest, Provenance, ReadOnlyOptions, ReadOnlyStore, Receipt, ReclaimRequest,
-    ReclaimResult, ReleaseOutcome, ReleaseSink, RemoveBodyReason, RemoveBodyRequest,
-    RestrictionReview, RetireReason, SealStreamRequest, ServedReadOutcome, SnapshotOptions,
-    SourcePin, Store, StoreStorageUsage, StreamInfo, StreamSeal, StreamStorageUsage, UseClosure,
-    UsePurpose, UseRequest, Write as RecordWrite,
+    open_or_init, open_read_only, open_snapshot, parse_instant, Authorization, Clock,
+    CompactedRecord, CompactionRequest, Continues, Error, FileLock, FrameHeader, FrameKind,
+    FrameReader, FsOptions, InitOptions, Instant, Mode, OpenOptions, OpenOrInitOptions,
+    OwnedReadOnlyStream, OwnedStream, Pin, ProtectionRequest, Provenance, ReadOnlyOptions,
+    ReadOnlyStore, Receipt, ReclaimRequest, ReclaimResult, ReleaseOutcome, ReleaseSink,
+    RemoveBodyReason, RemoveBodyRequest, RestrictionReview, RetireReason, SealStreamRequest,
+    ServedReadOutcome, SnapshotOptions, SourcePin, Store, StoreStorageUsage, StreamInfo,
+    StreamSeal, StreamStorageUsage, UseClosure, UsePurpose, UseRequest, Write as RecordWrite,
 };
 
 struct StepClock {
@@ -147,7 +147,13 @@ fn classify_err(op: &str, err: &Error) -> Node {
     }
     let (code, reason, state) = match cur {
         Error::StoreInvalid(_) | Error::StoreInvalidAfterProgress(_) => {
-            ("store_invalid", None, None)
+            if cur.is_incomplete_init() {
+                ("store_invalid", Some("incomplete_init"), None)
+            } else if cur.is_directory_not_empty() {
+                ("store_invalid", Some("directory_not_empty"), None)
+            } else {
+                ("store_invalid", None, None)
+            }
         }
         Error::StoreNotFound => ("store_not_found", None, None),
         Error::StreamNotFound => ("stream_not_found", None, None),
@@ -415,6 +421,114 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                             results.push(out);
                         }
                         Err(e) => results.push(classify_err(&op, &e)),
+                    }
+                }
+
+                "open_or_init" => {
+                    let t0 = match default_clock_time(opt_str(st, "at").as_deref()) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            results.push(classify_err(&op, &e));
+                            continue;
+                        }
+                    };
+                    if let Some(ms) = opt_i64(st, "window_ms") {
+                        if ms < 0 {
+                            results.push(classify_err(
+                                &op,
+                                &Error::Schema("negative window_ms".to_owned()),
+                            ));
+                            continue;
+                        }
+                    }
+                    let clk = Arc::new(StepClock::new(t0));
+                    let opts = OpenOrInitOptions {
+                        clock: Some(clk.clone()),
+                        pending_body_ttl: opt_i64(st, "pending_body_ttl_ms")
+                            .map(|ms| Duration::from_millis(ms.max(0) as u64))
+                            .unwrap_or(Duration::ZERO),
+                        lock_timeout: opt_i64(st, "lock_timeout_ms")
+                            .map(|ms| Duration::from_millis(ms.max(0) as u64))
+                            .unwrap_or(Duration::ZERO),
+                        idempotency_window: opt_i64(st, "window_ms")
+                            .map(|ms| Duration::from_millis(ms as u64)),
+                        body_removal_stream: opt_str(st, "body_removal_stream").unwrap_or_default(),
+                        fs: fso,
+                    };
+                    let target_dir = resolve_dir(&store_dir, opt_str(st, "subdir").as_deref());
+                    match open_or_init(&target_dir, opts) {
+                        Ok(s) => {
+                            if let Some(old) = handles.remove(&hname) {
+                                let _ = old.store.close();
+                            }
+                            let prof = s.profile();
+                            let init_flag = s.initialized_by_open();
+                            let out = ok_node(
+                                &op,
+                                vec![
+                                    Member {
+                                        name: "store_id_len".to_owned(),
+                                        value: Node::int(s.store_id().len() as i64),
+                                    },
+                                    Member {
+                                        name: "window_ms".to_owned(),
+                                        value: Node::int(s.idempotency_window().as_millis() as i64),
+                                    },
+                                    Member {
+                                        name: "stratum".to_owned(),
+                                        value: Node::string(prof.runtime.stratum),
+                                    },
+                                    Member {
+                                        name: "failure_model".to_owned(),
+                                        value: Node::string(prof.runtime.failure_model),
+                                    },
+                                    Member {
+                                        name: "commit_strategy".to_owned(),
+                                        value: Node::string(prof.runtime.commit_strategy),
+                                    },
+                                    Member {
+                                        name: "body_removal_stream".to_owned(),
+                                        value: Node::string(prof.runtime.body_removal_stream),
+                                    },
+                                    Member {
+                                        name: "data".to_owned(),
+                                        value: Node::object(vec![Member {
+                                            name: "initialized_by_open".to_owned(),
+                                            value: Node::boolean(init_flag),
+                                        }]),
+                                    },
+                                ],
+                            );
+                            handles.insert(
+                                hname,
+                                HandleEntry {
+                                    store: s,
+                                    clock: clk,
+                                    streams: HashMap::new(),
+                                },
+                            );
+                            results.push(out);
+                        }
+                        Err(e) => {
+                            let mut err_node = classify_err(&op, &e);
+                            if let Some((io_op, io_class)) = e.io_error() {
+                                if e.code() == recordprims::ErrorCode::Io {
+                                    let pos = err_node
+                                        .fields
+                                        .iter()
+                                        .position(|m| m.name == "indeterminate")
+                                        .unwrap_or(err_node.fields.len());
+                                    err_node.fields.insert(
+                                        pos,
+                                        Member {
+                                            name: "reason".to_owned(),
+                                            value: Node::string(format!("{io_op}/{io_class}")),
+                                        },
+                                    );
+                                }
+                            }
+                            results.push(err_node);
+                        }
                     }
                 }
 
