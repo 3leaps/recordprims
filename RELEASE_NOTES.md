@@ -7,6 +7,46 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ---
 
+## v0.3.0 - 2026-12-22
+
+Minor release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), promoting the
+Rust crate to full local-store parity with the pure-Go implementation (400/400
+`durable-record/v1` conformance vectors), adding read-only/snapshot opens,
+stream discovery, and `OpenOrInit` / `open_or_init` in both Go and Rust,
+resolving the `v0.2.0` Rust Windows lock-file DACL limitation, tightening Rust
+public-API visibility, and adding consumer/operations guidance and a Rust CAS
+example.
+
+- **Full Rust `recordprims-fs/v2` parity (400/400 vectors):** Rust now matches
+  Go across the full local-store surface — plain and continuation streams,
+  detached stream seals, sealed-continuation compaction with predecessor
+  reclamation, storage usage accounting, and bidirectional Go↔Rust cross-open
+  without rewriting indexes (`collection` remains experimental and Go-only).
+- **Read-only inspection and stream discovery (Go and Rust):** added
+  `OpenReadOnly` / `open_read_only` (`LOCK_SH`, zero writes), `OpenSnapshot` /
+  `open_snapshot` (lockless inspection of quiescent copies), and `ListStreams`
+  / `list_streams`.
+- **Single-step store lifecycle (`OpenOrInit` / `open_or_init`, Go and Rust):**
+  parent-confined single-leaf creation on Unix and Windows, `InitializedByOpen`
+  / `initialized_by_open`, programmatic `ErrIncompleteInit` vs
+  `ErrDirectoryNotEmpty` classification, plus a macOS concurrent lock-open
+  race fix.
+- **Resolved `v0.2.0` Rust Windows limitation:** `open_lock_file` applies the
+  owner-only DACL only on create and refuses pre-existing permissive lock
+  files.
+- **Breaking (Rust):** `recordprims::fsroot` is now private (`FsOptions`
+  remains re-exported at crate root) and internal `Error` constructors are
+  `pub(crate)`.
+- **Consumer docs and Rust example:** added
+  [docs/using-recordprims.md](docs/using-recordprims.md) and
+  `crates/recordprims/examples/revisioned-cas.rs`.
+- One signed tag, `v0.3.0`, is the common source for the Go module and the
+  `recordprims` `0.3.0` Rust crate.
+
+Details: [docs/releases/v0.3.0.md](docs/releases/v0.3.0.md).
+
+---
+
 ## v0.2.0 - 2026-12-15
 
 Minor release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), adding the
@@ -58,37 +98,3 @@ to body reads in `Release` and `ReadServed` with `full_content`.
   `recordprims` `0.1.4` Rust crate.
 
 Details: [docs/releases/v0.1.4.md](docs/releases/v0.1.4.md).
-
----
-
-## v0.1.3 - 2026-12-02
-
-Patch release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), adding
-non-creating store and stream openers (`OpenExisting` / `open_existing` and
-`OpenExistingStream` / `open_existing_stream`), shared filesystem verification
-options (`FSOptions` / `FsOptions`), durable lock-file pre-creation on `Init`,
-Rust `OwnedStream` handles, `canonprims` `0.1.5`, and `PDR-0013` byte-exact
-repository data checks.
-
-- `OpenExisting` / `recordprims::open_existing` and `Store.OpenExistingStream` /
-  `Store::open_existing_stream` open an initialized store or stream without
-  creating directories, journals or index files on disk, returning
-  `ErrStoreNotFound` / `Error::StoreNotFound` (`store_not_found`) and
-  `ErrStreamNotFound` / `Error::StreamNotFound` (`stream_not_found`).
-- `Init` / `recordprims::init` durably pre-creates the empty regular `lock` file
-  (`0600` on Unix) before `STORE` commits; root and subdirectory confinement is
-  hardened on Unix and Windows.
-- Shared `FSOptions` (Go) and re-exported `FsOptions` (Rust) unify filesystem
-  admission flags across `InitOptions` and `OpenOptions` (retaining deprecated
-  flat fields until `0.2.0`).
-- Rust `Store` shares its verified root through `Arc` (`Store: Clone`) and adds
-  `OwnedStream` (`open_stream_owned`, `open_existing_stream_owned`,
-  `Stream::into_owned`) so stream handles can outlive a borrowed `Store`.
-- Contract pin moved to `3leaps/crucible` `v0.2.16` (`919f673`), `canonprims`
-  updated to `0.1.5`, and `.gitattributes` + `make byte-exact` enforce
-  `PDR-0013` byte-exact repository data across Linux, macOS and Windows
-  (`core.autocrlf=true`).
-- One signed tag, `v0.1.3`, is the common source for the Go module and the
-  `recordprims` `0.1.3` Rust crate.
-
-Details: [docs/releases/v0.1.3.md](docs/releases/v0.1.3.md).

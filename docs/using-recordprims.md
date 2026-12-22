@@ -1,0 +1,132 @@
+# Using recordprims
+
+This guide covers the everyday lifecycle, concurrency, and maintenance patterns
+for applications embedding the Go module (`github.com/3leaps/recordprims`) or
+the Rust crate (`recordprims`) over a local `recordprims-fs/v2` store.
+
+For the storage stratum guarantees and lock model, see
+[docs/storage-strata.md](storage-strata.md). For grouping more than 10,000
+members with the experimental Go `collection` package, see
+[docs/collection-of-collections.md](collection-of-collections.md).
+
+## 1. Choosing a store opener
+
+Both Go and Rust expose the same six store entrypoints:
+
+| Need | Go | Rust | Creates store? | Lock acquired |
+| --- | --- | --- | --- | --- |
+| Create a new store in an existing empty directory | `Init` | `init` | Yes (fails if non-empty) | Exclusive (`LOCK_EX`) during init |
+| Open or initialize a single-step store root (most apps) | `OpenOrInit` | `open_or_init` | Creates leaf dir if absent, or initializes empty dir | Exclusive (`LOCK_EX`) during init/open |
+| Open a store (auto-initializes an empty existing dir) | `Open` | `open` | Initializes empty dir; fails if dir absent | Exclusive (`LOCK_EX`) per op |
+| Open only an already-initialized store | `OpenExisting` | `open_existing` | Never (`ErrStoreNotFound` / `Error::StoreNotFound`) | Exclusive (`LOCK_EX`) per op |
+| Inspect a live store with zero mutations | `OpenReadOnly` | `open_read_only` | Never | Shared (`LOCK_SH`) per op |
+| Inspect a frozen copy or backup without locking | `OpenSnapshot` | `open_snapshot` | Never | None (caller guarantees quiescence) |
+
+### `OpenOrInit` / `open_or_init` notes
+
+- Creates **at most the single leaf directory** under an existing, non-symlink
+  parent directory (never `mkdir -p` / `create_dir_all`), with owner-only
+  permissions (`0700` on Unix; protected inheritable owner-only DACL on
+  Windows).
+- Returns `Store.InitializedByOpen()` / `Store::initialized_by_open()` so
+  callers can distinguish first-time initialization from opening an existing
+  store.
+- Distinguishes an incomplete prior initialization
+  (`errors.Is(err, ErrIncompleteInit)` / `err.is_incomplete_init()`) from a
+  foreign non-empty directory (`errors.Is(err, ErrDirectoryNotEmpty)` /
+  `err.is_directory_not_empty()`).
+
+## 2. Per-operation locking and optimistic concurrency (CAS)
+
+**Store locking is per operation, not held for the lifetime of an open `Store`
+handle.** Multiple handles in the same process or across processes on the same
+host can keep a `Store` open simultaneously; each store or stream operation
+acquires the advisory store lock (exclusive for write operations, shared for
+`ReadOnlyStore`), performs its durable work, and releases the lock before
+returning.
+
+For mutable revisioned records (`ModeRevisioned` / `Mode::Revisioned`), handle
+concurrent writers with compare-and-swap (CAS):
+
+1. Read the current head with `Stream.Head(recordID)` / `stream.head(record_id)`.
+2. Read the record (and its external body, if any) through `Stream.ReadServed` /
+   `stream.read_served` with `UseClosureFullContent` / `UseClosure::FullContent`.
+   Check **both** `outcome == Served` and complete delivery
+   (`delivery == Released` and `frames_completed == frames`) before trusting the
+   delivered bytes.
+3. Build the next revision with `"revision": prev.revision + 1` and
+   `"supersedes": {"revision": prev.revision, "digest": prev.digest}` and call
+   `Append` / `append` with a fresh `idempotency_key`.
+4. If the receipt reports `WriteOutcome::RevisionConflict` (`revision_conflict`),
+   another writer advanced the head between step 1 and step 3. The receipt's
+   `Current` / `receipt.current` names the authoritative head pin. Reload
+   through `ReadServed` / `read_served`, merge or re-apply your edit against the
+   new head, and retry with a new idempotency key.
+
+### Handling indeterminate errors
+
+If an operation returns an indeterminate error (`IsIndeterminate(err)` /
+`err.is_indeterminate()`), durable state may or may not have changed. Do not
+blindly submit a new idempotency key; call `Stream.Reconcile(key, attemptedAt)`
+/ `stream.reconcile(key, attempted_at)` to determine whether the original write
+landed.
+
+See the runnable examples:
+- Rust: [crates/recordprims/examples/revisioned-cas.rs](../crates/recordprims/examples/revisioned-cas.rs) (`cargo run --example revisioned-cas`)
+- Go: [examples/project-record-writer](../examples/project-record-writer/)
+
+## 3. Recovering a torn journal tail
+
+recordprims intentionally **never** auto-truncates or auto-repairs a damaged
+stream journal. If a process crash or abrupt termination leaves an incomplete
+final NDJSON line or an incomplete multi-entry atomic group, subsequent opens or
+operations on that stream fail determinately with:
+
+- Go: `*ErrDamagedTail` (`Kind`, `LastCutSeq`, `LastCutOffset`, `DamagedBytesCount`)
+- Rust: `Error::DamagedTail { kind, last_cut_seq, last_cut_offset, damaged_bytes_count }`
+
+### Operator recovery procedure
+
+1. **Quiesce writers** so no process holds or contends on the store lock.
+2. **Preserve evidence** by copying `streams/<stream-id>/journal.ndjson` to a
+   quarantine location outside the store directory.
+3. **Truncate the journal** `streams/<stream-id>/journal.ndjson` to **exactly
+   `last_cut_offset` bytes**, then `fsync` both `journal.ndjson` and its parent
+   stream directory `streams/<stream-id>/`.
+4. **Reopen through a writable `Store`** (`OpenExisting` / `open_existing` and
+   `OpenExistingStream` / `open_existing_stream`). The derived per-stream cache
+   files (`heads.idx`, `keys.idx`, `records.idx`) are watermarked against the
+   journal and automatically rebuild when out of sync with the truncated
+   journal.
+5. **Reconcile in-flight writes** using `Reconcile` / `reconcile` for any
+   idempotency key whose write outcome was interrupted.
+
+## 4. Managing disk growth for frequent or large revisions
+
+Because `journal.ndjson` is append-only, workloads with frequent snapshot edits
+or large payloads should combine three built-in mechanisms:
+
+1. **Store large payloads as external bodies (`PutBody` / `put_body`).**
+   Content-addressed bodies deduplicate identical blobs and keep
+   `journal.ndjson` compact. Keep high-frequency ephemeral drafts (for example,
+   unsaved UI keystrokes) outside the store and append intentional checkpoints.
+2. **Monitor footprint with `StorageUsage` / `storage_usage`.**
+   Both `Store.StorageUsage()` / `store.storage_usage()` and
+   `Stream.StorageUsage()` / `stream.storage_usage()` (also available on
+   `ReadOnlyStore` / `ReadOnlyStream`) report journal, index, and body byte
+   counts so applications can trigger compaction on size or revision thresholds.
+3. **Compact via sealed continuations and reclaim predecessors.**
+   - Call `Store.SealAndCompactStream` / `store.seal_and_compact_stream` to
+     seal the active source stream, open a continuation destination stream bound
+     to the sealed cut, import only the retained revisions (`CompactedRecord`
+     preserving `imported_from` provenance so historical pins still resolve via
+     `ResolveSourcePin` / `resolve_source_pin`), and record
+     `restrictions_reviewed`.
+   - Set `reclaim_predecessor: true` (or call `ReclaimSealedAncestor` /
+     `reclaim_sealed_ancestor` once active and inherited holds clear) to remove
+     the sealed predecessor's raw journal and derived indexes while retaining
+     its verified `stream-seal.json` and provenance chain.
+   - Reclaim external bodies that are no longer referenced by any live or
+     retained record using `Store.RemoveBody` / `store.remove_body` (which
+     enforces eligibility, holds, and tombstone accounting under the store
+     lock).

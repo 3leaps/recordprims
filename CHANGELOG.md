@@ -7,6 +7,49 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+- **Breaking (Rust):** tightened crate public visibility to match the Go
+  package boundary — `recordprims::fsroot` is now private (`recordprims::FsOptions`
+  remains re-exported at the crate root) and internal `Error` constructor
+  helpers (`store_invalid`, `schema`, `journal_invalid`, `io`,
+  `with_cleanup_io`) are now `pub(crate)`
+- Rust `durable-record/v1` conformance completed at 400/400 vectors in
+  `conformance/v1-ledger-rust.json`, bringing the Rust crate to full
+  `recordprims-fs/v2` local-store parity with Go
+- Rust continuations, detached stream seals, sealed-continuation compaction
+  with predecessor reclamation, and storage usage accounting (`continuation_state`,
+  `establish_restrictions`, `resolve_source_pin`, `seal_stream`,
+  `verify_stream_seal`, `seal_and_compact_stream`, `reclaim_sealed_ancestor`,
+  `storage_usage`) across `Store`, `Stream`, and `OwnedStream`, verified
+  byte-for-byte with Go in `make crosscheck`; `.fulmen/repo.yaml` locks
+  Profile B (`bindings.rust: shipped`)
+- Fixed (Rust, Windows): `open_lock_file` applies the owner-only security
+  descriptor only when creating a new `lock` file, refusing a pre-existing
+  permissive `lock` file instead of silently rewriting its DACL (resolves the
+  `v0.2.0` known limitation)
+- Read-only inspection and stream discovery in Go and Rust: `OpenReadOnly` /
+  `open_read_only` (`LOCK_SH`, zero mutations), `OpenSnapshot` /
+  `open_snapshot` (lockless inspection of quiescent copies), `ReadOnlyStore`,
+  `ReadOnlyStream`, Rust `OwnedReadOnlyStream`, and `ListStreams` /
+  `list_streams` returning sorted `StreamInfo` entries
+- Single-step store lifecycle in Go and Rust: `OpenOrInit` / `open_or_init`,
+  `OpenOrInitOptions`, `Store.InitializedByOpen` / `Store::initialized_by_open`,
+  and programmatic distinction between incomplete store initialization
+  (`ErrIncompleteInit` / `Error::is_incomplete_init()`) and foreign non-empty
+  directories (`ErrDirectoryNotEmpty` / `Error::is_directory_not_empty()`);
+  parent-confined single-leaf directory creation on Unix (`O_NOFOLLOW` +
+  `mkdirat(0700)` + parent `fsync`) and Windows (held parent + relative
+  `NtCreateFile` with protected inheritable owner-only SD)
+- Fixed (Go and Rust, macOS): avoided a Darwin/XNU concurrent
+  `openat(O_RDWR | O_CREAT | O_NOFOLLOW)` `ENOENT` race in `OpenLockFile` /
+  `open_lock_file`
+- Documentation and examples: added consumer and operations guide
+  ([docs/using-recordprims.md](docs/using-recordprims.md)) covering store
+  openers, per-operation locking, CAS conflict retries, torn journal tail
+  recovery, and compaction/reclamation disk-growth management, plus runnable
+  Rust example `crates/recordprims/examples/revisioned-cas.rs`
+
 ## [0.2.0] - 2026-12-15
 
 - **Breaking:** removed the deprecated flat filesystem admission fields. Go
@@ -271,7 +314,8 @@ The first tag. Pre-release; the API will change before 0.1.0.
   oracle, sibling-prim allow-list, exported-API scan, workflow digest pins, a
   vocabulary-free content check, and a maintainer public-surface scan
 
-[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/3leaps/recordprims/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/3leaps/recordprims/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/3leaps/recordprims/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/3leaps/recordprims/compare/v0.1.2...v0.1.3
