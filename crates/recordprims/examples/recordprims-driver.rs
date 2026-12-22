@@ -16,7 +16,7 @@ use recordprims::{
     format_instant, init, is_indeterminate, normalize_producer_instant, open, open_existing,
     open_or_init, open_read_only, open_snapshot, parse_instant, Authorization, Clock,
     CompactedRecord, CompactionRequest, Continues, Error, FileLock, FrameHeader, FrameKind,
-    FrameReader, FsOptions, InitOptions, Instant, Mode, OpenOptions, OpenOrInitOptions,
+    FrameReader, FsOptions, InitOptions, Instant, IoClass, Mode, OpenOptions, OpenOrInitOptions,
     OwnedReadOnlyStream, OwnedStream, Pin, ProtectionRequest, Provenance, ReadOnlyOptions,
     ReadOnlyStore, Receipt, ReclaimRequest, ReclaimResult, ReleaseOutcome, ReleaseSink,
     RemoveBodyReason, RemoveBodyRequest, RestrictionReview, RetireReason, SealStreamRequest,
@@ -706,7 +706,10 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                         });
                     let reason_str = opt_str(st, "reason").unwrap_or_default();
                     let Some(reason) = RemoveBodyReason::from_wire(&reason_str) else {
-                        results.push(classify_err(&op, &Error::schema("removal reason")));
+                        results.push(classify_err(
+                            &op,
+                            &Error::Schema("removal reason".to_owned()),
+                        ));
                         continue;
                     };
                     let req = RemoveBodyRequest {
@@ -819,8 +822,11 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                 }
 
                 "probe_cleanup_err" => {
-                    let io_err = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
-                    let err = Error::schema("simulated failure").with_cleanup_io("unlink", &io_err);
+                    let err = Error::WithCleanupIo {
+                        primary: Box::new(Error::Schema("simulated failure".to_owned())),
+                        op: "unlink",
+                        class: IoClass::Permission,
+                    };
                     results.push(classify_err(&op, &err));
                 }
 
@@ -1050,7 +1056,7 @@ struct CollectSink {
 impl ReleaseSink for CollectSink {
     fn frame(&mut self, h: &FrameHeader, r: &mut FrameReader<'_>) -> Result<(), Error> {
         let mut b = Vec::new();
-        io::Read::read_to_end(r, &mut b).map_err(|e| Error::io("read", &e, false))?;
+        io::Read::read_to_end(r, &mut b).map_err(|_| Error::SinkError)?;
         let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
         self.frames.push(obj(vec![
             ("index", Node::uint(h.index as u64)),
