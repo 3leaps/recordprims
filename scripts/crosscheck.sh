@@ -1047,16 +1047,23 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
                     "body_removal_stream": "custom-bodies",
                 },
                 {"op": "close"},
-                # Mismatched IdempotencyWindow -> determinate store_invalid.
+                # Mismatched IdempotencyWindow -> determinate store_invalid (option_mismatch).
                 {
                     "op": "open_or_init",
                     "at": "2026-10-25T14:03:00.000000Z",
                     "window_ms": 60000,
                 },
-                # Mismatched BodyRemovalStream -> determinate store_invalid.
+                # Mismatched BodyRemovalStream -> determinate store_invalid (option_mismatch).
                 {
                     "op": "open_or_init",
                     "at": "2026-10-25T14:03:00.000000Z",
+                    "body_removal_stream": "other-bodies",
+                },
+                # Both mismatched -> IdempotencyWindow reported first in both languages.
+                {
+                    "op": "open_or_init",
+                    "at": "2026-10-25T14:03:00.000000Z",
+                    "window_ms": 60000,
                     "body_removal_stream": "other-bodies",
                 },
             ],
@@ -1073,8 +1080,12 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
         not ooi_rows[0]["data"]["initialized_by_open"]
         or ooi_rows[2]["data"]["initialized_by_open"]
         or ooi_rows[4]["data"]["initialized_by_open"]
-        or ooi_rows[6].get("error_code") != "store_invalid"
-        or ooi_rows[7].get("error_code") != "store_invalid"
+        or (ooi_rows[6].get("error_code"), ooi_rows[6].get("reason"), ooi_rows[6].get("state"))
+        != ("store_invalid", "option_mismatch", "idempotency window mismatch")
+        or (ooi_rows[7].get("error_code"), ooi_rows[7].get("reason"), ooi_rows[7].get("state"))
+        != ("store_invalid", "option_mismatch", "body_removal_stream mismatch")
+        or (ooi_rows[8].get("error_code"), ooi_rows[8].get("reason"), ooi_rows[8].get("state"))
+        != ("store_invalid", "option_mismatch", "idempotency window mismatch")
     ):
         raise SystemExit(f"crosscheck: unexpected OpenOrInit create/reopen results: {ooi_rows}")
 

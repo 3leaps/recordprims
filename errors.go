@@ -75,6 +75,16 @@ var (
 	// (errors.Is(err, ErrStoreInvalid) is true).
 	ErrDirectoryNotEmpty error = &storeInvalidSentinel{reason: "directory is not empty"}
 
+	// ErrOptionMismatch is returned determinately when OpenOrInit opens an
+	// existing store and an explicitly supplied creation option
+	// (IdempotencyWindow or BodyRemovalStream) disagrees with the store's
+	// persisted values. When both differ, IdempotencyWindow is reported first.
+	// It wraps ErrStoreInvalid (errors.Is(err, ErrStoreInvalid) is true), while
+	// store-integrity failures (such as a profile digest mismatch) do not match
+	// ErrOptionMismatch. Callers should open with Open or OpenExisting to inspect
+	// the persisted values and never re-initialize the directory.
+	ErrOptionMismatch error = &storeInvalidSentinel{reason: "option mismatch"}
+
 	// ErrStoreNotFound: OpenExisting found no initialized store at dir (the
 	// directory does not exist, or exists as a valid empty directory). A
 	// non-empty directory without valid store metadata is ErrStoreInvalid,
@@ -202,5 +212,21 @@ func (e *storeInvalidSentinel) Error() string {
 }
 
 func (e *storeInvalidSentinel) Unwrap() error {
+	return ErrStoreInvalid
+}
+
+type optionMismatchError struct {
+	detail string
+}
+
+func (e *optionMismatchError) Error() string {
+	return ErrStoreInvalid.Error() + ": " + e.detail
+}
+
+func (e *optionMismatchError) Is(target error) bool {
+	return target == ErrOptionMismatch || target == ErrStoreInvalid
+}
+
+func (e *optionMismatchError) Unwrap() error {
 	return ErrStoreInvalid
 }

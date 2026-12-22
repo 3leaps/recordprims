@@ -13,7 +13,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::body::DEFAULT_PENDING_BODY_TTL;
 use crate::canon;
-use crate::error::{Error, STORE_INVALID_DIR_NOT_EMPTY, STORE_INVALID_INCOMPLETE_INIT};
+use crate::error::{
+    Error, STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH, STORE_INVALID_DIR_NOT_EMPTY,
+    STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH, STORE_INVALID_INCOMPLETE_INIT,
+};
 use crate::fsroot::{self, FsRootError, Root};
 use crate::instant::{format_instant, Clock, SystemClock};
 use crate::jfile::{Appender, JFileError};
@@ -563,6 +566,13 @@ pub fn open_existing(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Store, 
 /// containing only an empty 0-byte `lock` file (for example after a crash right
 /// after `lock` creation before `attempt.key`, or a foreign empty file named
 /// `lock`) is initialized.
+///
+/// When opening an existing store, explicitly supplied `idempotency_window` or
+/// `body_removal_stream` values are checked against the persisted store
+/// settings (`idempotency_window` first when both differ); any mismatch refuses
+/// determinately with [`Error::StoreInvalid`] matching
+/// [`Error::is_option_mismatch`]. Open with [`open`] or [`open_existing`] to
+/// read the stored values instead of re-initializing.
 pub fn open_or_init(dir: impl AsRef<Path>, opts: OpenOrInitOptions) -> Result<Store, Error> {
     // Phase 0: validate explicit options before touching the filesystem.
     let explicit_window_ms: Option<i64> = match opts.idempotency_window {
@@ -641,10 +651,14 @@ pub fn open_or_init(dir: impl AsRef<Path>, opts: OpenOrInitOptions) -> Result<St
         let loaded = load_store_metadata(&ensured.root, fso)?;
         if let Some(ms) = explicit_window_ms {
             if ms != loaded.meta.idempotency_window_ms {
-                Err(Error::store_invalid("idempotency window mismatch"))
+                Err(Error::store_invalid(
+                    STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH,
+                ))
             } else if let Some(bs) = explicit_body_stream {
                 if bs != loaded.profile.runtime.body_removal_stream {
-                    Err(Error::store_invalid("body_removal_stream mismatch"))
+                    Err(Error::store_invalid(
+                        STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH,
+                    ))
                 } else {
                     Ok((loaded, false))
                 }
@@ -653,7 +667,9 @@ pub fn open_or_init(dir: impl AsRef<Path>, opts: OpenOrInitOptions) -> Result<St
             }
         } else if let Some(bs) = explicit_body_stream {
             if bs != loaded.profile.runtime.body_removal_stream {
-                Err(Error::store_invalid("body_removal_stream mismatch"))
+                Err(Error::store_invalid(
+                    STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH,
+                ))
             } else {
                 Ok((loaded, false))
             }

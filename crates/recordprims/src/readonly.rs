@@ -34,9 +34,9 @@ const MAX_JOURNAL_BYTES: i64 = 64 << 20;
 /// Options for [`open_read_only`].
 #[derive(Clone, Default)]
 pub struct ReadOnlyOptions {
-    /// Maximum time to wait for a shared advisory lock (`LOCK_SH`) when a
-    /// writer holds an exclusive lock (`Duration::ZERO` fails fast with
-    /// [`Error::Locked`]).
+    /// Maximum time to wait for a shared store lock (Unix `LOCK_SH`; Windows
+    /// shared `LockFileEx`) when a writer holds an exclusive lock
+    /// (`Duration::ZERO` fails fast with [`Error::Locked`]).
     pub lock_timeout: Duration,
     /// Optional clock override (`None` uses [`SystemClock`]), used for
     /// time-dependent reads such as [`ReadOnlyStream::reconcile`].
@@ -75,10 +75,10 @@ pub struct StreamInfo {
 ///
 /// Operations on `ReadOnlyStore` never create or modify any file, directory, or
 /// derived index inside the store root. Handles returned by [`open_read_only`]
-/// acquire a shared advisory lock (`LOCK_SH`) on the existing store lock file
-/// during open-time metadata validation and for the duration of each logical
-/// read call; handles returned by [`open_snapshot`] perform no OS locking and
-/// are strictly for offline or frozen copies.
+/// acquire a shared store lock (Unix `LOCK_SH`; Windows shared `LockFileEx`) on
+/// the existing store lock file during open-time metadata validation and for
+/// the duration of each logical read call; handles returned by [`open_snapshot`]
+/// perform no OS locking and are strictly for offline or frozen copies.
 ///
 /// Cloning a `ReadOnlyStore` shares the underlying verified directory handle
 /// (`Arc`); calling [`ReadOnlyStore::close`] marks the shared handle closed so
@@ -136,7 +136,7 @@ impl std::fmt::Debug for OwnedReadOnlyStream {
 }
 
 /// Open an existing `recordprims-fs/v2` store for concurrent read-only access
-/// under shared advisory locking (`LOCK_SH`).
+/// under shared store locking (Unix `LOCK_SH`; Windows shared `LockFileEx`).
 ///
 /// Acquires a shared lock on the existing store `lock` file before validating
 /// `STORE`, `profile.json`, `attempt.key`, and `diag.key`, and releases the
@@ -257,6 +257,12 @@ impl ReadOnlyStore {
 
     /// Discover every content stream in the store (excluding the designated
     /// body-removal stream) sorted in bytewise UTF-8 order by stream ID.
+    ///
+    /// Fails closed on the entire call if any content stream directory is
+    /// quarantined (`SEALED`), corrupt, hash-mismatched, or carries an invalid
+    /// seal or reclaimed predecessor document. Healthy streams remain directly
+    /// accessible by ID through [`ReadOnlyStore::open_existing_stream`]. Errors
+    /// never disclose host paths or internal stream directory digests.
     pub fn list_streams(&self) -> Result<Vec<StreamInfo>, Error> {
         self.inner.list_streams()
     }
@@ -469,8 +475,9 @@ impl Store {
     ///
     /// Fails closed on the entire call if any content stream directory is
     /// quarantined (`SEALED`), corrupt, hash-mismatched, or carries an invalid
-    /// seal or reclaimed predecessor document. Errors never disclose host
-    /// paths or internal stream directory digests.
+    /// seal or reclaimed predecessor document. Healthy streams remain directly
+    /// accessible by ID through [`Store::open_existing_stream`]. Errors never
+    /// disclose host paths or internal stream directory digests.
     pub fn list_streams(&self) -> Result<Vec<StreamInfo>, Error> {
         self.inner.with_lock(|| self.inner.list_streams_locked())
     }

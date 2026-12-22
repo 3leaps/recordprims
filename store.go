@@ -646,10 +646,10 @@ func OpenOrInit(dir string, opts OpenOrInitOptions) (*Store, error) {
 			return nil, err
 		}
 		if hasExplicitWindow && explicitWindowMS != s.meta.IdempotencyWindowMS {
-			return nil, fmt.Errorf("%w: idempotency window mismatch", ErrStoreInvalid)
+			return nil, &optionMismatchError{detail: "idempotency window mismatch"}
 		}
 		if hasExplicitBodyStream && explicitBodyStream != s.profile.Runtime.BodyRemovalStream {
-			return nil, fmt.Errorf("%w: body_removal_stream mismatch", ErrStoreInvalid)
+			return nil, &optionMismatchError{detail: "body_removal_stream mismatch"}
 		}
 		releaseLock()
 		closeRoot = false

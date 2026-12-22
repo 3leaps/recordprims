@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 
@@ -21,7 +22,8 @@ type StreamOpener func(id string) (*recordprims.Stream, error)
 // ExistingStreams returns a StreamOpener over s. It opens a stream without
 // creating it, trying revisioned and then single-revision mode. A
 // continuation stream is opened only with its continuation settings, so a
-// caller whose members sit on continuation streams supplies its own opener.
+// caller whose members sit on continuation streams supplies its own opener
+// (or opens the store read-only and uses ExistingReadOnlyStreams).
 func ExistingStreams(s *recordprims.Store) StreamOpener {
 	return func(id string) (*recordprims.Stream, error) {
 		st, err := s.OpenExistingStream(id, recordprims.ModeRevisioned)
@@ -29,6 +31,24 @@ func ExistingStreams(s *recordprims.Store) StreamOpener {
 			st, err = s.OpenExistingStream(id, recordprims.ModeSingleRevision)
 		}
 		return st, err
+	}
+}
+
+// ReadOnlyStreamOpener returns a read-only handle on an existing stream. It
+// must not create or modify the stream. An error wrapping
+// recordprims.ErrStreamNotFound or recordprims.ErrSchema is read as "no such
+// content stream" and reported as OutcomeNotServed; any other error stops the
+// operation and is returned.
+type ReadOnlyStreamOpener func(id string) (*recordprims.ReadOnlyStream, error)
+
+// ExistingReadOnlyStreams returns a ReadOnlyStreamOpener over s (opened via
+// recordprims.OpenReadOnly or recordprims.OpenSnapshot). Unlike
+// ExistingStreams, ReadOnlyStore.OpenExistingStream infers stream mode and
+// continuation metadata from seq=1, so ExistingReadOnlyStreams opens both plain
+// and continuation streams directly without extra configuration.
+func ExistingReadOnlyStreams(s *recordprims.ReadOnlyStore) ReadOnlyStreamOpener {
+	return func(id string) (*recordprims.ReadOnlyStream, error) {
+		return s.OpenExistingStream(id)
 	}
 }
 
@@ -83,20 +103,23 @@ type ClosureOutcome string
 // are served now and leaves a historical complete_at_write claim unproven.
 const ClosureUnproven ClosureOutcome = "closure_unproven"
 
-// Observation is one read of one member pin.
+// Observation is one serving-mode observation of one member pin.
 type Observation struct {
 	// Index is the member's position in the collection.
 	Index   int             `json:"index"`
 	Pin     recordprims.Pin `json:"pin"`
 	Outcome MemberOutcome   `json:"outcome"`
-	// Cut is the decision cut of this read on Pin.Stream. It is nil when no
-	// read was made or the store established no cut.
+	// Cut is the actual decision cut at which this member was observed on
+	// Pin.Stream (shared across members on that stream when a metadata-only
+	// batch succeeds, or per-read otherwise). It is nil when no read was made
+	// or the store established no cut.
 	Cut *uint64 `json:"cut,omitempty"`
 }
 
-// StreamCuts lists the decision cut of every read made on one stream, in read
-// order. A stream read more than once has more than one cut; cuts on
-// different streams are in unrelated sequence spaces.
+// StreamCuts lists the actual decision cut of every read made on one stream,
+// in read order. A successful metadata-only batch produces one cut for the
+// stream; fallback and Bodies: true reads record one cut per member read. Cuts
+// on different streams are in unrelated sequence spaces.
 type StreamCuts struct {
 	Stream string   `json:"stream"`
 	Cuts   []uint64 `json:"cuts"`
@@ -134,14 +157,22 @@ type VerifyOptions struct {
 	Bodies bool
 }
 
-// Verify reads every member of c through the serving path (Stream.ReadServed),
-// one read per member, each at its own decision cut, and reports the outcome
-// of each. It is a current read: it establishes nothing about the members at
-// any other time.
+// Verify reads every member of c through the serving path and reports the
+// outcome of each. It is a current read: it establishes nothing about the
+// members at any other time.
+//
+// When opts.Bodies is false (metadata-only), members on the same stream are
+// verified together in one Release(PurposeServe) batch when every member on
+// that stream is served, yielding one actual decision cut per stream; on a
+// stream- or member-level refusal, speculative batch state is discarded and
+// Verify falls back to per-pin Stream.ReadServed calls with actual per-read
+// cuts. When opts.Bodies is true, members are verified per-pin through
+// Stream.ReadServed so peak body memory and lock holds remain bounded.
 //
 // A pin the serving path does not serve is OutcomeNotServed, whatever the
 // reason; Verify returns no member bytes, and a digest mismatch is reported
-// only over bytes the serving path delivered.
+// only over bytes the serving path delivered. Opacity applies to the reported
+// result, not constant execution timing.
 //
 // c must be a valid collection. When ctx ends, the members not yet read are
 // OutcomeIncomplete and Verify returns the report with ctx's error. Any other
@@ -153,9 +184,27 @@ func Verify(ctx context.Context, open StreamOpener, c Collection, opts VerifyOpt
 	return verify(ctx, servedOpener(open), c, opts.Bodies)
 }
 
-// servedReader is the one store operation verification uses.
+// VerifyReadOnly verifies c through a read-only or snapshot store handle
+// (recordprims.OpenReadOnly or recordprims.OpenSnapshot) with the same
+// serving-mode, batching, and opacity rules as Verify.
+func VerifyReadOnly(ctx context.Context, open ReadOnlyStreamOpener, c Collection, opts VerifyOptions) (Report, error) {
+	if _, err := c.Payload(); err != nil {
+		return Report{}, err
+	}
+	return verify(ctx, readOnlyServedOpener(open), c, opts.Bodies)
+}
+
+// servedReader is the per-pin store operation verification uses.
 type servedReader interface {
 	ReadServed(ctx context.Context, pin recordprims.Pin, closure recordprims.UseClosure, sink recordprims.ReleaseSink) (recordprims.ServedRead, error)
+}
+
+// batchServedReader is implemented by *recordprims.Stream and
+// *recordprims.ReadOnlyStream to evaluate multiple pins on one stream at a
+// single cut.
+type batchServedReader interface {
+	servedReader
+	Release(ctx context.Context, req recordprims.UseRequest, sink recordprims.ReleaseSink) (recordprims.ReleaseResult, error)
 }
 
 type openReader func(id string) (servedReader, error)
@@ -173,11 +222,32 @@ func servedOpener(open StreamOpener) openReader {
 	}
 }
 
+func readOnlyServedOpener(open ReadOnlyStreamOpener) openReader {
+	return func(id string) (servedReader, error) {
+		st, err := open(id)
+		if err != nil {
+			return nil, err
+		}
+		if st == nil {
+			return nil, recordprims.ErrStreamNotFound
+		}
+		return st, nil
+	}
+}
+
 // testHookFrame, when set by a test, runs after each frame the member sink
 // reads.
 var testHookFrame func(recordprims.FrameHeader)
 
-func verify(ctx context.Context, open openReader, c Collection, bodies bool) (Report, error) {
+// testHookBeforeFallback, when set by a test, runs after a batched Release
+// refuses and before per-pin fallback ReadServed calls start for that stream.
+var testHookBeforeFallback func(stream string)
+
+// testHookAfterFallbackRead, when set by a test, runs after each per-pin
+// fallback ReadServed completes (outside the store lock).
+var testHookAfterFallbackRead func(stream string, idx int)
+
+func newReport(c Collection, bodies bool) Report {
 	rep := Report{Members: make([]Observation, len(c.Members)), Bodies: bodies, Cuts: []StreamCuts{}}
 	if c.ClosureClaim == ClosureCompleteAtWrite {
 		rep.Closure = ClosureUnproven
@@ -185,6 +255,28 @@ func verify(ctx context.Context, open openReader, c Collection, bodies bool) (Re
 	for i, m := range c.Members {
 		rep.Members[i] = Observation{Index: i, Pin: m.Pin, Outcome: OutcomeIncomplete}
 	}
+	return rep
+}
+
+func appendCut(rep *Report, cutIndex map[string]int, stream string, cut uint64) {
+	j, seen := cutIndex[stream]
+	if !seen {
+		j = len(rep.Cuts)
+		cutIndex[stream] = j
+		rep.Cuts = append(rep.Cuts, StreamCuts{Stream: stream})
+	}
+	rep.Cuts[j].Cuts = append(rep.Cuts[j].Cuts, cut)
+}
+
+func verify(ctx context.Context, open openReader, c Collection, bodies bool) (Report, error) {
+	if bodies {
+		return verifyPerPin(ctx, open, c, true)
+	}
+	return verifyBatchedMetadata(ctx, open, c)
+}
+
+func verifyPerPin(ctx context.Context, open openReader, c Collection, bodies bool) (Report, error) {
+	rep := newReport(c, bodies)
 	readers := map[string]servedReader{}
 	cutIndex := map[string]int{}
 	closure := recordprims.ClosureMetadataOnly
@@ -214,37 +306,298 @@ func verify(ctx context.Context, open openReader, c Collection, bodies bool) (Re
 			rep.Members[i].Outcome = OutcomeNotServed
 			continue
 		}
-		sink := &memberSink{pin: m.Pin, bodies: bodies}
-		sr, err := r.ReadServed(ctx, m.Pin, closure, sink)
-		if sr.Cut != nil {
-			cut := *sr.Cut
-			rep.Members[i].Cut = &cut
-			j, seen := cutIndex[m.Pin.Stream]
-			if !seen {
-				j = len(rep.Cuts)
-				cutIndex[m.Pin.Stream] = j
-				rep.Cuts = append(rep.Cuts, StreamCuts{Stream: m.Pin.Stream})
-			}
-			rep.Cuts[j].Cuts = append(rep.Cuts[j].Cuts, cut)
-		}
-		if err != nil && !errors.Is(err, recordprims.ErrSink) {
-			if cerr := ctx.Err(); cerr != nil {
-				if sr.Outcome != "" {
-					rep.Members[i].Outcome = classify(sr, sink, bodies)
-				}
-				stop = cerr
-				break
-			}
+		sErr, hardErr := readMemberPerPin(ctx, r, &rep, cutIndex, i, m.Pin, closure, bodies)
+		if hardErr != nil {
 			rep.finish()
-			return rep, err
+			return rep, hardErr
 		}
-		rep.Members[i].Outcome = classify(sr, sink, bodies)
+		if sErr != nil {
+			stop = sErr
+			break
+		}
 	}
 	if stop == nil {
 		stop = ctx.Err()
 	}
 	rep.finish()
 	return rep, stop
+}
+
+func readMemberPerPin(
+	ctx context.Context,
+	r servedReader,
+	rep *Report,
+	cutIndex map[string]int,
+	idx int,
+	pin recordprims.Pin,
+	closure recordprims.UseClosure,
+	bodies bool,
+) (stopErr error, hardErr error) {
+	sink := &memberSink{pin: pin, bodies: bodies}
+	sr, err := r.ReadServed(ctx, pin, closure, sink)
+	if sr.Cut != nil {
+		cut := *sr.Cut
+		rep.Members[idx].Cut = &cut
+		appendCut(rep, cutIndex, pin.Stream, cut)
+	}
+	if err != nil && !errors.Is(err, recordprims.ErrSink) {
+		if cerr := ctx.Err(); cerr != nil {
+			if sr.Outcome != "" {
+				rep.Members[idx].Outcome = classify(sr, sink, bodies)
+			}
+			return cerr, nil
+		}
+		return nil, err
+	}
+	rep.Members[idx].Outcome = classify(sr, sink, bodies)
+	return nil, nil
+}
+
+type streamBatch struct {
+	stream   string
+	indices  []int
+	distinct []recordprims.Pin
+}
+
+func groupByStream(c Collection) []streamBatch {
+	var groups []streamBatch
+	byStream := map[string]int{}
+	seenPins := map[recordprims.Pin]struct{}{}
+	for i, m := range c.Members {
+		gi, ok := byStream[m.Pin.Stream]
+		if !ok {
+			gi = len(groups)
+			byStream[m.Pin.Stream] = gi
+			groups = append(groups, streamBatch{stream: m.Pin.Stream})
+		}
+		groups[gi].indices = append(groups[gi].indices, i)
+		if _, dup := seenPins[m.Pin]; !dup {
+			seenPins[m.Pin] = struct{}{}
+			groups[gi].distinct = append(groups[gi].distinct, m.Pin)
+		}
+	}
+	return groups
+}
+
+// knownServeRefusal reports whether reason is one of the five serve refusal
+// reasons mapped by recordprims.Stream.ReadServed (three member-level reasons
+// plus two stream-wide reasons). Any other refusal reason is treated as an
+// error matching ReadServed.
+func knownServeRefusal(reason string) bool {
+	switch reason {
+	case "protected_use", "target_not_found", "body_closure",
+		"protection_unavailable", "restrictions_pending":
+		return true
+	default:
+		return false
+	}
+}
+
+func verifyBatchedMetadata(ctx context.Context, open openReader, c Collection) (Report, error) {
+	rep := newReport(c, false)
+	cutIndex := map[string]int{}
+	groups := groupByStream(c)
+
+	var stop error
+	for _, g := range groups {
+		if err := ctx.Err(); err != nil {
+			stop = err
+			break
+		}
+		r, err := open(g.stream)
+		if err != nil {
+			if !errors.Is(err, recordprims.ErrStreamNotFound) && !errors.Is(err, recordprims.ErrSchema) {
+				rep.finish()
+				return rep, err
+			}
+			for _, idx := range g.indices {
+				rep.Members[idx].Outcome = OutcomeNotServed
+			}
+			continue
+		}
+
+		// Use per-pin ReadServed directly for a single-member stream or when
+		// the reader does not support batched Release.
+		br, canBatch := r.(batchServedReader)
+		if len(g.indices) <= 1 || !canBatch {
+			for _, idx := range g.indices {
+				if cerr := ctx.Err(); cerr != nil {
+					stop = cerr
+					break
+				}
+				sErr, hardErr := readMemberPerPin(ctx, r, &rep, cutIndex, idx, c.Members[idx].Pin, recordprims.ClosureMetadataOnly, false)
+				if hardErr != nil {
+					rep.finish()
+					return rep, hardErr
+				}
+				if sErr != nil {
+					stop = sErr
+					break
+				}
+				if testHookAfterFallbackRead != nil {
+					testHookAfterFallbackRead(g.stream, idx)
+				}
+			}
+			if stop != nil {
+				break
+			}
+			continue
+		}
+
+		sink := newBatchMemberSink(g.distinct)
+		res, rerr := br.Release(ctx, recordprims.UseRequest{
+			Purpose:   recordprims.PurposeServe,
+			Selection: g.distinct,
+			Closure:   recordprims.ClosureMetadataOnly,
+		}, sink)
+
+		if rerr != nil && !errors.Is(rerr, recordprims.ErrSink) {
+			if cerr := ctx.Err(); cerr != nil {
+				if res.Outcome != "" && res.Outcome != recordprims.ReleaseRefused {
+					applyBatchDelivery(&rep, cutIndex, g, c, res, sink)
+				}
+				stop = cerr
+				break
+			}
+			rep.finish()
+			return rep, rerr
+		}
+
+		if res.Outcome == recordprims.ReleaseRefused {
+			// Discard speculative batch state; never expose RefusalReason,
+			// counts, or Omitted. Fall back to per-pin ReadServed only on the
+			// five known serve refusal reasons (preserving noCut -> Cut: nil
+			// for protection_unavailable).
+			if !knownServeRefusal(res.RefusalReason) {
+				rep.finish()
+				return rep, fmt.Errorf("recordprims: unexpected serve refusal %q", res.RefusalReason)
+			}
+			if testHookBeforeFallback != nil {
+				testHookBeforeFallback(g.stream)
+			}
+			for _, idx := range g.indices {
+				if cerr := ctx.Err(); cerr != nil {
+					stop = cerr
+					break
+				}
+				sErr, hardErr := readMemberPerPin(ctx, r, &rep, cutIndex, idx, c.Members[idx].Pin, recordprims.ClosureMetadataOnly, false)
+				if hardErr != nil {
+					rep.finish()
+					return rep, hardErr
+				}
+				if sErr != nil {
+					stop = sErr
+					break
+				}
+				if testHookAfterFallbackRead != nil {
+					testHookAfterFallbackRead(g.stream, idx)
+				}
+			}
+			if stop != nil {
+				break
+			}
+			continue
+		}
+
+		// ReleaseReleased, ReleasePartial, or ReleaseUncertain: never retry
+		// partial or uncertain delivery as a member denial.
+		applyBatchDelivery(&rep, cutIndex, g, c, res, sink)
+		if cerr := ctx.Err(); cerr != nil {
+			stop = cerr
+			break
+		}
+	}
+	if stop == nil {
+		stop = ctx.Err()
+	}
+	rep.finish()
+	return rep, stop
+}
+
+func applyBatchDelivery(
+	rep *Report,
+	cutIndex map[string]int,
+	g streamBatch,
+	c Collection,
+	res recordprims.ReleaseResult,
+	sink *batchMemberSink,
+) {
+	cut := res.Cut
+	appendCut(rep, cutIndex, g.stream, cut)
+
+	allComplete := res.Outcome == recordprims.ReleaseReleased &&
+		res.FramesCompleted == len(g.distinct) &&
+		len(sink.records) == len(g.distinct) &&
+		!sink.unexpectedDuplicate
+	if allComplete {
+		for _, p := range g.distinct {
+			fc, ok := sink.records[p]
+			if !ok || !fc.seen || !fc.complete {
+				allComplete = false
+				break
+			}
+		}
+	}
+
+	for _, idx := range g.indices {
+		mc := cut
+		rep.Members[idx].Cut = &mc
+		pin := c.Members[idx].Pin
+		fc, ok := sink.records[pin]
+		if !ok || !fc.seen || !fc.complete {
+			rep.Members[idx].Outcome = OutcomeIncomplete
+			continue
+		}
+		if fc.digest != pin.Digest {
+			rep.Members[idx].Outcome = OutcomeMemberDigestMismatch
+			continue
+		}
+		if !allComplete {
+			rep.Members[idx].Outcome = OutcomeIncomplete
+			continue
+		}
+		rep.Members[idx].Outcome = OutcomeVerified
+	}
+}
+
+type batchMemberSink struct {
+	wanted              map[recordprims.Pin]struct{}
+	records             map[recordprims.Pin]frameCheck
+	unexpectedDuplicate bool
+}
+
+func newBatchMemberSink(pins []recordprims.Pin) *batchMemberSink {
+	wanted := make(map[recordprims.Pin]struct{}, len(pins))
+	for _, p := range pins {
+		wanted[p] = struct{}{}
+	}
+	return &batchMemberSink{
+		wanted:  wanted,
+		records: make(map[recordprims.Pin]frameCheck, len(pins)),
+	}
+}
+
+func (s *batchMemberSink) Frame(_ context.Context, h recordprims.FrameHeader, r io.Reader) error {
+	if h.Kind != recordprims.FrameKindRecord {
+		return nil
+	}
+	if _, ok := s.wanted[h.Pin]; !ok {
+		return nil
+	}
+	if _, dup := s.records[h.Pin]; dup {
+		s.unexpectedDuplicate = true
+		return nil
+	}
+	sum := sha256.New()
+	n, err := io.Copy(sum, r)
+	if err != nil {
+		return nil
+	}
+	s.records[h.Pin] = check(sum, n, h.Length)
+	if testHookFrame != nil {
+		testHookFrame(h)
+	}
+	return nil
 }
 
 // finish sets the report outcome from the member outcomes: integrity first,

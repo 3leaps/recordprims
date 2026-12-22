@@ -16,7 +16,8 @@ use crate::{
     init, is_indeterminate, open, open_existing, open_or_init, open_read_only, parse_instant,
     BodyRef, Clock, ErrorCode, FileLock, FsOptions, InitOptions, Instant, IoClass, Mode,
     OpenOptions, OpenOrInitOptions, ReadOnlyOptions, Write, WriteOutcome,
-    STORE_INVALID_DIR_NOT_EMPTY, STORE_INVALID_INCOMPLETE_INIT,
+    STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH, STORE_INVALID_DIR_NOT_EMPTY,
+    STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH, STORE_INVALID_INCOMPLETE_INIT,
 };
 
 fn test_record_with_body(stream: &str, id: &str, body: &BodyRef) -> Vec<u8> {
@@ -199,7 +200,7 @@ fn open_or_init_option_mismatch_and_phase0_validation() {
     .expect("create");
     s.close().expect("close");
 
-    // Mismatched window.
+    // Mismatched window: exact reason string preserved, predicate true.
     let err_w = open_or_init(
         &leaf,
         OpenOrInitOptions {
@@ -210,9 +211,20 @@ fn open_or_init_option_mismatch_and_phase0_validation() {
     )
     .unwrap_err();
     assert_eq!(err_w.code(), ErrorCode::StoreInvalid);
+    assert!(err_w.is_option_mismatch());
+    assert!(!err_w.is_incomplete_init());
+    assert!(!err_w.is_directory_not_empty());
+    assert_eq!(
+        err_w.store_invalid_reason(),
+        Some(STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH)
+    );
+    assert_eq!(
+        err_w.to_string(),
+        "recordprims: invalid store: idempotency window mismatch"
+    );
     assert!(!is_indeterminate(&err_w));
 
-    // Mismatched body_removal_stream.
+    // Mismatched body_removal_stream: exact reason string preserved, predicate true.
     let err_b = open_or_init(
         &leaf,
         OpenOrInitOptions {
@@ -223,7 +235,35 @@ fn open_or_init_option_mismatch_and_phase0_validation() {
     )
     .unwrap_err();
     assert_eq!(err_b.code(), ErrorCode::StoreInvalid);
+    assert!(err_b.is_option_mismatch());
+    assert!(!err_b.is_incomplete_init());
+    assert!(!err_b.is_directory_not_empty());
+    assert_eq!(
+        err_b.store_invalid_reason(),
+        Some(STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH)
+    );
+    assert_eq!(
+        err_b.to_string(),
+        "recordprims: invalid store: body_removal_stream mismatch"
+    );
     assert!(!is_indeterminate(&err_b));
+
+    // Both options mismatched: idempotency window is reported first.
+    let err_both = open_or_init(
+        &leaf,
+        OpenOrInitOptions {
+            idempotency_window: Some(Duration::from_secs(12 * 3600)),
+            body_removal_stream: "bodies".to_owned(),
+            fs: test_fso(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_both.is_option_mismatch());
+    assert_eq!(
+        err_both.store_invalid_reason(),
+        Some(STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH)
+    );
 
     // Matching millisecond quantization succeeds.
     let s2 = open_or_init(
@@ -237,6 +277,24 @@ fn open_or_init_option_mismatch_and_phase0_validation() {
     .expect("quantized match");
     assert!(!s2.initialized_by_open());
     s2.close().expect("close");
+
+    // Store damage (profile digest mismatch) must remain StoreInvalid and NOT match is_option_mismatch.
+    let prof_path = leaf.join("profile.json");
+    let raw_prof = fs::read_to_string(&prof_path).expect("read profile");
+    let tampered = raw_prof.replacen("bodies.custom", "bodies.tamper", 1);
+    assert_ne!(tampered, raw_prof);
+    fs::write(&prof_path, tampered).expect("write tampered profile");
+    let err_prof = open_or_init(
+        &leaf,
+        OpenOrInitOptions {
+            fs: test_fso(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_prof.code(), ErrorCode::StoreInvalid);
+    assert!(!err_prof.is_option_mismatch());
+    assert!(!is_indeterminate(&err_prof));
 
     let _ = fs::remove_dir_all(&base);
 }

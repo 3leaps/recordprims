@@ -192,7 +192,7 @@ func TestAppendCollectionHoldBetweenReadAndAppend(t *testing.T) {
 		t.Fatalf("observation: %+v", obs)
 	}
 	readCut := *obs.Members[1].Cut
-	if len(obs.Cuts) != 1 || obs.Cuts[0].Stream != "items" || len(obs.Cuts[0].Cuts) != 2 {
+	if len(obs.Cuts) != 1 || obs.Cuts[0].Stream != "items" || len(obs.Cuts[0].Cuts) != 1 || obs.Cuts[0].Cuts[0] != readCut || *obs.Members[0].Cut != readCut {
 		t.Fatalf("cut vector: %+v", obs.Cuts)
 	}
 

@@ -17,8 +17,9 @@ rewriting derived indexes.
 ## What you get
 
 - **Single-step lifecycle and zero-mutation inspection:** `open_or_init` (with
-  `initialized_by_open`), `open_existing`, `open_read_only` (`LOCK_SH`, zero
-  writes), lockless `open_snapshot` for quiescent copies, and `list_streams`
+  `initialized_by_open`), `open_existing`, `open_read_only` (shared lock:
+  Unix `LOCK_SH` / Windows shared `LockFileEx`, zero writes), lockless
+  `open_snapshot` for quiescent copies, and `list_streams`
   across `Store`, `ReadOnlyStore`, `Stream`, `OwnedStream`, `ReadOnlyStream`,
   and `OwnedReadOnlyStream`.
 - **Per-operation locking with optimistic concurrency (CAS):** store locks are

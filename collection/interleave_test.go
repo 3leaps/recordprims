@@ -188,3 +188,76 @@ func TestAppendCollectionNonAcceptanceReceiptIsNotBound(t *testing.T) {
 		})
 	}
 }
+
+// Another caller accepts the same write (same key, same record) in the window
+// between a refused metadata-only batch and the per-pin fallback reads. The
+// acceptance precedes the fallback observations, so they must not bind,
+// directly or through Reconcile.
+func TestAppendCollectionConcurrentAcceptanceBetweenRefusedBatchAndFallbackIsNotBound(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		name := "direct"
+		if pending {
+			name = "pending"
+		}
+		t.Run(name, func(t *testing.T) {
+			ts := newTestStore(t)
+			items, colls := ts.stream("items"), ts.stream("colls")
+			a := ts.record(items, "a", `{"n":1}`)
+			held := ts.record(items, "held", `{"n":2}`)
+			ts.hold(items, held)
+
+			w := baseWrite("run", "k-fallback", mustList(t, a, held))
+
+			var accepted recordprims.Receipt
+			fired := false
+			t.Cleanup(func() { testHookBeforeFallback, testAppend = nil, nil })
+			testHookBeforeFallback = func(stream string) {
+				if fired || stream != "items" {
+					return
+				}
+				fired = true
+				savedHook, savedAppend := testHookBeforeFallback, testAppend
+				testHookBeforeFallback, testAppend = nil, nil
+				r, err := AppendCollection(bg, colls, ts.open, w)
+				testHookBeforeFallback, testAppend = savedHook, savedAppend
+				if err != nil || r.Bound == nil || r.Receipt.Outcome != recordprims.OutcomeAppended {
+					t.Fatalf("concurrent writer: %+v, %v", r, err)
+				}
+				accepted = r.Receipt
+			}
+			if pending {
+				testAppend = func(st *recordprims.Stream, ctx context.Context, wr recordprims.Write) (recordprims.Receipt, error) {
+					if _, err := st.Append(ctx, wr); err != nil {
+						t.Fatal(err)
+					}
+					return indeterminate(st, ctx, wr)
+				}
+			}
+
+			r, err := AppendCollection(bg, colls, ts.open, w)
+			testHookBeforeFallback, testAppend = nil, nil
+			if !fired {
+				t.Fatal("fallback hook did not fire")
+			}
+			if r.Observations.Members[0].Outcome != OutcomeVerified || r.Observations.Members[1].Outcome != OutcomeNotServed {
+				t.Fatalf("unexpected fallback observations: %+v", r.Observations)
+			}
+			if pending {
+				if err == nil || !r.Pending {
+					t.Fatalf("want pending: %+v %v", r, err)
+				}
+				if r, err = r.Reconcile(); err != nil || r.Pending {
+					t.Fatalf("reconcile: %+v %v", r, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if r.Receipt.Pin == nil || *r.Receipt.Pin != *accepted.Pin || r.Receipt.Seq != accepted.Seq {
+				t.Fatalf("receipt %+v, want concurrent acceptance %+v", r.Receipt, accepted)
+			}
+			if r.Bound != nil {
+				t.Fatal("observations bound to an acceptance that landed before per-pin fallback reads")
+			}
+		})
+	}
+}

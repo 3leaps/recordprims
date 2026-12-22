@@ -16,6 +16,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/3leaps/recordprims"
@@ -181,6 +182,10 @@ func classifyErr(op string, err error) stepOutput {
 	case errors.Is(err, recordprims.ErrDirectoryNotEmpty):
 		out.ErrorCode = "store_invalid"
 		out.Reason = "directory_not_empty"
+	case errors.Is(err, recordprims.ErrOptionMismatch):
+		out.ErrorCode = "store_invalid"
+		out.Reason = "option_mismatch"
+		out.State = strings.TrimPrefix(err.Error(), recordprims.ErrStoreInvalid.Error()+": ")
 	case errors.Is(err, recordprims.ErrStoreInvalid):
 		out.ErrorCode = "store_invalid"
 	case errors.Is(err, recordprims.ErrStoreNotFound):

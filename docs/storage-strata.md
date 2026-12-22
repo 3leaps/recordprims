@@ -23,7 +23,9 @@ The filesystem stratum runs inside a verified store root: paths are confined to
 the root, symlinks are refused, and files and directories must be owned by the
 running user with no group or other access. On Windows the ACL may grant only
 the owner, SYSTEM, the Administrators group, CREATOR OWNER and OWNER RIGHTS. A
-cross-process advisory lock admits one writer per store. Journal appends are
+cross-process store file lock (Unix advisory `flock` `LOCK_EX`/`LOCK_SH`;
+Windows `LockFileEx` exclusive/shared) serializes writers and concurrent
+read-only handles per operation. Journal appends are
 written and synced before a receipt is returned; bodies are staged in a
 temporary file, synced and then renamed into place before any record refers to
 them.
@@ -83,9 +85,16 @@ primitive:
   unset accepts the store's persisted values. Passing an explicit value is an
   assertion about the existing store (these settings are fixed at creation and
   never rewritten); `IdempotencyWindow` assertions compare integer millisecond
-  values (`Milliseconds()` / `as_millis()`), and any mismatch refuses
-  determinately with `ErrStoreInvalid`. Leave both unset unless you intend to
-  assert.
+  values (`Milliseconds()` / `as_millis()`), checked before
+  `BodyRemovalStream` when both differ. Any mismatch refuses determinately with
+  `ErrOptionMismatch` (wrapping `ErrStoreInvalid`; Rust
+  `Error::is_option_mismatch()` with `STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH`
+  or `STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH`), while store-integrity
+  damage (such as a profile digest mismatch) remains plain `ErrStoreInvalid`
+  and does not match `ErrOptionMismatch`. On an option mismatch, open the store
+  with `Open` / `OpenExisting` (`open` / `open_existing`) to read its persisted
+  values — never re-initialize the directory. Leave both unset unless you
+  intend to assert.
 
 ### Read-only and offline snapshot access
 
@@ -94,17 +103,25 @@ creating or modifying any file, directory, or derived index inside the store
 root:
 
 - **Concurrent read-only (`OpenReadOnly` / `open_read_only`):** acquires a
-  shared advisory lock (`LOCK_SH` / shared `LockFileEx`) on the existing `lock`
-  file during open-time metadata validation (`STORE`, `profile.json`,
-  `attempt.key`, `diag.key`) and for the duration of each logical read call
-  (including the full `Release` / `ReadServed` decision and frame-delivery
-  loop). Multiple concurrent readers run in parallel and serialize cleanly
-  against an exclusive writer (`LOCK_EX`), returning `ErrLocked` when
-  `LockTimeout` expires. Consistency is per logical read call: successive calls
-  may observe different cuts as writers commit between calls. `OpenReadOnly`
-  never creates `lock` and never falls back to lockless access: if `lock` is
-  missing (for example on a pre-`0.1.3` store before its first mutation), it
-  returns a determinate `not_found` I/O error on `"lock"`.
+  shared store lock (Unix advisory `LOCK_SH`; Windows shared `LockFileEx`) on
+  the existing `lock` file during open-time metadata validation (`STORE`,
+  `profile.json`, `attempt.key`, `diag.key`) and for the duration of each
+  logical read call (including the full `Release` / `ReadServed` decision and
+  frame-delivery loop). Multiple concurrent readers run in parallel and
+  serialize cleanly against an exclusive writer (`LOCK_EX` / exclusive
+  `LockFileEx`), returning `ErrLocked` when `LockTimeout` expires. Consistency
+  is per logical read call: successive calls may observe different cuts as
+  writers commit between calls. `OpenReadOnly` never creates `lock` and never
+  falls back to lockless access: if `lock` is missing (for example on a
+  pre-`0.1.3` store before its first mutation), it returns a determinate
+  `not_found` I/O error on `"lock"`.
+- **Whole-call fail-closed stream discovery (`ListStreams` / `list_streams`):**
+  normal detached-sealed, compacted, and reclaimed streams list cleanly with
+  `Sealed: true`, whereas any quarantined (`SEALED`), corrupt, hash-mismatched,
+  or invalid-seal/reclaimed stream directory causes `ListStreams` /
+  `list_streams` to fail closed for the entire call without disclosing host
+  paths or internal stream hashes. Healthy streams remain directly accessible
+  by stream ID through `OpenExistingStream` / `open_existing_stream`.
 - **Offline / frozen snapshot (`OpenSnapshot` / `open_snapshot`):** opens a
   frozen copy or offline snapshot with zero OS locking and without requiring a
   `lock` file, while preserving full confined-root verification (ownership,

@@ -71,7 +71,7 @@ What each surface promises:
 | `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned (`3leaps/crucible` `v0.2.16`), and later releases keep reading them. The contract itself is proposed and experimental upstream. |
 | Go module (`github.com/3leaps/recordprims`) | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
 | Rust crate (`recordprims`) | Supported for the local filesystem store (`recordprims-fs/v2`) at full parity with Go (400/400 `durable-record/v1` conformance vectors, bodies, plain and continuation streams, detached seals, compaction, reclamation, read-only/snapshot opens, `open_or_init`, `list_streams`); **no collection support**. crates.io availability follows the verified registry publication step for each release. |
-| Go `collection` package (`github.com/3leaps/recordprims/collection`) | Experimental, Go only. Implements `record-collection/v0` shape, `AppendCollection`, and serving-mode `Verify` as a cryptographic pin manifest (exact `Pin`s only, writable `*Store` only); verified `complete_at_write` closure is not offered in this release. May change in a `0.3.x` release while the contract is proposed. |
+| Go `collection` package (`github.com/3leaps/recordprims/collection`) | Experimental, Go only. Implements `record-collection/v0` shape, `AppendCollection`, and serving-mode `Verify` / `VerifyReadOnly` as a cryptographic pin manifest (exact `Pin`s only; supports writable `*Store` and `*ReadOnlyStore` / `OpenSnapshot`); verified `complete_at_write` closure is not offered in this release. May change in a `0.3.x` release while the contract is proposed. |
 | Local filesystem store format (`recordprims-fs/v2`) | Later `0.x` releases open stores written by earlier `0.x` releases (`0.1.x`, `0.2.x`, `0.3.x`), or a store-format change ships with a documented migration and a changelog entry. |
 | Bucket stratum (`internal/stratum/bucketcas`) | Experimental and internal; no public API, not tested against a cloud storage provider. |
 | TypeScript and Python bindings | Planned (built on the verified Rust core). |
@@ -102,9 +102,10 @@ Both the pure-Go module (`conformance/v1-ledger.json`) and the Rust crate
   `OpenOrInit` / `open_or_init` (`InitializedByOpen` / `initialized_by_open`),
   `Init` / `init`, `Open` / `open`, and `OpenExisting` / `open_existing`.
 - **Read-only inspection & discovery:** zero-mutation `OpenReadOnly` /
-  `open_read_only` (`LOCK_SH`, `ReadOnlyStore`, `ReadOnlyStream`, Rust
-  `OwnedReadOnlyStream`), lockless `OpenSnapshot` / `open_snapshot` for
-  quiescent copies, and `ListStreams` / `list_streams`.
+  `open_read_only` (shared lock: Unix `LOCK_SH` / Windows shared `LockFileEx`;
+  `ReadOnlyStore`, `ReadOnlyStream`, Rust `OwnedReadOnlyStream`), lockless
+  `OpenSnapshot` / `open_snapshot` for quiescent copies, and `ListStreams` /
+  `list_streams`.
 - **Streams, revisions, & holds:** plain and continuation streams in
   single-revision or revisioned mode (`OpenStream`, `OpenExistingStream`, Rust
   `OwnedStream`), `Append`, `Retire`, `Protect`, `Reconcile`, `Head`,

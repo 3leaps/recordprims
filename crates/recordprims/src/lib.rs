@@ -25,6 +25,10 @@ mod sys;
 #[doc(hidden)]
 pub mod wire;
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
@@ -45,8 +49,9 @@ pub use compaction::{
     StreamSeal, StreamStorageUsage,
 };
 pub use error::{
-    is_indeterminate, DamagedTailKind, Error, ErrorCode, IoClass, STORE_INVALID_DIR_NOT_EMPTY,
-    STORE_INVALID_INCOMPLETE_INIT,
+    is_indeterminate, DamagedTailKind, Error, ErrorCode, IoClass,
+    STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH, STORE_INVALID_DIR_NOT_EMPTY,
+    STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH, STORE_INVALID_INCOMPLETE_INIT,
 };
 pub use fsroot::Options as FsOptions;
 pub use instant::{
