@@ -241,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     let streams = ro.list_streams()?;
-    println!("read-only stream discovery: {:?}", streams);
+    println!("read-only stream discovery: {streams:?}");
     ro.close()?;
 
     handle_b.close()?;
