@@ -21,9 +21,11 @@ contract in both pure Go and Rust over a shared local-filesystem layout
 
 Records are stored as canonical, digest-addressed JSON envelopes and optional
 content-addressed external bodies governed by the pinned `durable-record/v1`
-specification. A reader or auditor five years later does not need to run your
-application binary to parse, verify, or check the integrity of the history; the
-contract alone defines the meaning of every journal entry, pin, hold, and seal.
+specification. A reader or auditor inspecting the store later does not need to
+run your application binary to parse, verify, or check the integrity of the
+envelope, revision chain, holds, and seals; the contract alone defines those
+rules (application context is still needed to interpret your own domain
+payloads).
 
 ### 2. Crash and compliance honesty built into the primitive
 
@@ -41,8 +43,10 @@ Instead of bolting idempotency, retention, and holds onto application code:
   `Error::DamagedTail` naming the exact last valid cut offset for operator
   recovery.
 - **Structural use restrictions (holds):** `Protect` / `protect` places holds
-  that block serving, export, and reuse (`ReadServed` / `Release`) while keeping
-  records readable for authorized audit and preserving the underlying evidence.
+  that block serving, export, and reuse (`ReadServed` / `Release`) without
+  deleting bytes; record metadata and preserved bytes remain on disk so
+  adopters can build their own authorized audit read path and access policy
+  outside the serving interface.
 - **Detached cryptographic stream seals and compaction:** `SealStream` /
   `seal_stream` produces a detached verifiable seal over a stream cut;
   `SealAndCompactStream` / `seal_and_compact_stream` creates a sealed
@@ -52,13 +56,15 @@ Instead of bolting idempotency, retention, and holds onto application code:
 
 ### 3. Per-operation locking with optimistic concurrency
 
-Advisory store locking is acquired per operation — exclusive (`LOCK_EX`) for
-writes, shared (`LOCK_SH`) for `OpenReadOnly` / `open_read_only` — and released
-before each call returns. Multiple handles in the same process or across
-processes on the same host can stay open concurrently, coordinate updates on
-revisioned records through compare-and-swap (`RevisionConflict` + reload/retry),
-and run read-only inspection or lockless snapshot verification (`OpenSnapshot` /
-`open_snapshot`) without blocking long-lived sessions.
+Store locking is acquired per operation — exclusive (`LOCK_EX` / exclusive
+`LockFileEx`) on a writable `Store` (for both reads and writes), shared
+(`LOCK_SH` / shared `LockFileEx`) on `OpenReadOnly` / `open_read_only` — and
+released before each call returns. `LockTimeout` / `lock_timeout` defaults to
+zero (failing fast with `ErrLocked` / `Error::Locked`), so concurrent handles
+on the same host set a `LockTimeout` or retry on contention, coordinate updates
+on revisioned records through compare-and-swap (`RevisionConflict` +
+reload/retry), and use `OpenReadOnly` or lockless `OpenSnapshot` /
+`open_snapshot` for inspection.
 
 ## Five workloads where recordprims fits
 
@@ -87,10 +93,10 @@ schedules while keeping the seal and provenance chain intact.
 
 Architecture decisions, policy approvals, incident timelines, and regulated
 datasets often require holds that stop downstream serving, export, or reuse
-while preserving auditability. `recordprims` enforces those holds at the storage
+without destroying evidence. `recordprims` enforces those holds at the storage
 primitive itself — `ReadServed` refuses to deliver held bytes as a single opaque
-`not_served` outcome, while authorized audit flows still see the preserved
-record.
+`not_served` outcome, while preserving bytes and metadata on disk so adopters
+can implement their own authorized audit access outside the serving path.
 
 ### 4. Interactive review and local editorial workflows
 
@@ -118,9 +124,10 @@ verifiable local system of record.
 | Need / trade-off | `recordprims` | SQLite / embedded SQL | Raw JSONL / NDJSON files | Event brokers (Kafka, NATS, etc.) | Object storage (S3, GCS, etc.) |
 | --- | --- | --- | --- | --- | --- |
 | **Primary role** | Contract-first local system of record with receipts, holds, seals, and compaction | General-purpose local relational database and query engine | Lightweight ad-hoc log or export format | Distributed event transport and fan-out | Durable multi-host blob storage |
-| **Readable without the app** | Yes — defined by `durable-record/v1` contract | Requires schema/application context to interpret domain rules | Partially — format is ad-hoc; no standard revision, hold, or receipt rules | Broker-managed retention; payloads are app-defined | Blobs only; no built-in revision, idempotency, or hold semantics |
-| **Idempotency & crash reconciliation** | Built in (keyed writes, typed receipts, `Reconcile`, explicit `ErrDamagedTail`) | Transactions are ACID, but idempotency keys, receipts, and holds are app-built | Must be hand-built; torn tails often ignored or silently truncated | At-least-once / broker-specific; not a local revisioned record store | Conditional puts exist, but journal/reconciliation protocol is app-built |
-| **Holds & audit separation** | Built in (`Protect` blocks serve/export/reuse while preserving auditability) | Application-enforced | Application-enforced | Application-enforced | Retention locks exist per object, not per-record serve/audit semantics |
+| **Durability boundary** | Process-loss durability (`survives_process_loss`); power-loss survival is **not** claimed | Power-loss ACID durability in default `FULL`/`EXTRA` synchronous modes on suitable hardware | Depends entirely on caller `fsync` and atomic rename discipline | Broker replication and disk-flush policy | Provider-managed multi-AZ durability |
+| **Readable without the app** | Envelope, revisions, holds, and seals are contract-defined (`durable-record/v1`); domain payload schemas still need app context | Table schema and SQLite format are self-describing, while domain rules and payload semantics need app context | Partially — ad-hoc format; no standard revision, hold, or receipt rules | Broker-managed retention; payloads and domain semantics are app-defined | Blobs only; no built-in revision, idempotency, or hold semantics |
+| **Idempotency & crash reconciliation** | Built in (keyed writes, typed receipts, `Reconcile` with `found`/`unknown`, explicit `ErrDamagedTail`) | Transactions are ACID; idempotency keys, receipts, and holds are app-built | Must be hand-built; torn tails often ignored or silently truncated | Modern brokers offer idempotent/transactional producers, but as distributed transport rather than a local revisioned record store | Conditional puts exist, but journal/reconciliation protocol is app-built |
+| **Holds & evidence preservation** | Built in (`Protect` blocks serve/export/reuse without deleting bytes; metadata stays readable; audit read path is adopter-built) | Application-enforced | Application-enforced | Application-enforced | Retention locks exist per object, not per-record serve/hold semantics |
 | **Ad-hoc SQL queries / joins** | No — build disposable projections above `recordprims` | Yes — SQLite's core strength | No | No | No |
 | **Best combination** | Authoritative durable history | Disposable query/search index projected from `recordprims` | Export/interchange artifact | Transport feeding curated writes into `recordprims` | Future remote stratum / archive target for sealed cuts |
 
@@ -137,9 +144,10 @@ parity and pass all **400/400 vectors** of the pinned `durable-record/v1`
 contract (`3leaps/crucible` `v0.2.16`, recorded in `conformance/v1-ledger.json`
 and `conformance/v1-ledger-rust.json`). Neither implementation is treated as the
 sole reference: a bidirectional differential suite (`make crosscheck`) runs the
-same operations through Go and Rust, verifies byte-identical on-disk output, and
-confirms that each implementation opens and operates on stores written by the
-other without rewriting derived indexes.
+same operations through Go and Rust, verifies byte-identical journals,
+`heads.idx`/`records.idx` indexes, and bodies (with per-store IDs, keys, and
+keyed digests excepted), and confirms that each implementation opens and
+operates on stores written by the other without rewriting derived indexes.
 
 In practice, a Go service can write a store while a Rust CLI or verifier
 inspects it read-only (or vice versa) with zero translation layer. The verified

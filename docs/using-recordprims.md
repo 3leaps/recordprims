@@ -17,18 +17,18 @@ patterns for applications embedding the pure-Go module
 Both Go and Rust expose the same six store entrypoints so each caller can state
 whether it expects to create, mutate, or inspect a store:
 
-| Need | Go | Rust | Creates store? | Lock acquired |
+| Need | Go | Rust | Creates / initializes store? | Lock behavior |
 | --- | --- | --- | --- | --- |
-| Create a new store in an existing empty directory | `Init` | `init` | Yes (fails if non-empty) | Exclusive (`LOCK_EX`) during init |
-| Open or initialize in one race-free step (most apps) | `OpenOrInit` | `open_or_init` | Creates leaf dir if absent, or initializes empty dir | Exclusive (`LOCK_EX`) during init/open |
-| Open a store (auto-initializes an empty existing dir) | `Open` | `open` | Initializes empty dir; fails if dir absent | Exclusive (`LOCK_EX`) per op |
-| Open only an already-initialized store (require existing history) | `OpenExisting` | `open_existing` | Never (`ErrStoreNotFound` / `Error::StoreNotFound`) | Exclusive (`LOCK_EX`) per op |
-| Inspect a live store concurrently with zero mutations | `OpenReadOnly` | `open_read_only` | Never | Shared (`LOCK_SH`) per op |
+| Create a new store in an existing empty directory | `Init` | `init` | Initializes an existing empty dir (fails if non-empty or absent) | Does not take the store lock before its emptiness check; concurrent first-time starts should use `OpenOrInit` / `open_or_init` |
+| Open or initialize in one race-free step (most apps) | `OpenOrInit` | `open_or_init` | Creates leaf dir if absent, or initializes empty dir | Exclusive lock (`LOCK_EX` / exclusive `LockFileEx`) during init/open and per op |
+| Open an initialized store (missing/uninitialized -> `ErrStoreInvalid`) | `Open` | `open` | Never creates or initializes | Exclusive lock (`LOCK_EX` / exclusive `LockFileEx`) per op (for both reads and writes) |
+| Open only an already-initialized store (absent/empty -> `ErrStoreNotFound`) | `OpenExisting` | `open_existing` | Never creates or initializes | Exclusive lock (`LOCK_EX` / exclusive `LockFileEx`) per op (for both reads and writes) |
+| Inspect a live store concurrently with zero mutations | `OpenReadOnly` | `open_read_only` | Never | Shared lock (`LOCK_SH` / shared `LockFileEx`) per op (`Release` holds it for the entire release) |
 | Inspect a frozen copy or backup without OS locking | `OpenSnapshot` | `open_snapshot` | Never | None (caller guarantees quiescence) |
 
 Use `ListStreams` / `list_streams` on either a `Store` or `ReadOnlyStore` to
-discover existing streams (`ID`, `Mode`, `Sealed`, `Reclaimed`) without opening
-each stream ahead of time.
+discover existing streams (`ID`, `Mode`, `Continues`, `Sealed`, `Reclaimed`)
+without opening each stream ahead of time.
 
 ### `OpenOrInit` / `open_or_init` notes
 
@@ -42,7 +42,12 @@ each stream ahead of time.
 - Distinguishes an incomplete prior initialization
   (`errors.Is(err, ErrIncompleteInit)` / `err.is_incomplete_init()`) from a
   foreign non-empty directory (`errors.Is(err, ErrDirectoryNotEmpty)` /
-  `err.is_directory_not_empty()`).
+  `err.is_directory_not_empty()`). Root ownership and permission/DACL checks
+  run **before** the directory-emptiness check, so a foreign non-empty
+  directory with permissive permissions (for example Unix mode `0755`) is
+  refused on permissions rather than `ErrDirectoryNotEmpty`. For the full
+  operator remedy and `lock`-only rules, see
+  [docs/storage-strata.md](storage-strata.md).
 
 ### Choosing a stream mode and read pattern
 
@@ -62,14 +67,29 @@ explicit use-purpose rules (`serve`, `export`, `reuse`). Note that
 `recordprims` does not yet offer cursor- or offset-based incremental stream
 tailing.
 
-## 2. Per-operation locking and optimistic concurrency (CAS)
+## 2. Per-operation locking, contention, and optimistic concurrency (CAS)
 
 **Store locking is per operation, not held for the lifetime of an open `Store`
 handle.** Multiple handles in the same process or across processes on the same
-host can keep a `Store` open simultaneously; each store or stream operation
-acquires the advisory store lock (exclusive for write operations, shared for
-`ReadOnlyStore`), performs its durable work, and releases the lock before
-returning.
+host can keep a `Store` open simultaneously. Each operation acquires the store
+lock (Unix advisory `LOCK_EX` / `LOCK_SH`; Windows exclusive or shared
+`LockFileEx`), performs its work, and releases the lock before returning:
+
+- **Zero default timeout (fail-fast contention):** `LockTimeout` /
+  `lock_timeout` on `OpenOptions`, `OpenOrInitOptions`, and `ReadOnlyOptions`
+  defaults to **zero**. When another handle holds a conflicting lock, the call
+  fails immediately with `ErrLocked` / `Error::Locked`. Concurrent callers
+  should set a positive `LockTimeout` / `lock_timeout` or retry on `ErrLocked`
+  / `Error::Locked`.
+- **Writable `Store` reads take the exclusive lock too:** every operation on a
+  writable `Store` or `Stream` — including reads such as `Head`, `ReadServed`,
+  and `ListStreams` — acquires the exclusive lock. Use `OpenReadOnly` /
+  `open_read_only` when concurrent readers should share access without
+  blocking each other.
+- **Read-only `Release` lock duration:** on a `ReadOnlyStore`, `Release` holds
+  the shared lock for the **entire duration** of frame delivery (so a slow sink
+  delays concurrent writers). For long-running offline exports, prefer
+  `OpenSnapshot` / `open_snapshot` over a quiescent copy.
 
 For mutable revisioned records (`ModeRevisioned` / `Mode::Revisioned`),
 coordinate concurrent writers with compare-and-swap (CAS):

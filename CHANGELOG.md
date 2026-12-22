@@ -13,7 +13,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   package boundary — `recordprims::fsroot` is now private (`recordprims::FsOptions`
   remains re-exported at the crate root) and internal `Error` constructor
   helpers (`store_invalid`, `schema`, `journal_invalid`, `io`,
-  `with_cleanup_io`) are now `pub(crate)`
+  `with_cleanup_io`) are now `pub(crate)`; additionally, `HeadInfo` and
+  `RevisionView` each gained `pub imported_from: Option<SourcePin>` (breaking
+  struct literals and exhaustive destructuring on those all-public structs)
 - Rust `durable-record/v1` conformance completed at 400/400 vectors in
   `conformance/v1-ledger-rust.json`, bringing the Rust crate to full
   `recordprims-fs/v2` local-store parity with Go
@@ -21,9 +23,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   with predecessor reclamation, and storage usage accounting (`continuation_state`,
   `establish_restrictions`, `resolve_source_pin`, `seal_stream`,
   `verify_stream_seal`, `seal_and_compact_stream`, `reclaim_sealed_ancestor`,
-  `storage_usage`) across `Store`, `Stream`, and `OwnedStream`, verified
-  byte-for-byte with Go in `make crosscheck`; `.fulmen/repo.yaml` locks
-  Profile B (`bindings.rust: shipped`)
+  `storage_usage`) across `Store`, `Stream`, and `OwnedStream`, verified in
+  `make crosscheck` (byte-identical journals, `heads.idx`/`records.idx`
+  indexes, and bodies; per-store IDs, keys, and keyed digests excepted);
+  `.fulmen/repo.yaml` locks Profile B (`bindings.rust: shipped`)
 - Fixed (Rust, Windows): `open_lock_file` applies the owner-only security
   descriptor only when creating a new `lock` file, refusing a pre-existing
   permissive `lock` file instead of silently rewriting its DACL (resolves the
@@ -44,6 +47,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Fixed (Go and Rust, macOS): avoided a Darwin/XNU concurrent
   `openat(O_RDWR | O_CREAT | O_NOFOLLOW)` `ENOENT` race in `OpenLockFile` /
   `open_lock_file`
+- Changed (Go): a lock-file open failure on a mutating operation now reports
+  `*IOError{Op: "lock"}` where `v0.2.0` reported `Op: "open"`
 - Documentation and examples: added positioning and use-case guide
   ([docs/why-recordprims.md](docs/why-recordprims.md)), consumer and operations
   guide ([docs/using-recordprims.md](docs/using-recordprims.md)) covering store

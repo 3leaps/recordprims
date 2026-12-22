@@ -21,18 +21,20 @@ rewriting derived indexes.
   writes), lockless `open_snapshot` for quiescent copies, and `list_streams`
   across `Store`, `ReadOnlyStore`, `Stream`, `OwnedStream`, `ReadOnlyStream`,
   and `OwnedReadOnlyStream`.
-- **Per-operation locking with optimistic concurrency (CAS):** advisory locks
-  are held only per operation, not across handle lifetime. Multiple handles on
-  the same host cooperate via `Mode::Revisioned` compare-and-swap
-  (`WriteOutcome::RevisionConflict` returns the authoritative head pin).
+- **Per-operation locking with optimistic concurrency (CAS):** store locks are
+  held only per operation, not across handle lifetime. `lock_timeout` defaults
+  to zero (failing fast with `Error::Locked` on contention); set `lock_timeout`
+  or retry for concurrent handles, and coordinate `Mode::Revisioned` updates
+  via CAS (`WriteOutcome::RevisionConflict` returns the authoritative head
+  pin).
 - **Crash honesty and reconciliation:** every write carries an idempotency key
   and returns a typed `Receipt`; indeterminate errors check for a recorded
   receipt via `reconcile` (`found` within the idempotency window, or `unknown`
   when unresolved) instead of blind fresh-key retries, and torn journal tails
   fail closed with `Error::DamagedTail` rather than silently truncating.
 - **Structural holds (`protect`):** block serving, export, and reuse
-  (`read_served` / `release`) while keeping records readable for authorized
-  audit.
+  (`read_served` / `release`) without deleting bytes; metadata remains readable
+  on disk while authorized audit read paths are left to the adopter.
 - **Content-addressed bodies, detached seals, and compaction:** deduplicate
   large payloads with `put_body` / `remove_body`, anchor cuts with detached
   cryptographic seals (`seal_stream` / `verify_stream_seal`), monitor footprint
@@ -94,9 +96,10 @@ read-only stream discovery, see
 
 Both the pure-Go module and this Rust crate are verified against the same
 400-vector `durable-record/v1` conformance suite and a bidirectional
-differential check (`make crosscheck`) that requires byte-identical on-disk
-output and cross-opening without rewriting indexes. A Rust binary can read or
-append to a store created by Go (and vice versa) directly.
+differential check (`make crosscheck`) that requires byte-identical journals,
+`heads.idx`/`records.idx` indexes, and bodies (per-store IDs, keys, and keyed
+digests excepted) and cross-opening without rewriting indexes. A Rust binary
+can read or append to a store created by Go (and vice versa) directly.
 
 ## Scope and boundaries
 

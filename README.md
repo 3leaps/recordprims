@@ -28,14 +28,16 @@ application, search indexes, or analytical projections when you need:
   - Explicit torn-tail refusal (`ErrDamagedTail` / `Error::DamagedTail`) —
     never silent truncation.
   - Structural holds (`Protect` / `protect`) that block serving, export, and
-    reuse while keeping records readable for authorized audit.
+    reuse without deleting bytes; metadata stays readable on disk (authorized
+    audit read paths are adopter-built outside the serving interface).
   - Detached cryptographic stream seals (`SealStream` / `seal_stream`) and
     sealed-continuation compaction with predecessor reclamation.
-- **Per-operation locking with optimistic concurrency:** multiple handles on the
-  same host cooperate safely without holding an exclusive lock across handle
-  lifetime, using CAS (`RevisionConflict`) for revisioned updates and
-  zero-mutation `OpenReadOnly` (`LOCK_SH`) or lockless `OpenSnapshot` for
-  inspection.
+- **Per-operation locking with optimistic concurrency:** store locks are held
+  per operation rather than across handle lifetime (default `LockTimeout` /
+  `lock_timeout` is zero, failing fast with `ErrLocked` / `Error::Locked`
+  unless configured or retried); concurrent handles coordinate revisioned
+  updates via CAS (`RevisionConflict`) and inspect via zero-mutation
+  `OpenReadOnly` or lockless `OpenSnapshot`.
 - **Polyglot interoperability:** a Go writer and a Rust reader (or vice versa)
   operate over the exact same on-disk `recordprims-fs/v2` store, verified by
   bidirectional differential checks (`make crosscheck`).
@@ -70,7 +72,7 @@ What each surface promises:
 | Go module (`github.com/3leaps/recordprims`) | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
 | Rust crate (`recordprims`) | Supported for the local filesystem store (`recordprims-fs/v2`) at full parity with Go (400/400 `durable-record/v1` conformance vectors, bodies, plain and continuation streams, detached seals, compaction, reclamation, read-only/snapshot opens, `open_or_init`, `list_streams`); **no collection support**. crates.io availability follows the verified registry publication step for each release. |
 | Go `collection` package (`github.com/3leaps/recordprims/collection`) | Experimental, Go only. Implements `record-collection/v0` shape, `AppendCollection`, and serving-mode `Verify` as a cryptographic pin manifest (exact `Pin`s only, writable `*Store` only); verified `complete_at_write` closure is not offered in this release. May change in a `0.3.x` release while the contract is proposed. |
-| Local filesystem store format (`recordprims-fs/v2`) | Later `0.x` releases open stores written by `0.1.x` and `0.2.x`, or a store-format change ships with a documented migration and a changelog entry. |
+| Local filesystem store format (`recordprims-fs/v2`) | Later `0.x` releases open stores written by earlier `0.x` releases (`0.1.x`, `0.2.x`, `0.3.x`), or a store-format change ships with a documented migration and a changelog entry. |
 | Bucket stratum (`internal/stratum/bucketcas`) | Experimental and internal; no public API, not tested against a cloud storage provider. |
 | TypeScript and Python bindings | Planned (built on the verified Rust core). |
 
@@ -116,8 +118,10 @@ Both the pure-Go module (`conformance/v1-ledger.json`) and the Rust crate
   reclamation (`SealAndCompactStream`, `ReclaimSealedAncestor`), watermarked
   local stream indexes, and storage accounting (`StorageUsage`).
 - **Cross-language verification:** `make crosscheck` executes identical
-  operation scripts through Go and Rust, requiring byte-identical on-disk output
-  and verifying bidirectional cross-open without rewriting derived indexes.
+  operation scripts through Go and Rust, requiring byte-identical journals,
+  `heads.idx`/`records.idx` indexes, and bodies (per-store IDs, keys, and keyed
+  digests excepted) and verifying bidirectional cross-open without rewriting
+  derived indexes.
 
 **Experimental Go-only `collection` package:**
 `github.com/3leaps/recordprims/collection` implements the proposed

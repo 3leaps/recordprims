@@ -38,8 +38,11 @@ and expanded consumer documentation and examples.
   owner-only DACL only on create and refuses pre-existing permissive lock
   files.
 - **Breaking (Rust):** `recordprims::fsroot` is now private (`FsOptions`
-  remains re-exported at crate root) and internal `Error` constructors are
-  `pub(crate)` (no Go breaking changes).
+  remains re-exported at crate root), internal `Error` constructors are
+  `pub(crate)`, and `HeadInfo` / `RevisionView` gained
+  `pub imported_from: Option<SourcePin>` (breaks struct literals and exhaustive
+  destructuring). No Go API breaks (lock-file open failures on mutating Go
+  operations now report `*IOError{Op: "lock"}` instead of `Op: "open"`).
 - **Consumer docs and runnable Rust example:** added
   [docs/why-recordprims.md](docs/why-recordprims.md),
   [docs/using-recordprims.md](docs/using-recordprims.md), and
