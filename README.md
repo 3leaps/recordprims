@@ -5,7 +5,7 @@ Durable records for programs that must outlive their writers.
 `recordprims` is a library-first local record store implementing the
 [`durable-record/v1`](https://github.com/3leaps/crucible) contract in both
 **pure Go (cgo-free)** and **Rust** under one version and one shared conformance
-suite. In `v0.3.0`, both implementations reach full local-filesystem
+suite. Both implementations maintain full local-filesystem
 (`recordprims-fs/v2`) parity — passing all **400/400 `durable-record/v1`
 conformance vectors** and opening each other's stores natively without rewriting
 indexes.
@@ -62,7 +62,7 @@ The Go module is cgo-free and requires **Go 1.26** or newer; the Rust crate's
 MSRV is **Rust 1.88**. The language and binding architecture is recorded in
 [ADR-0001](docs/decisions/ADR-0001-profile-b-twin-and-bindings.md).
 
-## Status (`0.3.0`)
+## Status (`0.3.1`)
 
 What each surface promises:
 
@@ -127,8 +127,10 @@ Both the pure-Go module (`conformance/v1-ledger.json`) and the Rust crate
 **Experimental Go-only `collection` package:**
 `github.com/3leaps/recordprims/collection` implements the proposed
 `record-collection/v0` contract (shape layer, `AppendCollection`, and
-serving-mode `Verify`) for bounded sets and ordered lists of exact `Pin`s (up to
-10,000 direct members; larger groupings compose child collection pins — see
+serving-mode `Verify` / `VerifyReadOnly` over writable `*Store`,
+`*ReadOnlyStore`, and `OpenSnapshot`) for bounded sets and ordered lists of
+exact `Pin`s (up to 10,000 direct members; larger groupings compose child
+collection pins — see
 [docs/collection-of-collections.md](docs/collection-of-collections.md)).
 
 ## Documentation and examples

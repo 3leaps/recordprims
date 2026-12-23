@@ -7,6 +7,62 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+- **Programmatic `OpenOrInit` / `open_or_init` option-mismatch matching (Go and
+  Rust, additive):**
+  - Go: added `ErrOptionMismatch` wrapping `ErrStoreInvalid` with unchanged
+    error messages (`idempotency window mismatch`,
+    `body_removal_stream mismatch`), preserving `IdempotencyWindow` precedence
+    when both differ and excluding store-integrity failures (such as a profile
+    digest mismatch)
+  - Rust: exported `STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH`,
+    `STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH`, and
+    `Error::is_option_mismatch()`, preserving existing `store_invalid_reason()`
+    strings and excluding store-integrity failures
+  - Extended `make crosscheck` to verify `option_mismatch` and window-first
+    precedence across Go and Rust
+- **Experimental Go `collection` package — read-only verification and batched
+  metadata-only reads (`github.com/3leaps/recordprims/collection`):**
+  - Added additive `ReadOnlyStreamOpener`, `ExistingReadOnlyStreams`, and
+    `VerifyReadOnly` supporting `*recordprims.ReadOnlyStore` (`OpenReadOnly`
+    and `OpenSnapshot`). `ExistingReadOnlyStreams` opens both plain and
+    continuation streams directly, while `ExistingStreams` on `*Store`
+    remains unchanged (callers on writable stores continue supplying a custom
+    opener for continuation members)
+  - Batched metadata-only (`Bodies: false`) member reads per stream via
+    `Release(PurposeServe)` across `Verify`, `VerifyReadOnly`, and
+    `AppendCollection`: after opening the stream, a fully served multi-member
+    stream performs one batched read instead of one read per member (single-member
+    streams skip batching and stay per-pin). The improvement applies to
+    **fully served multi-member streams**: a stream with any unserved member
+    discards speculative batch state and falls back to plain per-pin
+    `ReadServed` (one refused batch plus one read per member, i.e., `N+1`
+    read passes) without exposing refusal reasons, counts, or omissions,
+    preserving `Cut: nil` on `protection_unavailable` no-cut refusals and
+    result opacity (unchanged from `v0.3.0`; constant execution timing is not
+    claimed). `Bodies: true` is unchanged and stays per-pin so peak body
+    memory and per-call lock holds stay bounded
+- **Operational tests, docs, and Rust crate hygiene:**
+  - Added end-to-end automated tests in Go and Rust covering the documented
+    torn-tail operator recovery procedure (`DamagedTornLine` and
+    `DamagedIncompleteGroup`) and confirming healthy streams remain directly
+    openable by ID when another stream fails `ListStreams` / `list_streams`
+    closed
+  - Clarified `ListStreams` / `list_streams` discovery scope (whole-call
+    failure on invalid discovery metadata or quarantine `SEALED` marker;
+    `seq=1` header check only on live unsealed streams; `Sealed: true`
+    reserved for sealed streams and sealed/reclaimed predecessors), option-mismatch
+    recovery (`Open`/`OpenExisting`, never re-initialize), batched verification
+    lock hold next to `LockTimeout`, and cross-platform locking (`LOCK_EX`/
+    `LOCK_SH` and Windows `LockFileEx`)
+  - Updated `crates/recordprims/examples/revisioned-cas.rs` to acquire
+    exclusive temp-directory ownership via `fs::create_dir` before arming an
+    RAII cleanup guard, and compile-checked `crates/recordprims/README.md` in
+    CI via `#[cfg(doctest)]`
+  - Updated `collection/doc.go` experimental version note from `0.2.x` to
+    `0.3.x`
+
 ## [0.3.0] - 2026-12-22
 
 - **Breaking (Rust):** tightened crate public visibility to match the Go
@@ -320,7 +376,8 @@ The first tag. Pre-release; the API will change before 0.1.0.
   oracle, sibling-prim allow-list, exported-API scan, workflow digest pins, a
   vocabulary-free content check, and a maintainer public-surface scan
 
-[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/3leaps/recordprims/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/3leaps/recordprims/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/3leaps/recordprims/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/3leaps/recordprims/compare/v0.1.3...v0.1.4
