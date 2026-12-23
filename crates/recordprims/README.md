@@ -8,7 +8,7 @@ Records are stored as canonical, digest-addressed JSON envelopes (with optional
 content-addressed external bodies) so they remain readable and verifiable from
 the contract alone — without running the originating application.
 
-In `0.3.0`, the Rust crate reaches **full local-filesystem (`recordprims-fs/v2`)
+The Rust crate maintains **full local-filesystem (`recordprims-fs/v2`)
 parity** with the pure-Go implementation (`github.com/3leaps/recordprims`): both
 implementations pass all **400/400 `durable-record/v1` conformance vectors**
 (`3leaps/crucible` `v0.2.16`) and open each other's stores natively without
@@ -17,11 +17,13 @@ rewriting derived indexes.
 ## What you get
 
 - **Single-step lifecycle and zero-mutation inspection:** `open_or_init` (with
-  `initialized_by_open`), `open_existing`, `open_read_only` (shared lock:
-  Unix `LOCK_SH` / Windows shared `LockFileEx`, zero writes), lockless
-  `open_snapshot` for quiescent copies, and `list_streams`
-  across `Store`, `ReadOnlyStore`, `Stream`, `OwnedStream`, `ReadOnlyStream`,
-  and `OwnedReadOnlyStream`.
+  `initialized_by_open` and programmatic `Error::is_option_mismatch`,
+  `is_incomplete_init`, and `is_directory_not_empty`), `open_existing`,
+  `open_read_only` (shared lock: Unix `LOCK_SH` / Windows shared `LockFileEx`,
+  zero writes), lockless `open_snapshot` for quiescent copies, and store-wide
+  discovery through `Store::list_streams` and `ReadOnlyStore::list_streams`,
+  alongside borrowed and owned stream handles (`Stream`, `OwnedStream`,
+  `ReadOnlyStream`, `OwnedReadOnlyStream`).
 - **Per-operation locking with optimistic concurrency (CAS):** store locks are
   held only per operation, not across handle lifetime. `lock_timeout` defaults
   to zero (failing fast with `Error::Locked` on contention); set `lock_timeout`

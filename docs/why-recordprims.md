@@ -170,13 +170,15 @@ Important scope boundaries to know before adopting `collection`:
   metadata, tags, or annotations. Larger groupings compose child collection pins
   in a parent collection (see
   [docs/collection-of-collections.md](collection-of-collections.md)).
-- **Go-only and write-store-only today:** the Rust crate does not implement
-  collections, and `collection.AppendCollection` / `collection.Verify` currently
-  operate over writable `*recordprims.Store` / `*recordprims.Stream` handles
-  (not `ReadOnlyStore`).
+- **Go-only today:** the Rust crate does not implement collections. In Go,
+  `collection.AppendCollection` writes through a writable `*recordprims.Stream`,
+  while serving-mode verification supports both writable stores
+  (`collection.Verify`) and read-only or snapshot handles
+  (`collection.VerifyReadOnly` with `collection.ExistingReadOnlyStreams`).
 - **No verified `complete_at_write` closure yet:** `AppendCollection` refuses a
-  `complete_at_write` claim before publishing, and `Verify` performs a current
-  serving-mode check reporting `closure_unproven` on historical claims.
+  `complete_at_write` claim before publishing, and `Verify` / `VerifyReadOnly`
+  perform a current serving-mode check reporting `closure_unproven` on
+  historical claims.
 
 ## Boundaries and non-goals
 

@@ -7,6 +7,52 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ---
 
+## v0.3.1 - 2026-12-23
+
+Patch release pinned to `3leaps/crucible` `v0.2.16` (`919f673`) with **no
+breaking changes** in Go or Rust. Adds programmatic `OpenOrInit`
+option-mismatch detection, automated end-to-end torn-tail recovery and
+`ListStreams` discovery tests/docs, Rust example & crate README doctest
+hardening, and read-only plus batched metadata-only verification for the
+experimental Go `collection` package.
+
+- **Programmatic `OpenOrInit` / `open_or_init` option-mismatch matching (Go and
+  Rust):** added Go `ErrOptionMismatch` (wrapping `ErrStoreInvalid`, preserving
+  exact `v0.3.0` message text) and Rust `Error::is_option_mismatch()` with
+  `STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH` /
+  `STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH` constants, keeping
+  `IdempotencyWindow` precedence and excluding store-integrity damage (such as
+  profile digest mismatch).
+- **Read-only and batched metadata-only `collection` verification (Go,
+  experimental):**
+  - Added additive `ReadOnlyStreamOpener`, `ExistingReadOnlyStreams` (opening
+    both plain and continuation streams directly), and `VerifyReadOnly` over
+    `*recordprims.ReadOnlyStore` (`OpenReadOnly` and `OpenSnapshot`).
+  - Batched metadata-only (`Bodies: false`) `Verify`, `VerifyReadOnly`, and
+    `AppendCollection` observations per stream via `Release(PurposeServe)`:
+    after opening the stream, a fully served multi-member stream performs one
+    batched read instead of one read per member (single-member streams skip
+    batching and stay per-pin). The improvement applies to fully served
+    multi-member streams: a stream with any unserved member discards the
+    refused batch and falls back to plain per-pin `ReadServed` (one refused
+    batch plus one read per member, i.e., `N+1` read passes), keeping result
+    opacity unchanged from `v0.3.0` (constant execution timing is not claimed)
+    and preserving `Cut: nil` on no-cut refusals. `Bodies: true` is unchanged
+    and stays per-pin to bound peak body memory and lock holds.
+- **Operational tests, docs, and Rust crate hygiene:** automated Go and Rust
+  tests for the documented torn-tail recovery procedure and healthy-stream
+  direct access when `ListStreams` fails closed, scoped `ListStreams` discovery
+  docs (`seq=1` header check on live unsealed streams), exclusive tempdir
+  cleanup in `crates/recordprims/examples/revisioned-cas.rs`, CI doctest checks
+  for `crates/recordprims/README.md`, and cross-platform lock wording
+  (`LOCK_EX`/`LOCK_SH` + Windows `LockFileEx`).
+- One signed tag, `v0.3.1`, is the common source for the Go module and the
+  `recordprims` `0.3.1` Rust crate.
+
+Details: [docs/releases/v0.3.1.md](docs/releases/v0.3.1.md).
+
+---
+
 ## v0.3.0 - 2026-12-22
 
 Milestone release pinned to `3leaps/crucible` `v0.2.16` (`919f673`). **One
@@ -89,19 +135,3 @@ number-token conversion work.
   `recordprims` `0.2.0` Rust crate.
 
 Details: [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
-
----
-
-## v0.1.4 - 2026-12-07
-
-Patch release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), with one fix
-to body reads in `Release` and `ReadServed` with `full_content`.
-
-- `Release` and `ReadServed` with `full_content`, in Go and Rust, decide holds,
-  retirement and selection before reading any body file, and read each
-  distinct body file once per call. Outcomes and frames are unchanged.
-- No API change; the contract pin is unchanged.
-- One signed tag, `v0.1.4`, is the common source for the Go module and the
-  `recordprims` `0.1.4` Rust crate.
-
-Details: [docs/releases/v0.1.4.md](docs/releases/v0.1.4.md).
