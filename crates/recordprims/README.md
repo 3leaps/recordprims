@@ -11,7 +11,7 @@ the contract alone — without running the originating application.
 The Rust crate maintains **full local-filesystem (`recordprims-fs/v2`)
 parity** with the pure-Go implementation (`github.com/3leaps/recordprims`): both
 implementations pass all **400/400 `durable-record/v1` conformance vectors**
-(`3leaps/crucible` `v0.2.16`) and open each other's stores natively without
+(`3leaps/crucible` `v0.2.25`) and open each other's stores natively without
 rewriting derived indexes.
 
 ## What you get

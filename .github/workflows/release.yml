@@ -22,7 +22,7 @@ jobs:
     name: Verify tag and anchors
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001:1001
     env:
       HOME: /github/home
@@ -90,7 +90,7 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001:1001
     env:
       HOME: /github/home
@@ -135,7 +135,7 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001:1001
     env:
       HOME: /github/home

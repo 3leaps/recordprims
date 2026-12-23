@@ -7,6 +7,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- Contract pin moved to `3leaps/crucible` `v0.2.25` (`5623e75`). Every vendored
+  `durable-record/v1`, `durable-record/v0`, and `record-collection/v0` schema,
+  vector, and reference script is byte-identical to `v0.2.16`;
+  `ADR-0019-durable-record-tombstoning.md` carries Markdown formatting updates,
+  while `durable-record-contract.md` and `durable-record-v1-contract.md` carry
+  Markdown formatting and non-normative upstream validator-profile metadata
+  (`goneat` `v0.6.8` to `v0.6.11`) updates.
+- CI and release workflows moved to digest-pinned
+  `ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20` (`goneat` `v0.6.12`,
+  Go `1.26.12`).
+
 ## [0.3.1] - 2026-12-23
 
 - **Programmatic `OpenOrInit` / `open_or_init` option-mismatch matching (Go and

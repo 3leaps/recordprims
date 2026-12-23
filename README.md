@@ -68,7 +68,7 @@ What each surface promises:
 
 | Surface | Status |
 | --- | --- |
-| `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned (`3leaps/crucible` `v0.2.16`), and later releases keep reading them. The contract itself is proposed and experimental upstream. |
+| `durable-record/v1` records written by the Go module and the Rust crate | Conform to `durable-record/v1` as pinned (`3leaps/crucible` `v0.2.25`), and later releases keep reading them. The contract itself is proposed and experimental upstream. |
 | Go module (`github.com/3leaps/recordprims`) | Supported. Any breaking API change before 1.0 comes in a new minor release and is listed in the changelog. |
 | Rust crate (`recordprims`) | Supported for the local filesystem store (`recordprims-fs/v2`) at full parity with Go (400/400 `durable-record/v1` conformance vectors, bodies, plain and continuation streams, detached seals, compaction, reclamation, read-only/snapshot opens, `open_or_init`, `list_streams`); **no collection support**. crates.io availability follows the verified registry publication step for each release. |
 | Go `collection` package (`github.com/3leaps/recordprims/collection`) | Experimental, Go only. Implements `record-collection/v0` shape, `AppendCollection`, and serving-mode `Verify` / `VerifyReadOnly` as a cryptographic pin manifest (exact `Pin`s only; supports writable `*Store` and `*ReadOnlyStore` / `OpenSnapshot`); verified `complete_at_write` closure is not offered in this release. May change in a `0.3.x` release while the contract is proposed. |
@@ -95,7 +95,7 @@ What each surface promises:
 
 Both the pure-Go module (`conformance/v1-ledger.json`) and the Rust crate
 (`conformance/v1-ledger-rust.json`) pass all 400 vectors of the pinned
-`3leaps/crucible` `v0.2.16` contract over the same `recordprims-fs/v2` layout:
+`3leaps/crucible` `v0.2.25` contract over the same `recordprims-fs/v2` layout:
 
 - **Store lifecycle & confinement:** verified, root-confined store with
   symlink/permission checks, per-operation advisory store lock, single-step

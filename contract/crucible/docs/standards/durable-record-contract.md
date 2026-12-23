@@ -8,7 +8,16 @@ lastUpdated: "2026-11-06"
 maintainer: "core-standards"
 reviewers: ["architecture", "security", "data-engineering"]
 approvers: ["lead-maintainer"]
-tags: ["records", "journal", "storage", "contract", "provenance", "retention", "interoperability"]
+tags:
+  [
+    "records",
+    "journal",
+    "storage",
+    "contract",
+    "provenance",
+    "retention",
+    "interoperability",
+  ]
 content_license: "CC0"
 relatedDocs:
   - "docs/standards/durable-record-v1-contract.md"
@@ -200,9 +209,9 @@ is validated against the `v0` RFC 3339 profile:
   beyond the 6th fractional place (sub-microsecond precision) fail closed as
   `timestamp` rather than truncating.
 
-| `v0` position | Non-string / bad type, impossible calendar date (`2026-02-30...`), leap second (`:60`), or non-ASCII digits (`２０２６-...`) | Bare date (`2026-10-12`), comma fraction, 1-digit hour, bad offset (`+24:00`), year `0000`, UTC year underflow/overflow, or `>6` nonzero fractional digits |
-| --- | --- | --- |
-| `journal-entry.at`, `reconciliation.attempted_at`, `reconciliation.window_covers_from`, `reconciliation.window_covers_until` (end-to-end staged gate under qualified `goneat` `v0.6.5`–`v0.6.7`, Draft 2020-12 with `format: "date-time"` assertion enabled, verified by `scripts/validate-durable-record-fixtures.py`) | Stage 3 `shape` (and Stage 4 `timestamp` if invoked directly or under a Stage 3 engine without `format: "date-time"`) | Passes `goneat` `format: "date-time"`; refused at Stage 4 as `timestamp` (or `continuation` when observed as a `v1` continuation source/ancestor) |
+| `v0` position                                                                                                                                                                                                                                                                                                           | Non-string / bad type, impossible calendar date (`2026-02-30...`), leap second (`:60`), or non-ASCII digits (`２０２６-...`) | Bare date (`2026-10-12`), comma fraction, 1-digit hour, bad offset (`+24:00`), year `0000`, UTC year underflow/overflow, or `>6` nonzero fractional digits |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `journal-entry.at`, `reconciliation.attempted_at`, `reconciliation.window_covers_from`, `reconciliation.window_covers_until` (end-to-end staged gate under qualified `goneat` `v0.6.5`–`v0.6.7`, Draft 2020-12 with `format: "date-time"` assertion enabled, verified by `scripts/validate-durable-record-fixtures.py`) | Stage 3 `shape` (and Stage 4 `timestamp` if invoked directly or under a Stage 3 engine without `format: "date-time"`)        | Passes `goneat` `format: "date-time"`; refused at Stage 4 as `timestamp` (or `continuation` when observed as a `v1` continuation source/ancestor)          |
 
 The table describes the earlier schema and qualified validator profile. The
 `v0.6.5` formatter rejects lowercase `t`/`z` at Stage 3, although the v0
@@ -210,10 +219,10 @@ semantic grammar accepts them. The current seconds guard preserves those
 spellings, numeric offsets including `-00:00`, and additional zero fractional
 digits. Stage 4 still enforces the complete v0 timestamp profile.
 
-The repository's published validator profile uses [Goneat `v0.6.8`](https://github.com/fulmenhq/goneat/releases/tag/v0.6.8)
-from [source revision `3b700f87a11d8760e66882a829631527ff79bd9f`](https://github.com/fulmenhq/goneat/commit/3b700f87a11d8760e66882a829631527ff79bd9f).
-The verified `darwin/arm64` binary reports version and module `v0.6.8` and has
-SHA-256 `eb9ef352a120ef0910da40f22cc850963133961ed508f84dfebc98dcea1a4967`.
+The repository's published validator profile uses [Goneat `v0.6.11`](https://github.com/fulmenhq/goneat/releases/tag/v0.6.11)
+from [source revision `b378f5cc97e1b270d0fc136deffe23dfc9bec54d`](https://github.com/fulmenhq/goneat/commit/b378f5cc97e1b270d0fc136deffe23dfc9bec54d).
+The verified `darwin/arm64` binary reports version and module `v0.6.11` and has
+SHA-256 `fb853e2ecbd2afa62056cddf69478ac36232192674592eff263f2956fb7e7465`.
 It reports engine `github.com/santhosh-tekuri/jsonschema/v6@v6.0.3`,
 Draft 2020-12 with declared dialect, `format_mode: assert` and
 `leap_policy: structural-leap/v1`. With the schema bytes pinned below, Stage 3
