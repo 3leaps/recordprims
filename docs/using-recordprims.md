@@ -28,7 +28,18 @@ whether it expects to create, mutate, or inspect a store:
 
 Use `ListStreams` / `list_streams` on either a `Store` or `ReadOnlyStore` to
 discover existing streams (`ID`, `Mode`, `Continues`, `Sealed`, `Reclaimed`)
-without opening each stream ahead of time.
+without opening each stream ahead of time. `ListStreams` / `list_streams`
+**fails closed on the entire call** when discovery detects invalid discovery
+metadata (a stray entry under `streams/`, a missing or invalid `seq=1`
+`stream_opened` header, a hash mismatch, an invalid `stream-seal.json` or
+`reclaimed.json` document, or a failed replay on a detached-sealed stream) or a
+quarantine `SEALED` marker; sealed streams and sealed/reclaimed compaction
+predecessors list cleanly with `Sealed: true`. For live unsealed streams,
+discovery inspects only the `seq=1` header — verifying the rest of a live
+journal (including detecting a torn tail) requires opening the stream. When
+discovery fails on one stream directory, **healthy streams remain directly
+accessible by known stream ID** via `OpenExistingStream` /
+`open_existing_stream`; see §3 below for locating the offending directory.
 
 ### `OpenOrInit` / `open_or_init` notes
 
@@ -40,14 +51,21 @@ without opening each stream ahead of time.
   callers can distinguish first-time initialization from opening an existing
   store.
 - Distinguishes an incomplete prior initialization
-  (`errors.Is(err, ErrIncompleteInit)` / `err.is_incomplete_init()`) from a
-  foreign non-empty directory (`errors.Is(err, ErrDirectoryNotEmpty)` /
-  `err.is_directory_not_empty()`). Root ownership and permission/DACL checks
-  run **before** the directory-emptiness check, so a foreign non-empty
-  directory with permissive permissions (for example Unix mode `0755`) is
-  refused on permissions rather than `ErrDirectoryNotEmpty`. For the full
-  operator remedy and `lock`-only rules, see
-  [docs/storage-strata.md](storage-strata.md).
+  (`errors.Is(err, ErrIncompleteInit)` / `err.is_incomplete_init()`), a foreign
+  non-empty directory (`errors.Is(err, ErrDirectoryNotEmpty)` /
+  `err.is_directory_not_empty()`), and a creation-option mismatch against an
+  existing store (`errors.Is(err, ErrOptionMismatch)` /
+  `err.is_option_mismatch()`, checking `IdempotencyWindow` before
+  `BodyRemovalStream` when both differ; store-integrity damage such as a
+  profile digest mismatch does **not** match `ErrOptionMismatch`). On an option
+  mismatch, open the store with `Open` / `OpenExisting` (or `open` /
+  `open_existing`) and inspect the persisted `IdempotencyWindow` and
+  `Profile().Runtime.BodyRemovalStream` — never re-initialize the directory.
+  Root ownership and permission/DACL checks run **before** the
+  directory-emptiness check, so a foreign non-empty directory with permissive
+  permissions (for example Unix mode `0755`) is refused on permissions rather
+  than `ErrDirectoryNotEmpty`. For the full operator remedy and `lock`-only
+  rules, see [docs/storage-strata.md](storage-strata.md).
 
 ### Choosing a stream mode and read pattern
 
@@ -86,10 +104,19 @@ lock (Unix advisory `LOCK_EX` / `LOCK_SH`; Windows exclusive or shared
   and `ListStreams` — acquires the exclusive lock. Use `OpenReadOnly` /
   `open_read_only` when concurrent readers should share access without
   blocking each other.
-- **Read-only `Release` lock duration:** on a `ReadOnlyStore`, `Release` holds
-  the shared lock for the **entire duration** of frame delivery (so a slow sink
-  delays concurrent writers). For long-running offline exports, prefer
-  `OpenSnapshot` / `open_snapshot` over a quiescent copy.
+- **Read-only `Release` and batched `collection` verification lock duration:**
+  on a `ReadOnlyStore`, `Release` holds the shared lock for the **entire
+  duration** of frame delivery (so a slow sink delays concurrent writers). In
+  the Go `collection` package, metadata-only (`Bodies: false`) `Verify`,
+  `VerifyReadOnly`, and `AppendCollection` observations batch all distinct
+  members on a stream into one `Release` call when every member on that stream
+  is served (reducing total lock time dramatically while making the single
+  longest lock hold proportional to that stream's member count; `Bodies: true`
+  stays per-pin so peak body memory and lock holds remain bounded). Concurrent
+  writers using the default zero `LockTimeout` will see `ErrLocked` immediately
+  while a batched `Release` is running — set a positive `LockTimeout` or retry
+  on `ErrLocked`, or use `OpenSnapshot` / `open_snapshot` over a quiescent copy
+  for long-running offline exports and verifications.
 
 For mutable revisioned records (`ModeRevisioned` / `Mode::Revisioned`),
 coordinate concurrent writers with compare-and-swap (CAS):
@@ -166,6 +193,33 @@ operations on that stream fail determinately with:
 6. **Reconcile in-flight writes** using `Reconcile` / `reconcile` for any
    idempotency key whose write outcome was interrupted (handling both `found`
    and unresolved `unknown` results as described above).
+
+### Locating an offending stream when `ListStreams` fails closed
+
+`ListStreams` / `list_streams` refuses the entire call when discovery detects a
+quarantine marker (`SEALED`), a stray entry under `streams/`, a missing or
+invalid `seq=1` `stream_opened` header, a hash mismatch, an invalid
+`stream-seal.json` or `reclaimed.json` document, or a failed replay on a
+detached-sealed stream, and intentionally omits host paths and internal stream
+hashes from its error text. (For live unsealed streams, `ListStreams` checks
+only the `seq=1` header; verifying the remainder of a live journal, such as
+detecting a torn tail, requires opening the stream.) Healthy streams still open
+directly by stream ID via `OpenExistingStream` / `open_existing_stream`. To
+identify the offending directory under `<store>/streams/`:
+
+1. **Check for a quarantine marker or stray file:** inspect `streams/` for any
+   non-directory entry or any `streams/<stream-hash>/SEALED` marker file.
+2. **Map known stream IDs to directory hashes:** compute
+   `<stream-hash>` = first 16 bytes of SHA-256 of the UTF-8 stream ID (32
+   lowercase hex characters) and open each known stream directly via
+   `OpenExistingStream` / `open_existing_stream` (or `VerifyStreamSeal` for
+   sealed/reclaimed streams) to see which stream fails.
+3. **Inspect remaining stream headers offline:** for any directory under
+   `streams/<stream-hash>/`, inspect either `reclaimed.json` +
+   `stream-seal.json` (reclaimed stream) or line 1 of `journal.ndjson`
+   (`stream_opened` naming `"stream":"<stream-id>"`, verifying that
+   `sha256(<stream-id>)[:32]` equals `<stream-hash>`). Repair or quarantine the
+   offending directory outside the store before resuming store-wide discovery.
 
 ## 4. Managing disk growth for frequent or large revisions
 

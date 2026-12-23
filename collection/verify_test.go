@@ -20,21 +20,38 @@ func TestVerifyRecordsEveryReadCut(t *testing.T) {
 	a := ts.record(items, "a", `{"n":1}`)
 	o := ts.record(other, "o", `{"n":2}`)
 	b := ts.record(items, "b", `{"n":3}`)
+
+	// Metadata-only verification batches all distinct pins on "items" into one
+	// Release call at one actual cut, preserving stream encounter order in Cuts
+	// and original member order in Members.
 	rep := ts.verify(mustList(t, a, o, b), false)
 	if rep.Outcome != ReportOK || rep.Reason != "" || rep.Closure != "" || rep.Bodies {
 		t.Fatalf("report: %+v", rep)
 	}
 	if len(rep.Cuts) != 2 || rep.Cuts[0].Stream != "items" || rep.Cuts[1].Stream != "other" ||
-		len(rep.Cuts[0].Cuts) != 2 || len(rep.Cuts[1].Cuts) != 1 {
-		t.Fatalf("cuts: %+v", rep.Cuts)
+		len(rep.Cuts[0].Cuts) != 1 || len(rep.Cuts[1].Cuts) != 1 {
+		t.Fatalf("batched cuts: %+v", rep.Cuts)
 	}
 	for i, m := range rep.Members {
 		if m.Index != i || m.Outcome != OutcomeVerified || m.Cut == nil {
 			t.Fatalf("member %d: %+v", i, m)
 		}
 	}
-	if *rep.Members[0].Cut != rep.Cuts[0].Cuts[0] || *rep.Members[2].Cut != rep.Cuts[0].Cuts[1] || *rep.Members[1].Cut != rep.Cuts[1].Cuts[0] {
+	if *rep.Members[0].Cut != rep.Cuts[0].Cuts[0] || *rep.Members[2].Cut != rep.Cuts[0].Cuts[0] || *rep.Members[1].Cut != rep.Cuts[1].Cuts[0] {
 		t.Fatalf("member cuts disagree with the cut vector: %+v", rep)
+	}
+
+	// Bodies: true stays per-pin, recording one cut per member read.
+	repBodies := ts.verify(mustList(t, a, o, b), true)
+	if repBodies.Outcome != ReportOK || !repBodies.Bodies {
+		t.Fatalf("bodies report: %+v", repBodies)
+	}
+	if len(repBodies.Cuts) != 2 || repBodies.Cuts[0].Stream != "items" || repBodies.Cuts[1].Stream != "other" ||
+		len(repBodies.Cuts[0].Cuts) != 2 || len(repBodies.Cuts[1].Cuts) != 1 {
+		t.Fatalf("per-pin bodies cuts: %+v", repBodies.Cuts)
+	}
+	if *repBodies.Members[0].Cut != repBodies.Cuts[0].Cuts[0] || *repBodies.Members[2].Cut != repBodies.Cuts[0].Cuts[1] || *repBodies.Members[1].Cut != repBodies.Cuts[1].Cuts[0] {
+		t.Fatalf("bodies member cuts disagree with the cut vector: %+v", repBodies)
 	}
 }
 

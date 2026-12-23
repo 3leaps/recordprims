@@ -18,6 +18,16 @@ pub const STORE_INVALID_INCOMPLETE_INIT: &str = "incomplete store initialization
 /// initialized store nor an interrupted initialization.
 pub const STORE_INVALID_DIR_NOT_EMPTY: &str = "directory is not empty";
 
+/// Stable [`Error::StoreInvalid`] detail reported when [`crate::open_or_init`]
+/// opens an existing store whose persisted idempotency window disagrees with
+/// the explicitly requested `idempotency_window`.
+pub const STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH: &str = "idempotency window mismatch";
+
+/// Stable [`Error::StoreInvalid`] detail reported when [`crate::open_or_init`]
+/// opens an existing store whose persisted `body_removal_stream` disagrees with
+/// the explicitly requested `body_removal_stream`.
+pub const STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH: &str = "body_removal_stream mismatch";
+
 /// Closed identifier for each published error class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -372,6 +382,25 @@ impl Error {
     /// `lock` file present).
     pub fn is_directory_not_empty(&self) -> bool {
         self.store_invalid_reason() == Some(STORE_INVALID_DIR_NOT_EMPTY)
+    }
+
+    /// Reports whether this error is the determinate [`crate::open_or_init`]
+    /// refusal caused by an explicit `idempotency_window` or
+    /// `body_removal_stream` option disagreeing with the existing store's
+    /// persisted values.
+    ///
+    /// Store-integrity refusals (such as a profile digest mismatch) return
+    /// `false`. Callers should open the store with [`crate::open`] or
+    /// [`crate::open_existing`] to inspect its persisted values rather than
+    /// re-initializing the directory.
+    pub fn is_option_mismatch(&self) -> bool {
+        matches!(
+            self.store_invalid_reason(),
+            Some(
+                STORE_INVALID_IDEMPOTENCY_WINDOW_MISMATCH
+                    | STORE_INVALID_BODY_REMOVAL_STREAM_MISMATCH
+            )
+        )
     }
 }
 

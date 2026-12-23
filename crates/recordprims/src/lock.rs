@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Store-wide cross-process and cross-handle advisory lock (`internal/lock` parity).
+//! Store-wide cross-process and cross-handle file lock (`internal/lock` parity:
+//! Unix advisory `flock` (`LOCK_EX`/`LOCK_SH`); Windows `LockFileEx` exclusive/shared).
 
 use std::fs::File;
 use std::io;
@@ -12,19 +13,19 @@ use crate::sys::imp;
 /// Poll interval when waiting for a lock with a positive timeout.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Guard that releases the advisory lock on an open `File` when dropped or explicitly released.
+/// Guard that releases the OS file lock on an open `File` when dropped or explicitly released.
 pub struct FileLock<'a> {
     file: &'a File,
     released: bool,
 }
 
 impl<'a> FileLock<'a> {
-    /// Acquire an exclusive advisory lock on `file`, retrying up to `timeout` when held by another handle/process.
+    /// Acquire an exclusive store lock (Unix `LOCK_EX`; Windows exclusive `LockFileEx`) on `file`, retrying up to `timeout` when held by another handle/process.
     pub fn acquire(file: &'a File, timeout: Duration) -> Result<Self, Option<io::Error>> {
         Self::acquire_with(file, timeout, imp::try_lock_file)
     }
 
-    /// Acquire a shared (reader) advisory lock on `file`, retrying up to `timeout` when held exclusively by another handle/process.
+    /// Acquire a shared (reader) store lock (Unix `LOCK_SH`; Windows shared `LockFileEx`) on `file`, retrying up to `timeout` when held exclusively by another handle/process.
     pub fn acquire_shared(file: &'a File, timeout: Duration) -> Result<Self, Option<io::Error>> {
         Self::acquire_with(file, timeout, imp::try_lock_file_shared)
     }

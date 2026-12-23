@@ -151,6 +151,12 @@ fn classify_err(op: &str, err: &Error) -> Node {
                 ("store_invalid", Some("incomplete_init"), None)
             } else if cur.is_directory_not_empty() {
                 ("store_invalid", Some("directory_not_empty"), None)
+            } else if cur.is_option_mismatch() {
+                (
+                    "store_invalid",
+                    Some("option_mismatch"),
+                    cur.store_invalid_reason(),
+                )
             } else {
                 ("store_invalid", None, None)
             }

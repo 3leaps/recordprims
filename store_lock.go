@@ -10,9 +10,9 @@ import (
 )
 
 // acquireRootLockExclusive opens the lock file through the confined root and
-// takes an exclusive advisory lock, returning both the open handle (so callers
-// can inspect it without reopening) and a release function that unlocks and
-// closes the handle.
+// takes an exclusive store lock (Unix LOCK_EX; Windows exclusive LockFileEx),
+// returning both the open handle (so callers can inspect it without reopening)
+// and a release function that unlocks and closes the handle.
 func acquireRootLockExclusive(root *fsroot.Root, fso fsroot.Options, timeout time.Duration) (*os.File, func() error, error) {
 	f, err := root.OpenLockFile(fileLock, fso)
 	if err != nil {
@@ -40,7 +40,8 @@ func (s *Store) acquireStoreLock() (func() error, error) {
 }
 
 // acquireStoreLockShared opens the existing lock file read-only through the
-// confined root (never creating it) and takes a shared advisory lock.
+// confined root (never creating it) and takes a shared store lock (Unix
+// LOCK_SH; Windows shared LockFileEx).
 func (s *Store) acquireStoreLockShared() (func() error, error) {
 	f, err := s.root.OpenLockFileReadOnly(fileLock, s.fso)
 	if err != nil {

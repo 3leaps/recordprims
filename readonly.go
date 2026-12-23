@@ -20,8 +20,8 @@ import (
 // ReadOnlyOptions configure OpenReadOnly.
 type ReadOnlyOptions struct {
 	// LockTimeout bounds how long OpenReadOnly and each logical read call wait
-	// for a shared advisory lock (LOCK_SH) when a writer holds an exclusive
-	// lock. Zero fails fast with ErrLocked.
+	// for a shared store lock (Unix LOCK_SH; Windows shared LockFileEx) when a
+	// writer holds an exclusive lock. Zero fails fast with ErrLocked.
 	LockTimeout time.Duration
 	// Clock supplies evaluation times (for example for ReadOnlyStream.Reconcile);
 	// nil uses the system clock.
@@ -56,10 +56,10 @@ type StreamInfo struct {
 //
 // Operations on ReadOnlyStore never create or modify any file, directory, or
 // derived index inside the store root. Handles returned by OpenReadOnly
-// acquire a shared advisory lock (LOCK_SH) on the existing store lock file
-// during open-time metadata validation and for the duration of each logical
-// read call; handles returned by OpenSnapshot perform no OS locking and are
-// strictly for offline or frozen copies.
+// acquire a shared store lock (Unix LOCK_SH; Windows shared LockFileEx) on the
+// existing store lock file during open-time metadata validation and for the
+// duration of each logical read call; handles returned by OpenSnapshot perform
+// no OS locking and are strictly for offline or frozen copies.
 type ReadOnlyStore struct {
 	s *Store
 }
@@ -71,7 +71,7 @@ type ReadOnlyStream struct {
 }
 
 // OpenReadOnly opens an existing store for concurrent read-only access under
-// shared advisory locking (LOCK_SH).
+// shared store locking (Unix LOCK_SH; Windows shared LockFileEx).
 //
 // OpenReadOnly acquires a shared lock on the existing store lock file before
 // validating STORE, profile.json, attempt.key, and diag.key, and releases the
@@ -177,6 +177,16 @@ func (r *ReadOnlyStore) IdempotencyWindow() time.Duration { return r.s.Idempoten
 
 // ListStreams discovers every content stream in the store (excluding the
 // designated body-removal stream) sorted in bytewise UTF-8 order by stream ID.
+//
+// ListStreams fails closed on the entire call if discovery detects a
+// quarantine marker (SEALED), a stray entry under streams/, a missing or
+// invalid seq=1 stream_opened header, a hash mismatch, an invalid
+// stream-seal.json or reclaimed.json document, or a failed replay on a
+// detached-sealed stream. For live unsealed streams, discovery inspects only
+// the seq=1 header; verifying the rest of a live journal (such as detecting a
+// torn tail) requires opening the stream. Healthy streams remain directly
+// accessible by ID through OpenExistingStream. Errors never disclose host
+// paths or internal stream directory digests.
 func (r *ReadOnlyStore) ListStreams() ([]StreamInfo, error) { return r.s.ListStreams() }
 
 // VerifyStreamSeal reads and verifies the detached stream-seal.json for
@@ -282,10 +292,15 @@ func (rs *ReadOnlyStream) StorageUsage() (StreamStorageUsage, error) {
 // ListStreams discovers every content stream in the store (excluding the
 // designated body-removal stream) sorted in bytewise UTF-8 order by stream ID.
 //
-// ListStreams fails closed on the entire call if any content stream directory
-// is quarantined (SEALED), corrupt, hash-mismatched, or carries an invalid
-// seal or reclaimed predecessor document. Errors never disclose host paths or
-// internal stream directory digests.
+// ListStreams fails closed on the entire call if discovery detects a
+// quarantine marker (SEALED), a stray entry under streams/, a missing or
+// invalid seq=1 stream_opened header, a hash mismatch, an invalid
+// stream-seal.json or reclaimed.json document, or a failed replay on a
+// detached-sealed stream. For live unsealed streams, discovery inspects only
+// the seq=1 header; verifying the rest of a live journal (such as detecting a
+// torn tail) requires opening the stream. Healthy streams remain directly
+// accessible by ID through OpenExistingStream. Errors never disclose host
+// paths or internal stream directory digests.
 func (s *Store) ListStreams() ([]StreamInfo, error) {
 	var out []StreamInfo
 	err := s.withLock(func() error {

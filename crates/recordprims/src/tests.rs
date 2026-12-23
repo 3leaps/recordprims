@@ -3696,11 +3696,11 @@ mod readonly_tests {
     use crate::error::{DamagedTailKind, IoClass};
     use crate::store::{stream_dir, stream_hash, DIR_STREAMS};
     use crate::{
-        open_read_only, open_snapshot, Authorization, CompactedRecord, CompactionOutcome,
-        CompactionRequest, FrameHeader, FrameKind, FrameReader, Mode, ReadOnlyOptions,
-        ReadOnlyStore, ReleaseOutcome, ReleaseSink, SealOutcome, SealStreamRequest,
-        ServedReadOutcome, SnapshotOptions, UseClosure, UsePurpose, UseRequest, Write,
-        WriteOutcome,
+        open_existing, open_read_only, open_snapshot, Authorization, CompactedRecord,
+        CompactionOutcome, CompactionRequest, FrameHeader, FrameKind, FrameReader, Mode,
+        ReadOnlyOptions, ReadOnlyStore, ReleaseOutcome, ReleaseSink, SealOutcome,
+        SealStreamRequest, ServedReadOutcome, SnapshotOptions, UseClosure, UsePurpose, UseRequest,
+        Write, WriteOutcome,
     };
     use std::io::Write as _;
 
@@ -4533,5 +4533,268 @@ mod readonly_tests {
         let err = rw.list_streams().unwrap_err();
         assert_sanitized(&err, td.path(), &stray_name);
         assert!(matches!(err, Error::StoreInvalid(_)));
+    }
+
+    #[test]
+    fn list_streams_fail_closed_does_not_block_healthy_stream_open_by_id() {
+        let (rw, td, clk) = open_body_store();
+        let good = rw
+            .open_stream("s.good", Mode::SingleRevision, None)
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let r1 = good
+            .append(&Write {
+                record: rec_json("s.good", "rec-1", 1, "ok-1", None),
+                idempotency_key: "k-good-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r1.outcome, WriteOutcome::Appended);
+        let r1_pin = r1.pin.clone().unwrap();
+        rw.open_stream("s.bad", Mode::SingleRevision, None).unwrap();
+
+        let bad_journal = td.path().join(stream_dir("s.bad")).join("journal.ndjson");
+        let saved_bad = fs::read(&bad_journal).unwrap();
+
+        // Case 1: corrupt journal on s.bad fails list_streams, while s.good opens/reads/writes by ID.
+        write_0600(&bad_journal, b"not-json\n");
+        assert!(rw.list_streams().is_err());
+
+        let ro = open_read_only(
+            td.path(),
+            ReadOnlyOptions {
+                clock: Some(clk.clone()),
+                fs: test_fs(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ro.list_streams().is_err());
+        let ro_good = ro.open_existing_stream("s.good").unwrap();
+        assert_eq!(ro_good.head("rec-1").unwrap().unwrap().pin, r1_pin);
+
+        let rw_good = rw
+            .open_existing_stream("s.good", Mode::SingleRevision, None)
+            .unwrap();
+        clk.advance(Duration::from_secs(1));
+        let r2 = rw_good
+            .append(&Write {
+                record: rec_json("s.good", "rec-2", 1, "ok-2", None),
+                idempotency_key: "k-good-2".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r2.outcome, WriteOutcome::Appended);
+        let r2_pin = r2.pin.clone().unwrap();
+
+        // Case 2: quarantine SEALED marker on s.bad fails list_streams with StreamSealed,
+        // while s.good remains directly accessible by ID.
+        write_0600(&bad_journal, &saved_bad);
+        write_0600(
+            &td.path().join(stream_dir("s.bad")).join("SEALED"),
+            b"quarantine\n",
+        );
+        assert_eq!(rw.list_streams().unwrap_err(), Error::StreamSealed);
+        assert_eq!(ro.list_streams().unwrap_err(), Error::StreamSealed);
+        let ro_good2 = ro.open_existing_stream("s.good").unwrap();
+        assert_eq!(ro_good2.head("rec-2").unwrap().unwrap().pin, r2_pin);
+    }
+
+    #[test]
+    fn torn_tail_operator_recovery_procedure() {
+        let incomplete_group_tail = format!(
+            "{{\"v\":1,\"seq\":4,\"group\":4,\"group_size\":2,\"stream\":\"ops.recover\",\"type\":\"protected\",\"at\":\"2026-12-22T12:00:05.000000Z\",\"action\":\"tombstone\",\"scope\":\"revision\",\"target\":{{\"stream\":\"ops.recover\",\"record_id\":\"doc-1\",\"revision\":1,\"digest\":\"sha256:{z}\"}},\"reason\":\"operator_hold\",\"evidence\":{{\"ref\":\"ev-1\",\"digest\":\"sha256:{z}\"}},\"observed_at\":\"2026-12-22T12:00:05.000000Z\",\"provenance\":{{\"actor_kind\":\"process\",\"actor\":\"test\"}},\"idempotency_key\":\"k-hold-torn\"}}\n",
+            z = "0".repeat(64)
+        );
+        let cases: [(&str, DamagedTailKind, &[u8]); 2] = [
+            (
+                "torn_line",
+                DamagedTailKind::TornLine,
+                br#"{"v":1,"seq":4,"group":4,"group_size":1,"stream":"ops.recover","type":"appended""#,
+            ),
+            (
+                "incomplete_group",
+                DamagedTailKind::IncompleteGroup,
+                incomplete_group_tail.as_bytes(),
+            ),
+        ];
+
+        fn rev_record(
+            stream: &str,
+            id: &str,
+            rev: u64,
+            prev: Option<&crate::Pin>,
+            step: u64,
+        ) -> Vec<u8> {
+            let sup = match prev {
+                None => String::new(),
+                Some(p) => format!(
+                    r#","supersedes":{{"revision":{},"digest":"{}"}}"#,
+                    p.revision, p.digest
+                ),
+            };
+            format!(
+                r#"{{"v":1,"stream":"{stream}","record_id":"{id}","revision":{rev}{sup},"payload_contract":"contract: test/v1","payload":{{"step":{step}}},"provenance":{{"actor_kind":"process","actor":"ro-test"}},"classification":{{"retention":"standard","sensitivity":"0-public"}}}}"#
+            )
+            .into_bytes()
+        }
+
+        for (name, want_kind, tail_bytes) in cases {
+            let (s, td, clk) = open_body_store();
+            let st = s
+                .open_stream("ops.recover", Mode::Revisioned, None)
+                .unwrap();
+            clk.advance(Duration::from_secs(1));
+            let r1 = st
+                .append(&Write {
+                    record: rev_record("ops.recover", "doc-1", 1, None, 1),
+                    idempotency_key: "k-rev1".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(r1.outcome, WriteOutcome::Appended);
+            let p1 = r1.pin.clone().unwrap();
+            clk.advance(Duration::from_secs(1));
+            let r2_time = clk.now();
+            let r2 = st
+                .append(&Write {
+                    record: rev_record("ops.recover", "doc-1", 2, Some(&p1), 2),
+                    idempotency_key: "k-rev2".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(r2.outcome, WriteOutcome::Revised);
+            let p2 = r2.pin.clone().unwrap();
+            // Step 1: Quiesce writers.
+            s.close().unwrap();
+
+            // Step 2: Derive <stream-hash> independently (first 16 bytes of SHA-256 -> 32 lowercase hex chars).
+            let digest = sha2::Sha256::digest(b"ops.recover");
+            let doc_hash: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(doc_hash, stream_hash("ops.recover"), "{name}");
+
+            let jpath = td
+                .path()
+                .join("streams")
+                .join(&doc_hash)
+                .join("journal.ndjson");
+            let good_bytes = fs::read(&jpath).unwrap();
+            let mut damaged_bytes = good_bytes.clone();
+            damaged_bytes.extend_from_slice(tail_bytes);
+            write_0600(&jpath, &damaged_bytes);
+
+            let s_dmg = open_existing(
+                td.path(),
+                OpenOptions {
+                    clock: Some(clk.clone()),
+                    fs: test_fs(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let err = s_dmg
+                .open_existing_stream("ops.recover", Mode::Revisioned, None)
+                .unwrap_err();
+            s_dmg.close().unwrap();
+            let (kind, last_cut_seq, last_cut_offset, damaged_count) = match err {
+                Error::DamagedTail {
+                    kind,
+                    last_cut_seq,
+                    last_cut_offset,
+                    damaged_bytes_count,
+                } => (kind, last_cut_seq, last_cut_offset, damaged_bytes_count),
+                other => panic!("{name}: want DamagedTail, got {other:?}"),
+            };
+            assert_eq!(kind, want_kind, "{name}");
+            assert_eq!(last_cut_seq, 3, "{name}");
+            assert_eq!(last_cut_offset, good_bytes.len() as i64, "{name}");
+            assert_eq!(damaged_count, tail_bytes.len() as i64, "{name}");
+
+            // Verify seq=1 header names stream_opened + "ops.recover" and size matches offset + damaged.
+            let raw_disk = fs::read(&jpath).unwrap();
+            assert_eq!(
+                raw_disk.len() as i64,
+                last_cut_offset + damaged_count,
+                "{name}"
+            );
+            let first_nl = raw_disk.iter().position(|&b| b == b'\n').unwrap();
+            let first_line = std::str::from_utf8(&raw_disk[..first_nl]).unwrap();
+            assert!(
+                first_line.contains(r#""type":"stream_opened""#)
+                    && first_line.contains(r#""stream":"ops.recover""#),
+                "{name}: unexpected header {first_line}"
+            );
+
+            // Step 3: Preserve evidence outside the store directory.
+            let quarantine_dir = TempStoreDir::new();
+            let quarantine = quarantine_dir.path().join("quarantine-journal.ndjson");
+            fs::write(&quarantine, &raw_disk).unwrap();
+            assert_eq!(fs::read(&quarantine).unwrap(), damaged_bytes, "{name}");
+
+            // Step 4: Truncate journal.ndjson to exact last_cut_offset and fsync file + stream dir.
+            let jf = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&jpath)
+                .unwrap();
+            jf.set_len(last_cut_offset as u64).unwrap();
+            jf.sync_all().unwrap();
+            drop(jf);
+            #[cfg(unix)]
+            {
+                let df = fs::File::open(jpath.parent().unwrap()).unwrap();
+                df.sync_all().unwrap();
+            }
+
+            // Step 5: Reopen through a writable Store; derived indexes rebuild automatically.
+            let s_rec = open_existing(
+                td.path(),
+                OpenOptions {
+                    clock: Some(clk.clone()),
+                    fs: test_fs(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let st_rec = s_rec
+                .open_existing_stream("ops.recover", Mode::Revisioned, None)
+                .unwrap();
+            assert_eq!(st_rec.head("doc-1").unwrap().unwrap().pin, p2, "{name}");
+            assert_eq!(st_rec.revisions("doc-1").unwrap().len(), 2, "{name}");
+
+            // Step 6: Reconcile committed prior key ("found") and interrupted key ("unknown"),
+            // then append a new revision cleanly.
+            let rec_found = st_rec.reconcile("k-rev2", r2_time).unwrap();
+            assert_eq!(rec_found.result, "found", "{name}");
+            clk.advance(Duration::from_secs(1));
+            let rec_lost = st_rec.reconcile("k-interrupted", clk.now()).unwrap();
+            assert_eq!(rec_lost.result, "unknown", "{name}");
+
+            clk.advance(Duration::from_secs(1));
+            let r3 = st_rec
+                .append(&Write {
+                    record: rev_record("ops.recover", "doc-1", 3, Some(&p2), 3),
+                    idempotency_key: "k-rev3".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(r3.outcome, WriteOutcome::Revised, "{name}");
+            let p3 = r3.pin.clone().unwrap();
+
+            // Read-only open also works cleanly on the recovered store.
+            let ro = open_read_only(
+                td.path(),
+                ReadOnlyOptions {
+                    clock: Some(clk.clone()),
+                    fs: test_fs(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ro_st = ro.open_existing_stream("ops.recover").unwrap();
+            assert_eq!(ro_st.head("doc-1").unwrap().unwrap().pin, p3, "{name}");
+            ro.close().unwrap();
+            s_rec.close().unwrap();
+        }
     }
 }

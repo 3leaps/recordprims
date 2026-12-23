@@ -160,18 +160,40 @@ func TestOpenOrInitOptionMismatchRefused(t *testing.T) {
 	}
 	s.Close()
 
-	// Mismatched IdempotencyWindow.
+	// Mismatched IdempotencyWindow: exact message text preserved, matches both ErrOptionMismatch and ErrStoreInvalid.
 	badWin := openOrInitTestOpts()
 	badWin.IdempotencyWindow = 12 * time.Hour
-	if _, err := OpenOrInit(leaf, badWin); !errors.Is(err, ErrStoreInvalid) || IsIndeterminate(err) {
-		t.Fatalf("mismatched window: got %v (indet=%v), want determinate ErrStoreInvalid", err, IsIndeterminate(err))
+	_, err = OpenOrInit(leaf, badWin)
+	if !errors.Is(err, ErrOptionMismatch) || !errors.Is(err, ErrStoreInvalid) ||
+		errors.Is(err, ErrIncompleteInit) || errors.Is(err, ErrDirectoryNotEmpty) || IsIndeterminate(err) {
+		t.Fatalf("mismatched window: got %v (indet=%v), want determinate ErrOptionMismatch wrapping ErrStoreInvalid", err, IsIndeterminate(err))
+	}
+	if err.Error() != "recordprims: invalid store: idempotency window mismatch" {
+		t.Fatalf("mismatched window message changed: got %q", err.Error())
 	}
 
-	// Mismatched BodyRemovalStream.
+	// Mismatched BodyRemovalStream: exact message text preserved, matches both ErrOptionMismatch and ErrStoreInvalid.
 	badBRS := openOrInitTestOpts()
 	badBRS.BodyRemovalStream = "bodies"
-	if _, err := OpenOrInit(leaf, badBRS); !errors.Is(err, ErrStoreInvalid) || IsIndeterminate(err) {
-		t.Fatalf("mismatched body_removal_stream: got %v (indet=%v), want determinate ErrStoreInvalid", err, IsIndeterminate(err))
+	_, err = OpenOrInit(leaf, badBRS)
+	if !errors.Is(err, ErrOptionMismatch) || !errors.Is(err, ErrStoreInvalid) ||
+		errors.Is(err, ErrIncompleteInit) || errors.Is(err, ErrDirectoryNotEmpty) || IsIndeterminate(err) {
+		t.Fatalf("mismatched body_removal_stream: got %v (indet=%v), want determinate ErrOptionMismatch wrapping ErrStoreInvalid", err, IsIndeterminate(err))
+	}
+	if err.Error() != "recordprims: invalid store: body_removal_stream mismatch" {
+		t.Fatalf("mismatched body_removal_stream message changed: got %q", err.Error())
+	}
+
+	// Both options mismatched: IdempotencyWindow is reported first.
+	badBoth := openOrInitTestOpts()
+	badBoth.IdempotencyWindow = 12 * time.Hour
+	badBoth.BodyRemovalStream = "bodies"
+	_, err = OpenOrInit(leaf, badBoth)
+	if !errors.Is(err, ErrOptionMismatch) || !errors.Is(err, ErrStoreInvalid) || IsIndeterminate(err) {
+		t.Fatalf("both mismatched: got %v (indet=%v)", err, IsIndeterminate(err))
+	}
+	if err.Error() != "recordprims: invalid store: idempotency window mismatch" {
+		t.Fatalf("both mismatched precedence: got %q, want idempotency window mismatch first", err.Error())
 	}
 
 	// Matching millisecond quantization (e.g. 24h + 500us == 24h in ms) succeeds idempotently.
@@ -182,6 +204,24 @@ func TestOpenOrInitOptionMismatchRefused(t *testing.T) {
 		t.Fatalf("ms-quantized matching window: %v", err)
 	}
 	s2.Close()
+
+	// Store damage (profile digest mismatch) must remain ErrStoreInvalid and NOT match ErrOptionMismatch.
+	profPath := filepath.Join(leaf, fileProfile)
+	rawProf, err := os.ReadFile(profPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptProf := strings.Replace(string(rawProf), "bodies.custom", "bodies.tamper", 1)
+	if corruptProf == string(rawProf) {
+		t.Fatal("failed to tamper profile.json")
+	}
+	if err := os.WriteFile(profPath, []byte(corruptProf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = OpenOrInit(leaf, openOrInitTestOpts())
+	if !errors.Is(err, ErrStoreInvalid) || errors.Is(err, ErrOptionMismatch) || IsIndeterminate(err) {
+		t.Fatalf("profile mismatch damage: got %v (isOptionMismatch=%v), want ErrStoreInvalid and not ErrOptionMismatch", err, errors.Is(err, ErrOptionMismatch))
+	}
 }
 
 func TestOpenOrInitPhase0ValidationBeforeDiskTouch(t *testing.T) {

@@ -119,22 +119,42 @@ fn save_snapshot(
     })
 }
 
-fn temp_store_dir() -> io::Result<PathBuf> {
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_store_dir() -> io::Result<(TempDirGuard, PathBuf)> {
+    let base = env::temp_dir();
+    let pid = process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let parent = env::temp_dir().join(format!("recordprims-example-{}-{nanos}", process::id()));
-    fs::create_dir_all(&parent)?;
-    Ok(parent.join("store"))
+    for attempt in 0u32..100 {
+        let parent = base.join(format!("recordprims-example-{pid}-{nanos}-{attempt}"));
+        match fs::create_dir(&parent) {
+            Ok(()) => {
+                let store_dir = parent.join("store");
+                return Ok((TempDirGuard(parent), store_dir));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary example directory",
+    ))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let store_dir = temp_store_dir()?;
-    let parent_dir = store_dir
-        .parent()
-        .expect("temp store has parent")
-        .to_path_buf();
+    // Declared first so handles declared later are dropped before the guard
+    // removes the temporary directory on both success and error paths.
+    let (_cleanup, store_dir) = temp_store_dir()?;
 
     // 1. Single-step lifecycle: open_or_init creates the leaf directory and
     //    initializes the store if absent, or opens the existing store.
@@ -243,9 +263,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let streams = ro.list_streams()?;
     println!("read-only stream discovery: {streams:?}");
     ro.close()?;
+    drop(ro);
 
     handle_b.close()?;
     handle_a.close()?;
-    let _ = fs::remove_dir_all(&parent_dir);
+    drop(handle_b);
+    drop(handle_a);
     Ok(())
 }

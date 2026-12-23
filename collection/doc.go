@@ -7,7 +7,7 @@
 // through the root package's public API.
 //
 // Experimental: the record-collection/v0 contract is proposed, and this
-// package may change in a 0.2.x release while it is.
+// package may change in a 0.3.x release while it is.
 //
 // # Kinds
 //
@@ -51,12 +51,17 @@
 //
 // # Serving mode
 //
-// Verify and the observations read members through Stream.ReadServed. A pin
-// the serving path does not serve is OutcomeNotServed whatever the reason
-// (held, retired, absent, a digest that names no revision); no member bytes
-// are returned, and a digest mismatch is reported only over bytes the serving
-// path delivered. An integrity outcome decides a report ahead of not_served.
-// With VerifyOptions.Bodies every body byte is read and checked.
+// Verify, VerifyReadOnly and the AppendCollection observations read members
+// through the serving path (a per-stream batched Release with PurposeServe for
+// metadata-only reads when every member on a stream is served, falling back to
+// per-pin Stream.ReadServed on refusal; Bodies: true reads stay per-pin so
+// peak memory and lock hold remain bounded). A pin the serving path does not
+// serve is OutcomeNotServed whatever the reason (held, retired, absent, a
+// digest that names no revision); no member bytes are returned, and a digest
+// mismatch is reported only over bytes the serving path delivered. Opacity
+// applies to the reported result, not constant execution timing. An integrity
+// outcome decides a report ahead of not_served. With VerifyOptions.Bodies
+// every body byte is read and checked.
 //
 // # Collections above MaxMembers
 //

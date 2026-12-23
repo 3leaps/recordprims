@@ -946,4 +946,94 @@ func TestListStreamsFailClosedAndSanitizedErrors(t *testing.T) {
 			t.Fatalf("tampered live seal: want ErrJournalInvalid(continuation), got %v", err)
 		}
 	})
+
+	t.Run("HealthyStreamRemainsAccessibleByIDWhenAnotherStreamIsCorruptOrSealed", func(t *testing.T) {
+		ctx := context.Background()
+		dir := newStoreDir(t)
+		clk := &fixedClock{t: time.Date(2026, 12, 22, 14, 0, 0, 0, time.UTC)}
+		if err := Init(dir, InitOptions{Clock: clk, fs: testFS}); err != nil {
+			t.Fatal(err)
+		}
+		rw, err := Open(dir, OpenOptions{Clock: clk, fs: testFS})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rw.Close()
+
+		goodSt, err := rw.OpenStream("s.good", ModeSingleRevision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clk.t = clk.t.Add(time.Second)
+		r1, err := goodSt.Append(ctx, Write{
+			Record:         testRecordJSON("s.good", "rec-1", 1, "ok", nil),
+			IdempotencyKey: "k-good-1",
+		})
+		if err != nil || r1.Outcome != OutcomeAppended {
+			t.Fatalf("seed s.good: %+v %v", r1, err)
+		}
+		if _, err := rw.OpenStream("s.bad", ModeSingleRevision); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: corrupt journal on s.bad fails ListStreams closed, while s.good still opens/reads/writes by ID.
+		badJournal := filepath.Join(dir, dirStreams, streamHash("s.bad"), "journal.ndjson")
+		savedBad, err := os.ReadFile(badJournal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badJournal, []byte("not-json\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rw.ListStreams(); err == nil {
+			t.Fatal("ListStreams should fail closed with corrupt s.bad")
+		}
+		ro, err := OpenReadOnly(dir, ReadOnlyOptions{Clock: clk, fs: testFS})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ro.Close()
+		if _, err := ro.ListStreams(); err == nil {
+			t.Fatal("ReadOnlyStore.ListStreams should fail closed with corrupt s.bad")
+		}
+		roGood, err := ro.OpenExistingStream("s.good")
+		if err != nil {
+			t.Fatalf("ReadOnlyStore.OpenExistingStream(s.good) failed while s.bad corrupt: %v", err)
+		}
+		head, ok, err := roGood.Head("rec-1")
+		if err != nil || !ok || head.Pin != *r1.Pin {
+			t.Fatalf("RO Head(s.good): ok=%v head=%+v err=%v", ok, head, err)
+		}
+		rwGood, err := rw.OpenExistingStream("s.good", ModeSingleRevision)
+		if err != nil {
+			t.Fatalf("Store.OpenExistingStream(s.good) failed while s.bad corrupt: %v", err)
+		}
+		clk.t = clk.t.Add(time.Second)
+		r2, err := rwGood.Append(ctx, Write{
+			Record:         testRecordJSON("s.good", "rec-2", 1, "still-ok", nil),
+			IdempotencyKey: "k-good-2",
+		})
+		if err != nil || r2.Outcome != OutcomeAppended {
+			t.Fatalf("append s.good while s.bad corrupt: %+v %v", r2, err)
+		}
+
+		// Case 2: quarantine SEALED marker on s.bad fails ListStreams with ErrStreamSealed, while s.good stays accessible by ID.
+		if err := os.WriteFile(badJournal, savedBad, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, dirStreams, streamHash("s.bad"), "SEALED"), []byte("quarantine\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rw.ListStreams(); !errors.Is(err, ErrStreamSealed) {
+			t.Fatalf("ListStreams with SEALED s.bad: got %v, want ErrStreamSealed", err)
+		}
+		roGood2, err := ro.OpenExistingStream("s.good")
+		if err != nil {
+			t.Fatalf("ReadOnlyStore.OpenExistingStream(s.good) failed while s.bad SEALED: %v", err)
+		}
+		head2, ok, err := roGood2.Head("rec-2")
+		if err != nil || !ok || head2.Pin != *r2.Pin {
+			t.Fatalf("RO Head(s.good) rec-2: ok=%v head=%+v err=%v", ok, head2, err)
+		}
+	})
 }
