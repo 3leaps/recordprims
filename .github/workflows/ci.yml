@@ -2,7 +2,7 @@
 #
 # Linux cells (x86_64 and aarch64) run the full `make check` gate inside the
 # digest-pinned `ghcr.io/fulmenhq/goneat-tools-runner-glibc` image (which
-# provides goneat v0.6.8, Go 1.26.10, cargo-deny, actionlint, Python 3 +
+# provides goneat v0.6.12, Go 1.26.12, cargo-deny, actionlint, Python 3 +
 # PyYAML, jq, and git):
 #   both implementations build and test (Go cgo-free; Rust at the MSRV),
 #   the vendored durable-record/v1 contract matches contract/PIN.md,
@@ -17,12 +17,12 @@
 # outside the repository.
 #
 # Hosted (every push and PR):
-#   ubuntu-latest   x86_64-unknown-linux-gnu  (goneat-tools-runner-glibc:v0.5.15)
+#   ubuntu-latest   x86_64-unknown-linux-gnu  (goneat-tools-runner-glibc:v0.5.20)
 #   macos-15        aarch64-apple-darwin
 #   windows-latest  x86_64-pc-windows-msvc
 # Organization larger runners (same-repo only, so fork PRs skip these cells and
 # they cannot be required checks):
-#   ubuntu-latest-arm64-s   aarch64-unknown-linux-gnu  (goneat-tools-runner-glibc:v0.5.15)
+#   ubuntu-latest-arm64-s   aarch64-unknown-linux-gnu  (goneat-tools-runner-glibc:v0.5.20)
 #   windows-latest-arm64-s  aarch64-pc-windows-msvc
 #
 # Third-party actions and container images are pinned by digest/commit. Custom
@@ -40,13 +40,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.88.0
-  GO_VERSION: 1.26.10
+  GO_VERSION: 1.26.12
 jobs:
   check-linux:
     name: check (x86_64-unknown-linux-gnu)
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001:1001
     env:
       HOME: /github/home
@@ -77,7 +77,7 @@ jobs:
           rustc --version | grep "^rustc ${RUST_TOOLCHAIN} "
           grep -qx "rust-version = \"${RUST_TOOLCHAIN}\"" Cargo.toml
           go version | grep "go${GO_VERSION} "
-          goneat version | grep '^Module: v0\.6\.8$'
+          goneat version | grep '^Module: v0\.6\.12$'
           cargo deny --version
           python3 --version
           python3 -B -E -c 'import yaml'
@@ -130,7 +130,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest-arm64-s
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001:1001
     env:
       HOME: /github/home
@@ -161,7 +161,7 @@ jobs:
           rustc --version | grep "^rustc ${RUST_TOOLCHAIN} "
           grep -qx "rust-version = \"${RUST_TOOLCHAIN}\"" Cargo.toml
           go version | grep "go${GO_VERSION} "
-          goneat version | grep '^Module: v0\.6\.8$'
+          goneat version | grep '^Module: v0\.6\.12$'
           cargo deny --version
           python3 --version
           python3 -B -E -c 'import yaml'
@@ -212,7 +212,7 @@ jobs:
     name: workflow-lint
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001:1001
     timeout-minutes: 10
     defaults:
@@ -233,7 +233,7 @@ jobs:
     name: go-standalone
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001:1001
     env:
       HOME: /github/home

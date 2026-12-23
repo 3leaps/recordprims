@@ -39,17 +39,17 @@ the separately reserved managed-redaction capability.
 
 ## Decision
 
-Add `tombstoned` and `untombstoned` journal operations in v1. *(Original,
+Add `tombstoned` and `untombstoned` journal operations in v1. _(Original,
 2026-10-20: retain the v0 record envelope and revision digests unchanged.
-Amended 2026-10-25: v1 carries record envelope `v: 1`; see below.)* V1 readers refuse v0 journals
+Amended 2026-10-25: v1 carries record envelope `v: 1`; see below.)_ V1 readers refuse v0 journals
 and receipts. Implementations may expose both capabilities through distinct
 version-aware entry points. No automatic migration or relabeling is defined.
 A live v0 stream stays v0; an adopter needing restrictions opens a separately
 addressed v1 stream and re-records content under the standard's acceptance rules.
-*(Original, 2026-10-20: unchanged envelopes and pins require retaining the
+_(Original, 2026-10-20: unchanged envelopes and pins require retaining the
 same logical stream identifier; a new identifier requires new digests and
 pins. Amended 2026-10-25: content re-recorded into v1 becomes a `v: 1` record,
-so its digest and pin always change.)* V0 keys, receipts
+so its digest and pin always change.)_ V0 keys, receipts
 and journal history do not carry over; outstanding v0 retry safety remains
 with v0. Retirement and protection state must be established before releasing
 re-recorded content.

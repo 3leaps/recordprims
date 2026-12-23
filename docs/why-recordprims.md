@@ -141,7 +141,7 @@ version, and one conformance suite:
 
 Both trees implement the full `recordprims-fs/v2` local-filesystem store at
 parity and pass all **400/400 vectors** of the pinned `durable-record/v1`
-contract (`3leaps/crucible` `v0.2.16`, recorded in `conformance/v1-ledger.json`
+contract (`3leaps/crucible` `v0.2.25`, recorded in `conformance/v1-ledger.json`
 and `conformance/v1-ledger-rust.json`). Neither implementation is treated as the
 sole reference: a bidirectional differential suite (`make crosscheck`) runs the
 same operations through Go and Rust, verifies byte-identical journals,
