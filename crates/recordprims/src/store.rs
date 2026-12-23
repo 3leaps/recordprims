@@ -373,6 +373,26 @@ impl StoreInner {
         }
     }
 
+    pub(crate) fn with_lock_no_create<T, F>(&self, f: F) -> Result<T, Error>
+    where
+        F: FnOnce() -> Result<T, Error>,
+    {
+        self.check_reentry()?;
+        let _guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::Closed);
+        }
+        match self.lock_mode {
+            StoreLockMode::Exclusive => {
+                acquire_store_lock_no_create(&self.root, self.fso, self.lock_timeout, f)
+            }
+            StoreLockMode::Shared => {
+                acquire_store_lock_shared(&self.root, self.fso, self.lock_timeout, f)
+            }
+            StoreLockMode::Snapshot => f(),
+        }
+    }
+
     /// Whether the directory `rel` exists. Opens it as a directory, which
     /// Windows requires: a file open of a directory is refused there with an
     /// access error, not reported as a non-regular file.
@@ -1058,6 +1078,30 @@ where
     let lf = root
         .open_lock_file(FILE_LOCK, fso)
         .map_err(|e| e.into_store_error("lock", false))?;
+    let guard = FileLock::acquire(&lf, timeout).map_err(|e| match e {
+        None => Error::Locked,
+        Some(ioe) => Error::io("lock", &ioe, false),
+    })?;
+    let res = f();
+    let _ = guard.release();
+    res
+}
+
+fn acquire_store_lock_no_create<T, F>(
+    root: &Root,
+    fso: fsroot::Options,
+    timeout: Duration,
+    f: F,
+) -> Result<T, Error>
+where
+    F: FnOnce() -> Result<T, Error>,
+{
+    let lf = root
+        .open_lock_file_read_only(FILE_LOCK, fso)
+        .map_err(|e| match e {
+            FsRootError::Io(_, ioe) => Error::io("lock", &ioe, false),
+            other => other.into_store_error("lock", false),
+        })?;
     let guard = FileLock::acquire(&lf, timeout).map_err(|e| match e {
         None => Error::Locked,
         Some(ioe) => Error::io("lock", &ioe, false),

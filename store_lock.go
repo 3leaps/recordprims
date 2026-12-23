@@ -39,6 +39,28 @@ func (s *Store) acquireStoreLock() (func() error, error) {
 	return rel, err
 }
 
+// acquireStoreLockNoCreate opens the existing lock file read-only through the
+// confined root (never creating it) and takes an exclusive store lock (Unix
+// LOCK_EX; Windows exclusive LockFileEx).
+func (s *Store) acquireStoreLockNoCreate() (func() error, error) {
+	f, err := s.root.OpenLockFileReadOnly(fileLock, s.fso)
+	if err != nil {
+		return nil, ioErr("lock", err, false)
+	}
+	rel, err := lock.AcquireFile(f, s.opts.LockTimeout)
+	if err != nil {
+		f.Close()
+		if errors.Is(err, lock.ErrLocked) {
+			return nil, ErrLocked
+		}
+		return nil, ioErr("lock", err, false)
+	}
+	return func() error {
+		rel()
+		return f.Close()
+	}, nil
+}
+
 // acquireStoreLockShared opens the existing lock file read-only through the
 // confined root (never creating it) and takes a shared store lock (Unix
 // LOCK_SH; Windows shared LockFileEx).

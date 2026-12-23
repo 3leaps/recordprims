@@ -195,6 +195,12 @@ func (r *ReadOnlyStore) VerifyStreamSeal(streamID string) (StreamSeal, bool, err
 	return r.s.VerifyStreamSeal(streamID)
 }
 
+// VerifyStreamPrefix verifies expected against the named stream on r without
+// modifying the store, supporting live, detached-sealed, and reclaimed streams.
+func (r *ReadOnlyStore) VerifyStreamPrefix(ctx context.Context, expected StreamPrefix) (PrefixVerification, error) {
+	return r.s.VerifyStreamPrefix(ctx, expected)
+}
+
 // StorageUsage returns logical vs. physical byte accounting across the store.
 func (r *ReadOnlyStore) StorageUsage() (StoreStorageUsage, error) { return r.s.StorageUsage() }
 
@@ -287,6 +293,18 @@ func (rs *ReadOnlyStream) ResolveSourcePin(sourcePin Pin) (Pin, bool, error) {
 // StorageUsage returns logical vs. physical byte accounting for rs.
 func (rs *ReadOnlyStream) StorageUsage() (StreamStorageUsage, error) {
 	return rs.st.StorageUsage()
+}
+
+// CurrentPrefix returns the stream's validated current tip prefix without
+// modifying the store.
+func (rs *ReadOnlyStream) CurrentPrefix(ctx context.Context) (StreamPrefix, error) {
+	return rs.st.CurrentPrefix(ctx)
+}
+
+// VerifyPrefix verifies expected against rs in a single validated read view
+// without modifying the store.
+func (rs *ReadOnlyStream) VerifyPrefix(ctx context.Context, expected StreamPrefix) (PrefixVerification, error) {
+	return rs.st.VerifyPrefix(ctx, expected)
 }
 
 // ListStreams discovers every content stream in the store (excluding the

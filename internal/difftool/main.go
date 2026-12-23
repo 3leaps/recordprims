@@ -69,6 +69,14 @@ type continuesInput struct {
 	CutDigest  string `json:"cut_digest"`
 }
 
+type prefixInput struct {
+	Store      string `json:"store"`
+	Capability string `json:"capability"`
+	Stream     string `json:"stream"`
+	CutSeq     uint64 `json:"cut_seq"`
+	CutDigest  string `json:"cut_digest"`
+}
+
 type sourcePinInput struct {
 	Capability string          `json:"capability"`
 	Pin        recordprims.Pin `json:"pin"`
@@ -131,6 +139,8 @@ type stepInput struct {
 	SourceStateDigest             string                 `json:"source_state_digest,omitempty"`
 	DestinationCutSeq             uint64                 `json:"destination_cut_seq,omitempty"`
 	DestinationAppliedStateDigest string                 `json:"destination_applied_state_digest,omitempty"`
+	Prefix                        *prefixInput           `json:"prefix,omitempty"`
+	PrefixJSON                    string                 `json:"prefix_json,omitempty"`
 }
 
 type stepOutput struct {
@@ -600,6 +610,19 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			}
 			results = append(results, stepOutput{Op: st.Op, OK: true, Formatted: out})
 
+		case "parse_stream_prefix_json":
+			parsed, err := recordprims.ParseStreamPrefixJSON([]byte(st.Input))
+			if err != nil {
+				results = append(results, classifyErr(st.Op, err))
+				continue
+			}
+			canonBytes, err := recordprims.FormatStreamPrefixJSON(parsed)
+			if err != nil {
+				results = append(results, classifyErr(st.Op, err))
+				continue
+			}
+			results = append(results, stepOutput{Op: st.Op, OK: true, Formatted: string(canonBytes)})
+
 		case "fs_write":
 			b, err := decodeStepBytes(st)
 			if err != nil {
@@ -673,6 +696,7 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 
 		case "open_stream", "open_existing_stream", "append", "retire", "protect", "head", "revisions", "reconcile", "release", "read_served",
 			"continuation_state", "establish_restrictions", "resolve_source_pin", "stream_storage_usage",
+			"current_prefix", "verify_prefix", "verify_stream_prefix",
 			"seal_stream", "verify_stream_seal", "seal_and_compact_stream", "reclaim_sealed_ancestor", "store_storage_usage", "list_streams":
 			he, ok := handles[hname]
 			if !ok {
@@ -689,9 +713,9 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 			}
 			results = append(results, stepOutput{Op: st.Op, OK: true, Data: raw})
 
-		case "ro_list_streams", "ro_verify_stream_seal", "ro_store_storage_usage", "ro_open_existing_stream",
+		case "ro_list_streams", "ro_verify_stream_seal", "ro_verify_stream_prefix", "ro_store_storage_usage", "ro_open_existing_stream",
 			"ro_head", "ro_revisions", "ro_release", "ro_read_served", "ro_continuation_state",
-			"ro_resolve_source_pin", "ro_stream_storage_usage":
+			"ro_resolve_source_pin", "ro_stream_storage_usage", "ro_current_prefix", "ro_verify_prefix":
 			he, ok := roHandles[hname]
 			if !ok {
 				return scenarioOutput{}, fmt.Errorf("unknown ro handle %q", hname)
@@ -920,6 +944,17 @@ func runStreamOp(ctx context.Context, storeDir string, he *handleEntry, st stepI
 			return map[string]any{"found": false}, nil
 		}
 		return map[string]any{"found": true, "seal": sealData(seal)}, nil
+
+	case "verify_stream_prefix":
+		exp, err := prefixFromStep(st)
+		if err != nil {
+			return nil, err
+		}
+		v, err := he.store.VerifyStreamPrefix(ctx, exp)
+		if err != nil {
+			return nil, err
+		}
+		return prefixVerificationData(v), nil
 
 	case "seal_and_compact_stream":
 		recs := make([]recordprims.CompactedRecord, 0, len(st.Records))
@@ -1257,8 +1292,69 @@ func runStreamOp(ctx context.Context, storeDir string, he *handleEntry, st stepI
 			return nil, err
 		}
 		return streamUsageData(u), nil
+	case "current_prefix":
+		p, err := s.CurrentPrefix(ctx)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := recordprims.FormatStreamPrefixJSON(p)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"prefix": prefixData(p), "prefix_json": string(raw)}, nil
+	case "verify_prefix":
+		exp, err := prefixFromStep(st)
+		if err != nil {
+			return nil, err
+		}
+		v, err := s.VerifyPrefix(ctx, exp)
+		if err != nil {
+			return nil, err
+		}
+		return prefixVerificationData(v), nil
 	}
 	return nil, fmt.Errorf("unsupported stream op %q", st.Op)
+}
+
+func prefixFromStep(st stepInput) (recordprims.StreamPrefix, error) {
+	if st.PrefixJSON != "" {
+		return recordprims.ParseStreamPrefixJSON([]byte(st.PrefixJSON))
+	}
+	if st.Prefix != nil {
+		return recordprims.StreamPrefix{
+			Store:      st.Prefix.Store,
+			Capability: st.Prefix.Capability,
+			Stream:     st.Prefix.Stream,
+			CutSeq:     st.Prefix.CutSeq,
+			CutDigest:  st.Prefix.CutDigest,
+		}, nil
+	}
+	return recordprims.StreamPrefix{}, nil
+}
+
+func prefixData(p recordprims.StreamPrefix) map[string]any {
+	return map[string]any{
+		"store":      p.Store,
+		"capability": p.Capability,
+		"stream":     p.Stream,
+		"cut_seq":    p.CutSeq,
+		"cut_digest": p.CutDigest,
+	}
+}
+
+func prefixVerificationData(v recordprims.PrefixVerification) map[string]any {
+	out := map[string]any{
+		"outcome":  string(v.Outcome),
+		"basis":    string(v.Basis),
+		"expected": prefixData(v.Expected),
+	}
+	if v.Observed != nil {
+		out["observed"] = prefixData(*v.Observed)
+	}
+	if v.SealedFinal != nil {
+		out["sealed_final"] = prefixData(*v.SealedFinal)
+	}
+	return out
 }
 
 func storeUsageData(u recordprims.StoreStorageUsage) map[string]any {
@@ -1316,6 +1412,16 @@ func runROOp(ctx context.Context, he *roHandleEntry, st stepInput) (any, error) 
 			return map[string]any{"found": false}, nil
 		}
 		return map[string]any{"found": true, "seal": sealData(seal)}, nil
+	case "ro_verify_stream_prefix":
+		exp, err := prefixFromStep(st)
+		if err != nil {
+			return nil, err
+		}
+		v, err := he.store.VerifyStreamPrefix(ctx, exp)
+		if err != nil {
+			return nil, err
+		}
+		return prefixVerificationData(v), nil
 	case "ro_store_storage_usage":
 		u, err := he.store.StorageUsage()
 		if err != nil {
@@ -1478,6 +1584,26 @@ func runROOp(ctx context.Context, he *roHandleEntry, st stepInput) (any, error) 
 			return nil, err
 		}
 		return streamUsageData(u), nil
+	case "ro_current_prefix":
+		p, err := s.CurrentPrefix(ctx)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := recordprims.FormatStreamPrefixJSON(p)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"prefix": prefixData(p), "prefix_json": string(raw)}, nil
+	case "ro_verify_prefix":
+		exp, err := prefixFromStep(st)
+		if err != nil {
+			return nil, err
+		}
+		v, err := s.VerifyPrefix(ctx, exp)
+		if err != nil {
+			return nil, err
+		}
+		return prefixVerificationData(v), nil
 	}
 	return nil, fmt.Errorf("unsupported ro op %q", st.Op)
 }

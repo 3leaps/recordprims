@@ -21,7 +21,8 @@ use recordprims::{
     ReadOnlyStore, Receipt, ReclaimRequest, ReclaimResult, ReleaseOutcome, ReleaseSink,
     RemoveBodyReason, RemoveBodyRequest, RestrictionReview, RetireReason, SealStreamRequest,
     ServedReadOutcome, SnapshotOptions, SourcePin, Store, StoreStorageUsage, StreamInfo,
-    StreamSeal, StreamStorageUsage, UseClosure, UsePurpose, UseRequest, Write as RecordWrite,
+    StreamPrefix, StreamSeal, StreamStorageUsage, UseClosure, UsePurpose, UseRequest,
+    Write as RecordWrite,
 };
 
 struct StepClock {
@@ -769,6 +770,25 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                     }
                 }
 
+                "parse_stream_prefix_json" => {
+                    let inp = opt_str(st, "input").unwrap_or_default();
+                    match StreamPrefix::from_json_bytes(inp.as_bytes())
+                        .and_then(|p| p.to_json_bytes())
+                    {
+                        Ok(canon_bytes) => {
+                            let formatted = String::from_utf8(canon_bytes).unwrap_or_default();
+                            results.push(ok_node(
+                                &op,
+                                vec![Member {
+                                    name: "formatted".to_owned(),
+                                    value: Node::string(formatted),
+                                }],
+                            ));
+                        }
+                        Err(e) => results.push(classify_err(&op, &e)),
+                    }
+                }
+
                 "fs_write" => {
                     let b = decode_step_bytes(st)?;
                     let mode = opt_u32(st, "mode").unwrap_or(0o600);
@@ -850,6 +870,9 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                 | "establish_restrictions"
                 | "resolve_source_pin"
                 | "stream_storage_usage"
+                | "current_prefix"
+                | "verify_prefix"
+                | "verify_stream_prefix"
                 | "seal_stream"
                 | "verify_stream_seal"
                 | "seal_and_compact_stream"
@@ -873,6 +896,7 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
 
                 "ro_list_streams"
                 | "ro_verify_stream_seal"
+                | "ro_verify_stream_prefix"
                 | "ro_store_storage_usage"
                 | "ro_open_existing_stream"
                 | "ro_head"
@@ -881,7 +905,9 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                 | "ro_read_served"
                 | "ro_continuation_state"
                 | "ro_resolve_source_pin"
-                | "ro_stream_storage_usage" => {
+                | "ro_stream_storage_usage"
+                | "ro_current_prefix"
+                | "ro_verify_prefix" => {
                     let he = ro_handles
                         .get_mut(&hname)
                         .ok_or_else(|| format!("unknown ro handle {hname:?}"))?;
@@ -1284,6 +1310,11 @@ fn run_stream_op(
                     ("seal", seal_data(&s)),
                 ]),
             });
+        }
+        "verify_stream_prefix" => {
+            let exp = prefix_from_step(st)?;
+            let v = he.store.verify_stream_prefix(&exp)?;
+            return Ok(prefix_verification_data(&v));
         }
         "list_streams" => {
             return Ok(stream_info_list_data(&he.store.list_streams()?));
@@ -1746,8 +1777,68 @@ fn run_stream_op(
             })
         }
         "stream_storage_usage" => Ok(stream_usage_data(&s.storage_usage()?)),
+        "current_prefix" => {
+            let p = s.current_prefix()?;
+            let j = String::from_utf8(p.to_json_bytes()?).unwrap_or_default();
+            Ok(obj(vec![
+                ("prefix", prefix_data(&p)),
+                ("prefix_json", Node::string(j)),
+            ]))
+        }
+        "verify_prefix" => {
+            let exp = prefix_from_step(st)?;
+            let v = s.verify_prefix(&exp)?;
+            Ok(prefix_verification_data(&v))
+        }
         other => Err(Error::Schema(format!("unsupported stream op {other:?}"))),
     }
+}
+
+fn prefix_from_step(st: &Node) -> Result<StreamPrefix, Error> {
+    if let Some(pj) = opt_str(st, "prefix_json").filter(|s| !s.is_empty()) {
+        return StreamPrefix::from_json_bytes(pj.as_bytes());
+    }
+    if let Some(pn) = st.get("prefix").filter(|n| n.kind == Kind::Object) {
+        return Ok(StreamPrefix {
+            store: opt_str(pn, "store").unwrap_or_default(),
+            capability: opt_str(pn, "capability").unwrap_or_default(),
+            stream: opt_str(pn, "stream").unwrap_or_default(),
+            cut_seq: opt_u64(pn, "cut_seq").unwrap_or(0),
+            cut_digest: opt_str(pn, "cut_digest").unwrap_or_default(),
+        });
+    }
+    Ok(StreamPrefix {
+        store: String::new(),
+        capability: String::new(),
+        stream: String::new(),
+        cut_seq: 0,
+        cut_digest: String::new(),
+    })
+}
+
+fn prefix_data(p: &StreamPrefix) -> Node {
+    obj(vec![
+        ("store", Node::string(&p.store)),
+        ("capability", Node::string(&p.capability)),
+        ("stream", Node::string(&p.stream)),
+        ("cut_seq", Node::uint(p.cut_seq)),
+        ("cut_digest", Node::string(&p.cut_digest)),
+    ])
+}
+
+fn prefix_verification_data(v: &recordprims::PrefixVerification) -> Node {
+    let mut f = vec![
+        ("outcome", Node::string(v.outcome.as_str())),
+        ("basis", Node::string(v.basis.as_str())),
+        ("expected", prefix_data(&v.expected)),
+    ];
+    if let Some(obs) = &v.observed {
+        f.push(("observed", prefix_data(obs)));
+    }
+    if let Some(sf) = &v.sealed_final {
+        f.push(("sealed_final", prefix_data(sf)));
+    }
+    obj(f)
 }
 
 fn store_usage_data(u: &StoreStorageUsage) -> Node {
@@ -1810,6 +1901,11 @@ fn run_ro_op(he: &mut RoHandleEntry, op: &str, st: &Node) -> Result<Node, Error>
                 ("seal", seal_data(&s)),
             ]),
         }),
+        "ro_verify_stream_prefix" => {
+            let exp = prefix_from_step(st)?;
+            let v = he.store.verify_stream_prefix(&exp)?;
+            Ok(prefix_verification_data(&v))
+        }
         "ro_store_storage_usage" => Ok(store_usage_data(&he.store.storage_usage()?)),
         "ro_open_existing_stream" => {
             let s = he.store.open_existing_stream_owned(&stream_id)?;
@@ -2023,6 +2119,19 @@ fn run_ro_op(he: &mut RoHandleEntry, op: &str, st: &Node) -> Result<Node, Error>
                     })
                 }
                 "ro_stream_storage_usage" => Ok(stream_usage_data(&s.storage_usage()?)),
+                "ro_current_prefix" => {
+                    let p = s.current_prefix()?;
+                    let j = String::from_utf8(p.to_json_bytes()?).unwrap_or_default();
+                    Ok(obj(vec![
+                        ("prefix", prefix_data(&p)),
+                        ("prefix_json", Node::string(j)),
+                    ]))
+                }
+                "ro_verify_prefix" => {
+                    let exp = prefix_from_step(st)?;
+                    let v = s.verify_prefix(&exp)?;
+                    Ok(prefix_verification_data(&v))
+                }
                 other => Err(Error::Schema(format!("unsupported ro op {other:?}"))),
             }
         }

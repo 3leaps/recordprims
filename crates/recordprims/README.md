@@ -38,12 +38,16 @@ rewriting derived indexes.
 - **Structural holds (`protect`):** block serving, export, and reuse
   (`read_served` / `release`) without deleting bytes; metadata remains readable
   on disk while authorized audit read paths are left to the adopter.
-- **Content-addressed bodies, detached seals, and compaction:** deduplicate
-  large payloads with `put_body` / `remove_body`, anchor cuts with detached
-  cryptographic seals (`seal_stream` / `verify_stream_seal`), monitor footprint
-  with `storage_usage`, and compact long-lived streams via
-  `seal_and_compact_stream`, `reclaim_sealed_ancestor`, and
-  `resolve_source_pin`.
+- **Content-addressed bodies, stream prefixes, detached seals, and compaction:**
+  deduplicate large payloads with `put_body` / `remove_body`, capture and
+  verify committed stream prefixes without mutating store or index bytes via
+  `current_prefix`, `verify_prefix`, and `verify_stream_prefix` (with portable
+  `"v": 1` `StreamPrefix` JSON across `Stream`, `OwnedStream`,
+  `ReadOnlyStream`, `OwnedReadOnlyStream`, `Store`, and `ReadOnlyStore`),
+  anchor cuts with detached cryptographic seals (`seal_stream` /
+  `verify_stream_seal`), monitor footprint with `storage_usage`, and compact
+  long-lived streams via `seal_and_compact_stream`, `reclaim_sealed_ancestor`,
+  and `resolve_source_pin`.
 
 ## Quick start
 
@@ -127,8 +131,8 @@ can read or append to a store created by Go (and vice versa) directly.
   use cases, comparisons with SQLite / JSONL / brokers / object storage, and
   boundaries
 - [Using recordprims](https://github.com/3leaps/recordprims/blob/main/docs/using-recordprims.md) —
-  store openers, per-operation locking, CAS retries, torn-tail recovery, and
-  compaction
+  store openers, per-operation locking, CAS retries, torn-tail recovery,
+  compaction, and stream prefix verification
 - [Storage strata](https://github.com/3leaps/recordprims/blob/main/docs/storage-strata.md) —
   filesystem confinement, locking, and stratum guarantees
 - [Changelog](https://github.com/3leaps/recordprims/blob/main/CHANGELOG.md) and

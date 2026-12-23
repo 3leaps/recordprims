@@ -47,6 +47,12 @@ type SealedSourceSummary struct {
 	HasAncestorHold                    bool
 }
 
+// CutAt returns the recorded cut metadata at cutSeq when cutSeq matches either
+// the final sealed cut or an entry in HistoricalCuts.
+func (ss *SealedSourceSummary) CutAt(cutSeq int64) (SealedCutInfo, bool) {
+	return ss.cutAt(cutSeq)
+}
+
 func (ss *SealedSourceSummary) cutAt(cutSeq int64) (SealedCutInfo, bool) {
 	if cutSeq == ss.CutSeq {
 		return SealedCutInfo{

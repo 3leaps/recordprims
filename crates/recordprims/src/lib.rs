@@ -17,6 +17,7 @@ mod instant;
 mod jfile;
 mod journal;
 mod lock;
+mod prefix;
 mod readonly;
 mod shape;
 mod store;
@@ -33,6 +34,8 @@ mod readme_doctests {}
 mod conformance;
 #[cfg(test)]
 mod open_or_init_tests;
+#[cfg(test)]
+mod prefix_tests;
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +63,9 @@ pub use instant::{
 };
 #[doc(hidden)]
 pub use lock::FileLock;
+pub use prefix::{
+    PrefixBasis, PrefixOutcome, PrefixVerification, StreamPrefix, STREAM_PREFIX_VERSION,
+};
 pub use readonly::{
     open_read_only, open_snapshot, OwnedReadOnlyStream, ReadOnlyOptions, ReadOnlyStore,
     ReadOnlyStream, SnapshotOptions, StreamInfo,

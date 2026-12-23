@@ -1159,9 +1159,434 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
     if read_bytes(nonempty_lock_dir, "lock") != b"pid=12345\n":
         raise SystemExit("crosscheck: OpenOrInit modified non-empty lock file")
 
+    # 9. StreamPrefix / CurrentPrefix / VerifyPrefix / VerifyStreamPrefix:
+    #    - Strict "v": 1 JSON parser differential parity (positive + negative)
+    #    - Bidirectional Go <-> Rust OpenSnapshot publication proof (N extended,
+    #      M exact, wrong digest, wrong identity, short N-era copy for M, zero writes)
+    #    - Cross-language reclaimed-stream ("recorded_seal": exact, extended,
+    #      reclaimed_unavailable, digest_mismatch, beyond_tip) parity
+    valid_dig = "sha256:" + ("a" * 64)
+    sample_store = "b" * 32
+    prefix_json_scen = {
+        "id": "prefix-json-parity",
+        "store_dir": os.path.join(work_dir, "prefix-json-unused"),
+        "steps": [
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":1,"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":7,"cut_digest":"{valid_dig}"}}',
+            },
+            {"op": "parse_stream_prefix_json", "input": ""},
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":7,"cut_digest":"{valid_dig}"}}',
+            },
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":2,"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":7,"cut_digest":"{valid_dig}"}}',
+            },
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":1.0,"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":7,"cut_digest":"{valid_dig}"}}',
+            },
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":1,"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":7,"cut_digest":"{valid_dig}","extra":1}}',
+            },
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":1,"v":1,"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":7,"cut_digest":"{valid_dig}"}}',
+            },
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":1,"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":0,"cut_digest":"{valid_dig}"}}',
+            },
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":1,"store":"{sample_store}","capability":"contract: durable-record/v1","stream":"pub.ledger","cut_seq":9007199254740992,"cut_digest":"{valid_dig}"}}',
+            },
+            {
+                "op": "parse_stream_prefix_json",
+                "input": f'{{"v":1,"store":"{sample_store}","capability":"durable-record/v1","stream":"pub.ledger","cut_seq":1,"cut_digest":"{valid_dig}"}}',
+            },
+        ],
+    }
+    go_pj = run_driver(go_driver, [prefix_json_scen])
+    rs_pj = run_driver(rust_driver, [prefix_json_scen])
+    if go_pj != rs_pj:
+        raise SystemExit(
+            f"crosscheck: StreamPrefix JSON parser parity diverged:\n  Go:   {go_pj[0]}\n  Rust: {rs_pj[0]}"
+        )
+
+    def copy_quiescent_without_lock(src_dir, dst_dir):
+        shutil.copytree(src_dir, dst_dir)
+        lock_p = os.path.join(dst_dir, "lock")
+        if os.path.exists(lock_p):
+            os.remove(lock_p)
+        for dirpath, dirnames, filenames in os.walk(dst_dir):
+            os.chmod(dirpath, 0o700)
+            for fn in filenames:
+                os.chmod(os.path.join(dirpath, fn), 0o600)
+
+    def run_cross_lang_prefix_proof(label, writer_bin, verifier_bin):
+        live_dir = os.path.join(work_dir, f"prefix-{label}-live")
+        copy_n_dir = os.path.join(work_dir, f"prefix-{label}-copy-n")
+        copy_m_dir = os.path.join(work_dir, f"prefix-{label}-copy-m")
+        other_dir = os.path.join(work_dir, f"prefix-{label}-other")
+
+        rec_z1 = {
+            "v": 1,
+            "stream": "pub.ledger",
+            "record_id": "rec-z",
+            "revision": 1,
+            "payload_contract": "contract: test/v1",
+            "provenance": {"actor_kind": "process", "actor": "crosscheck"},
+            "classification": {"retention": "standard", "sensitivity": "0-public"},
+            "payload": {"v": "z1"},
+        }
+        rec_a1 = {
+            "v": 1,
+            "stream": "pub.ledger",
+            "record_id": "rec-a",
+            "revision": 1,
+            "payload_contract": "contract: test/v1",
+            "provenance": {"actor_kind": "process", "actor": "crosscheck"},
+            "classification": {"retention": "standard", "sensitivity": "0-public"},
+            "payload": {"v": "a1"},
+        }
+        phase1 = {
+            "id": f"prefix-{label}-phase1",
+            "store_dir": live_dir,
+            "steps": [
+                {"op": "open_or_init", "at": "2026-10-25T15:00:00.000000Z"},
+                {"op": "open_stream", "stream": "pub.ledger", "stream_mode": "revisioned"},
+                {"op": "append", "stream": "pub.ledger", "key": "kz1", "record": rec_z1},
+                {"op": "append", "stream": "pub.ledger", "key": "ka1", "record": rec_a1},
+                {"op": "current_prefix", "stream": "pub.ledger"},
+                {"op": "close"},
+            ],
+        }
+        r1 = json.loads(run_driver(writer_bin, [phase1])[0])["results"]
+        pin_z1 = r1[2]["data"]["pin"]
+        pin_a1 = r1[3]["data"]["pin"]
+        prefix_n = r1[4]["data"]["prefix"]
+        prefix_n_json = r1[4]["data"]["prefix_json"]
+
+        copy_quiescent_without_lock(live_dir, copy_n_dir)
+
+        rec_z2 = {
+            "v": 1,
+            "stream": "pub.ledger",
+            "record_id": "rec-z",
+            "revision": 2,
+            "supersedes": {"revision": 1, "digest": pin_z1["digest"]},
+            "payload_contract": "contract: test/v1",
+            "provenance": {"actor_kind": "process", "actor": "crosscheck"},
+            "classification": {"retention": "standard", "sensitivity": "0-public"},
+            "payload": {"v": "z2"},
+        }
+        hold_a1 = {
+            "v": 1,
+            "stream": "pub.ledger",
+            "idempotency_key": "hold-a1",
+            "action": "tombstone",
+            "target": pin_a1,
+            "scope": "record",
+            "reason": "security_hold",
+            "evidence": {"ref": "auth:1", "digest": "sha256:" + ("1" * 64)},
+            "observed_at": "2026-10-25T15:00:00.000000Z",
+            "provenance": {"actor_kind": "human", "actor": "auditor"},
+        }
+        phase2 = {
+            "id": f"prefix-{label}-phase2",
+            "store_dir": live_dir,
+            "steps": [
+                {"op": "open_existing", "at": "2026-10-25T15:01:00.000000Z"},
+                {"op": "open_existing_stream", "stream": "pub.ledger", "stream_mode": "revisioned"},
+                {"op": "append", "stream": "pub.ledger", "key": "kz2", "record": rec_z2},
+                {"op": "protect", "stream": "pub.ledger", "request": hold_a1},
+                {"op": "current_prefix", "stream": "pub.ledger"},
+                {"op": "close"},
+            ],
+        }
+        r2 = json.loads(run_driver(writer_bin, [phase2])[0])["results"]
+        prefix_m = r2[4]["data"]["prefix"]
+        prefix_m_json = r2[4]["data"]["prefix_json"]
+
+        copy_quiescent_without_lock(live_dir, copy_m_dir)
+        m_before = collect_tree(copy_m_dir, "streams")
+
+        wrong_dig = dict(prefix_n, cut_digest="sha256:" + ("c" * 64))
+        wrong_cap = dict(prefix_m, capability="contract: durable-record/v0")
+        wrong_stream = dict(prefix_m, stream="other.stream")
+        bad_zero = dict(prefix_m, cut_seq=0)
+
+        verify_m_scen = {
+            "id": f"prefix-{label}-verify-m",
+            "store_dir": copy_m_dir,
+            "steps": [
+                {"op": "open_snapshot", "at": "2026-10-25T15:02:00.000000Z"},
+                {"op": "ro_open_existing_stream", "stream": "pub.ledger"},
+                {"op": "ro_current_prefix", "stream": "pub.ledger"},
+                {"op": "ro_verify_prefix", "stream": "pub.ledger", "prefix_json": prefix_n_json},
+                {"op": "ro_verify_prefix", "stream": "pub.ledger", "prefix_json": prefix_m_json},
+                {"op": "ro_verify_prefix", "stream": "pub.ledger", "prefix": wrong_dig},
+                {"op": "ro_verify_prefix", "stream": "pub.ledger", "prefix": wrong_cap},
+                {"op": "ro_verify_prefix", "stream": "pub.ledger", "prefix": wrong_stream},
+                {"op": "ro_verify_prefix", "stream": "pub.ledger", "prefix": bad_zero},
+                {"op": "ro_verify_stream_prefix", "prefix_json": prefix_n_json},
+                {"op": "ro_verify_stream_prefix", "prefix": wrong_stream},
+                {"op": "ro_close"},
+            ],
+        }
+        vm_go = run_driver(go_driver, [verify_m_scen])
+        vm_rs = run_driver(rust_driver, [verify_m_scen])
+        if vm_go != vm_rs:
+            raise SystemExit(
+                f"crosscheck: prefix verify-m ({label}) diverged:\n  Go:   {vm_go[0]}\n  Rust: {vm_rs[0]}"
+            )
+        vm = json.loads(run_driver(verifier_bin, [verify_m_scen])[0])["results"]
+        if (
+            vm[2]["data"]["prefix"] != prefix_m
+            or vm[2]["data"]["prefix_json"] != prefix_m_json
+            or (vm[3]["data"]["outcome"], vm[3]["data"]["basis"], vm[3]["data"]["observed"])
+            != ("extended", "recomputed", prefix_m)
+            or (vm[4]["data"]["outcome"], vm[4]["data"]["basis"], vm[4]["data"]["observed"])
+            != ("exact", "recomputed", prefix_m)
+            or vm[5]["data"]["outcome"] != "digest_mismatch"
+            or vm[6]["data"]["outcome"] != "identity_mismatch"
+            or "observed" in vm[6]["data"]
+            or vm[7]["data"]["outcome"] != "identity_mismatch"
+            or "observed" in vm[7]["data"]
+            or vm[8].get("error_code") != "schema"
+            or vm[9]["data"]["outcome"] != "extended"
+            or vm[10].get("error_code") != "stream_not_found"
+        ):
+            raise SystemExit(f"crosscheck: unexpected verify-m ({label}) results: {vm}")
+        if collect_tree(copy_m_dir, "streams") != m_before or os.path.exists(os.path.join(copy_m_dir, "lock")):
+            raise SystemExit(f"crosscheck: snapshot prefix verification ({label}) mutated directory")
+
+        # Verify against earlier N-era copy -> beyond_tip with observed=prefix_n.
+        verify_n_scen = {
+            "id": f"prefix-{label}-verify-n",
+            "store_dir": copy_n_dir,
+            "steps": [
+                {"op": "open_snapshot", "at": "2026-10-25T15:03:00.000000Z"},
+                {"op": "ro_verify_stream_prefix", "prefix_json": prefix_m_json},
+                {"op": "ro_close"},
+            ],
+        }
+        vn_out = json.loads(run_driver(verifier_bin, [verify_n_scen])[0])["results"]
+        if (
+            vn_out[1]["data"]["outcome"] != "beyond_tip"
+            or vn_out[1]["data"]["observed"] != prefix_n
+        ):
+            raise SystemExit(f"crosscheck: unexpected verify-n ({label}) results: {vn_out}")
+
+        # Verify against another store -> identity_mismatch (observed omitted), not stream_not_found.
+        other_scen = {
+            "id": f"prefix-{label}-other-store",
+            "store_dir": other_dir,
+            "steps": [
+                {"op": "open_or_init", "at": "2026-10-25T15:04:00.000000Z"},
+                {"op": "verify_stream_prefix", "prefix_json": prefix_m_json},
+                {"op": "close"},
+            ],
+        }
+        vo_out = json.loads(run_driver(verifier_bin, [other_scen])[0])["results"]
+        if vo_out[1]["data"]["outcome"] != "identity_mismatch" or "observed" in vo_out[1]["data"]:
+            raise SystemExit(f"crosscheck: unexpected other-store ({label}) results: {vo_out}")
+
+        # Reclaimed stream & multi-entry group cross-language verification:
+        # write a 2-entry atomic group (seq 3..4, group=3, group_size=2) onto
+        # reclaim.src so live verify exercises "incomplete_group" at seq=3 and
+        # post-reclamation verify exercises "reclaimed_unavailable" at seq=3.
+        rec_src1 = {
+            "v": 1,
+            "stream": "reclaim.src",
+            "record_id": "item-1",
+            "revision": 1,
+            "payload_contract": "contract: test/v1",
+            "provenance": {"actor_kind": "process", "actor": "crosscheck"},
+            "classification": {"retention": "standard", "sensitivity": "0-public"},
+            "payload": {"v": "one"},
+        }
+        rec_src2 = dict(rec_src1, record_id="item-2", payload={"v": "two"})
+        rec_src3 = dict(rec_src1, record_id="item-3", payload={"v": "three"})
+        rec_dst1 = dict(rec_src1, stream="reclaim.dst")
+        rec_dst2 = dict(rec_src2, stream="reclaim.dst")
+        rec_dst3 = dict(rec_src3, stream="reclaim.dst")
+        reclaim_setup = {
+            "id": f"prefix-{label}-reclaim-setup",
+            "store_dir": live_dir,
+            "steps": [
+                {"op": "open_existing", "at": "2026-10-25T15:05:00.000000Z"},
+                {"op": "open_stream", "stream": "reclaim.src", "stream_mode": "revisioned"},
+                {"op": "current_prefix", "stream": "reclaim.src"},
+                {"op": "append", "stream": "reclaim.src", "key": "rs-1", "record": rec_src1},
+                {"op": "current_prefix", "stream": "reclaim.src"},
+                {"op": "close"},
+            ],
+        }
+        rs_res = json.loads(run_driver(writer_bin, [reclaim_setup])[0])["results"]
+        p_src_1_json = rs_res[2]["data"]["prefix_json"]
+        pin_src_1 = rs_res[3]["data"]["pin"]
+        p_src_2 = rs_res[4]["data"]["prefix"]
+        p_src_2_json = rs_res[4]["data"]["prefix_json"]
+
+        # Append a valid 2-entry atomic group (seq 3 and seq 4, group=3, group_size=2).
+        reclaim_hash = hashlib.sha256(b"reclaim.src").hexdigest()[:32]
+        reclaim_jpath = os.path.join(live_dir, "streams", reclaim_hash, "journal.ndjson")
+        dig_src2 = digest(rec_src2)
+        dig_src3 = digest(rec_src3)
+        pin_src_2 = {"stream": "reclaim.src", "record_id": "item-2", "revision": 1, "digest": dig_src2}
+        pin_src_3 = {"stream": "reclaim.src", "record_id": "item-3", "revision": 1, "digest": dig_src3}
+        entry3 = jcs(
+            {
+                "v": 1,
+                "seq": 3,
+                "group": 3,
+                "group_size": 2,
+                "stream": "reclaim.src",
+                "type": "appended",
+                "at": "2026-10-25T15:05:10.000000Z",
+                "record": rec_src2,
+                "digest": dig_src2,
+                "idempotency_key": "rs-2",
+            }
+        )
+        entry4 = jcs(
+            {
+                "v": 1,
+                "seq": 4,
+                "group": 3,
+                "group_size": 2,
+                "stream": "reclaim.src",
+                "type": "appended",
+                "at": "2026-10-25T15:05:10.000000Z",
+                "record": rec_src3,
+                "digest": dig_src3,
+                "idempotency_key": "rs-3",
+            }
+        )
+        with open(reclaim_jpath, "ab") as jf:
+            jf.write((entry3 + "\n" + entry4 + "\n").encode("utf-8"))
+        os.chmod(reclaim_jpath, 0o600)
+
+        live_midgroup_scen = {
+            "id": f"prefix-{label}-live-midgroup",
+            "store_dir": live_dir,
+            "steps": [
+                {"op": "open_read_only", "at": "2026-10-25T15:05:30.000000Z"},
+                {"op": "ro_open_existing_stream", "stream": "reclaim.src"},
+                {"op": "ro_current_prefix", "stream": "reclaim.src"},
+                {"op": "ro_verify_prefix", "stream": "reclaim.src", "prefix": dict(p_src_2, cut_seq=3)},
+                {"op": "ro_close"},
+            ],
+        }
+        lmg_go = run_driver(go_driver, [live_midgroup_scen])
+        lmg_rs = run_driver(rust_driver, [live_midgroup_scen])
+        if lmg_go != lmg_rs:
+            raise SystemExit(
+                f"crosscheck: live mid-group verify ({label}) diverged:\n  Go:   {lmg_go[0]}\n  Rust: {lmg_rs[0]}"
+            )
+        lmg_res = json.loads(run_driver(verifier_bin, [live_midgroup_scen])[0])["results"]
+        p_src_4 = lmg_res[2]["data"]["prefix"]
+        p_src_4_json = lmg_res[2]["data"]["prefix_json"]
+        if (
+            lmg_res[3]["data"]["outcome"],
+            lmg_res[3]["data"]["basis"],
+            lmg_res[3]["data"]["observed"],
+        ) != ("incomplete_group", "recomputed", p_src_4):
+            raise SystemExit(f"crosscheck: unexpected live mid-group results ({label}): {lmg_res}")
+
+        reclaim_exec = {
+            "id": f"prefix-{label}-reclaim-exec",
+            "store_dir": live_dir,
+            "steps": [
+                {"op": "open_existing", "at": "2026-10-25T15:06:00.000000Z"},
+                {
+                    "op": "seal_and_compact_stream",
+                    "source_stream": "reclaim.src",
+                    "destination_stream": "reclaim.dst",
+                    "stream_mode": "revisioned",
+                    "records": [
+                        {
+                            "source_pin": pin_src_1,
+                            "record": rec_dst1,
+                            "idempotency_key": "rd-1",
+                        },
+                        {
+                            "source_pin": pin_src_2,
+                            "record": rec_dst2,
+                            "idempotency_key": "rd-2",
+                        },
+                        {
+                            "source_pin": pin_src_3,
+                            "record": rec_dst3,
+                            "idempotency_key": "rd-3",
+                        },
+                    ],
+                    "provenance": {"actor_kind": "human", "actor": "reviewer"},
+                    "authorization": {"ref": "auth:1", "digest": "sha256:" + ("2" * 64)},
+                    "reclaim_predecessor": True,
+                },
+                {"op": "close"},
+            ],
+        }
+        rc_res = json.loads(run_driver(writer_bin, [reclaim_exec])[0])["results"]
+        if rc_res[1]["data"]["outcome"] != "compacted":
+            raise SystemExit(f"crosscheck: reclaim setup failed ({label}): {rc_res}")
+
+        reclaim_verify = {
+            "id": f"prefix-{label}-reclaim-verify",
+            "store_dir": live_dir,
+            "steps": [
+                {"op": "open_read_only", "at": "2026-10-25T15:07:00.000000Z"},
+                {"op": "ro_verify_stream_prefix", "prefix_json": p_src_4_json},
+                {"op": "ro_verify_stream_prefix", "prefix_json": p_src_2_json},
+                {"op": "ro_verify_stream_prefix", "prefix_json": p_src_1_json},
+                {
+                    "op": "ro_verify_stream_prefix",
+                    "prefix": dict(p_src_2, cut_seq=3),
+                },
+                {
+                    "op": "ro_verify_stream_prefix",
+                    "prefix": dict(p_src_4, cut_digest="sha256:" + ("d" * 64)),
+                },
+                {
+                    "op": "ro_verify_stream_prefix",
+                    "prefix": dict(p_src_4, cut_seq=5),
+                },
+                {"op": "ro_close"},
+            ],
+        }
+        rv_go = run_driver(go_driver, [reclaim_verify])
+        rv_rs = run_driver(rust_driver, [reclaim_verify])
+        if rv_go != rv_rs:
+            raise SystemExit(
+                f"crosscheck: reclaimed prefix verify ({label}) diverged:\n  Go:   {rv_go[0]}\n  Rust: {rv_rs[0]}"
+            )
+        rv_out = json.loads(run_driver(verifier_bin, [reclaim_verify])[0])["results"]
+        if (
+            (rv_out[1]["data"]["outcome"], rv_out[1]["data"]["basis"], rv_out[1]["data"]["sealed_final"])
+            != ("exact", "recorded_seal", p_src_4)
+            or "observed" in rv_out[1]["data"]
+            or (rv_out[2]["data"]["outcome"], rv_out[2]["data"]["basis"]) != ("extended", "recorded_seal")
+            or (rv_out[3]["data"]["outcome"], rv_out[3]["data"]["basis"]) != ("extended", "recorded_seal")
+            or (rv_out[4]["data"]["outcome"], rv_out[4]["data"]["basis"], rv_out[4]["data"]["sealed_final"])
+            != ("reclaimed_unavailable", "recorded_seal", p_src_4)
+            or "observed" in rv_out[4]["data"]
+            or (rv_out[5]["data"]["outcome"], rv_out[5]["data"]["basis"]) != ("digest_mismatch", "recorded_seal")
+            or (rv_out[6]["data"]["outcome"], rv_out[6]["data"]["basis"]) != ("beyond_tip", "recorded_seal")
+        ):
+            raise SystemExit(f"crosscheck: unexpected reclaimed prefix results ({label}): {rv_out}")
+
+    run_cross_lang_prefix_proof("go-to-rust", go_driver, rust_driver)
+    run_cross_lang_prefix_proof("rust-to-go", rust_driver, go_driver)
+
 print(
     f"[ok] crosscheck ({len(boundary_cases)} boundary scenarios, "
-    "byte-identical store/body/stream/compaction/readonly/open_or_init layout, Go<->Rust cross-open, "
+    "byte-identical store/body/stream/compaction/readonly/open_or_init/prefix layout, Go<->Rust cross-open, "
     f"{len(inputs)} producer instants)"
 )
 PY

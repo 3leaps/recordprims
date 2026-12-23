@@ -957,6 +957,36 @@ func (s *Store) withLock(fn func() error) error {
 	return fn()
 }
 
+// withLockNoCreate runs fn under the store-wide lock without ever creating a
+// missing lock file on disk (even on writable handles).
+func (s *Store) withLockNoCreate(fn func() error) error {
+	if err := s.checkReentry(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.root == nil {
+		return ErrClosed
+	}
+	switch s.lockMode {
+	case lockModeExclusive:
+		release, err := s.acquireStoreLockNoCreate()
+		if err != nil {
+			return err
+		}
+		defer release()
+	case lockModeShared:
+		release, err := s.acquireStoreLockShared()
+		if err != nil {
+			return err
+		}
+		defer release()
+	case lockModeSnapshot:
+		// Lockless offline/frozen-copy handle.
+	}
+	return fn()
+}
+
 // writeKey creates a new key file exclusively with fresh CSPRNG bytes.
 func writeKey(root *fsroot.Root, name string) error {
 	k := make([]byte, keyLen)

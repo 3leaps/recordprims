@@ -254,3 +254,79 @@ or large payloads should combine three built-in mechanisms:
      retained record using `Store.RemoveBody` / `store.remove_body` (which
      enforces eligibility, holds, and tombstone accounting under the store
      lock).
+
+## 5. Capturing and verifying committed stream prefixes
+
+When publishing a snapshot, checkpointing an observer, or proving that a later
+copy of a stream extends an earlier published cut without fencing writes via
+`SealStream`, use `StreamPrefix` inspection and verification:
+
+- **Stream-handle capture and verification (live or detached-sealed streams):**
+  - Go: `(*Stream).CurrentPrefix(ctx)`, `(*Stream).VerifyPrefix(ctx, expected)`,
+    `(*ReadOnlyStream).CurrentPrefix(ctx)`, and
+    `(*ReadOnlyStream).VerifyPrefix(ctx, expected)`
+  - Rust: `current_prefix()` and `verify_prefix(&expected)` on `Stream`,
+    `OwnedStream`, `ReadOnlyStream`, and `OwnedReadOnlyStream`
+- **Store-level verification (live, detached-sealed, and reclaimed streams):**
+  - Go: `(*Store).VerifyStreamPrefix(ctx, expected)` and
+    `(*ReadOnlyStore).VerifyStreamPrefix(ctx, expected)`
+  - Rust: `Store::verify_stream_prefix(&expected)` and
+    `ReadOnlyStore::verify_stream_prefix(&expected)`
+- **Portable `"v": 1` JSON encoding:**
+  `FormatStreamPrefixJSON` / `ParseStreamPrefixJSON` (plus `MarshalJSON` /
+  `UnmarshalJSON` on `StreamPrefix` in Go) and `StreamPrefix::to_json_bytes` /
+  `StreamPrefix::from_json_bytes` (in Rust) serialize canonical RFC 8785 JCS
+  JSON (`{"capability":"contract: durable-record/v1","cut_digest":"sha256:...","cut_seq":...,"store":"...","stream":"...","v":1}`)
+  and reject unknown fields, duplicate member names, non-integer or out-of-range
+  `cut_seq` values, and non-canonical digests with `ErrSchema` /
+  `Error::Schema`.
+
+### Outcomes, `PrefixBasis`, and locking
+
+All prefix calls are strictly zero-mutation: they never create streams, never
+write or sync `heads.idx` / `keys.idx` / `records.idx`, and never salvage a
+prefix from a damaged tail (replaying and validating the full journal when
+journal bytes are present).
+
+- **Choose `OpenReadOnly` or `OpenSnapshot` for observers:** calling
+  `CurrentPrefix`, `VerifyPrefix`, or `VerifyStreamPrefix` on a writable
+  `Store` / `Stream` / `OwnedStream` holds the exclusive store lock (`LOCK_EX`
+  / exclusive `LockFileEx`) for a full journal replay. Cross-process observers
+  on a live store should use `OpenReadOnly` / `open_read_only` (shared lock),
+  and offline verifiers inspecting a quiescent copy or backup should use
+  `OpenSnapshot` / `open_snapshot` (no lock file created or touched).
+- **Outcomes (`PrefixOutcome`):**
+  - `"exact"` (`PrefixExact` / `PrefixOutcome::Exact`): `expected` matches the
+    current tip (`Basis: "recomputed"`) or the final sealed cut of a reclaimed
+    stream (`Basis: "recorded_seal"`).
+  - `"extended"` (`PrefixExtended` / `PrefixOutcome::Extended`): `expected` is
+    an earlier complete committed cut (`1 <= expected.CutSeq < tip.CutSeq`)
+    whose `CutDigest` matches the replayed journal (or a recorded entry in
+    verified `reclaimed.json` `historical_cuts`).
+  - `"digest_mismatch"` (`PrefixDigestMismatch` /
+    `PrefixOutcome::DigestMismatch`): a complete or recorded cut exists at
+    `expected.CutSeq`, with a different `CutDigest`.
+  - `"beyond_tip"` (`PrefixBeyondTip` / `PrefixOutcome::BeyondTip`):
+    `expected.CutSeq` exceeds the stream's current tip or final sealed cut.
+  - `"incomplete_group"` (`PrefixIncompleteGroup` /
+    `PrefixOutcome::IncompleteGroup`): `expected.CutSeq` falls inside a
+    multi-entry atomic journal group rather than on a complete group boundary.
+  - `"identity_mismatch"` (`PrefixIdentityMismatch` /
+    `PrefixOutcome::IdentityMismatch`): `expected` is well-formed, and `Store`,
+    `Capability`, or `Stream` differs from the target handle or store (`Observed`
+    and `SealedFinal` are both omitted).
+  - `"reclaimed_unavailable"` (`PrefixReclaimedUnavailable` /
+    `PrefixOutcome::ReclaimedUnavailable`): on a reclaimed stream
+    (`Basis: "recorded_seal"`), `1 <= expected.CutSeq < seal.CutSeq` is not
+    present in `reclaimed.json` `historical_cuts` (for example, a mid-group
+    sequence number).
+- **Live vs. reclaimed basis (`PrefixBasis`):** when journal bytes are replayed
+  (`Basis: "recomputed"`), `PrefixVerification.Observed` / `observed` carries
+  the live tip in the same locked view (omitted on `"identity_mismatch"`).
+  After `ReclaimSealedAncestor` removes a sealed predecessor's raw journal,
+  stream-handle opens continue to return `ErrStreamSealed` /
+  `Error::StreamSealed`, while store-level `VerifyStreamPrefix` /
+  `verify_stream_prefix` verifies against the authenticated detached
+  `stream-seal.json` and `reclaimed.json` summary (`Basis: "recorded_seal"`,
+  populating `SealedFinal` / `sealed_final` and leaving `Observed` / `observed`
+  empty).
