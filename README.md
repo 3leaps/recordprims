@@ -114,10 +114,13 @@ Both the pure-Go module (`conformance/v1-ledger.json`) and the Rust crate
 - **Content-addressed bodies:** `PutBody` / `put_body` and `RemoveBody` /
   `remove_body` with designated-stream lifecycle, hold awareness, and removal
   eligibility.
-- **Seals, compaction, & footprint:** detached stream seals (`SealStream`,
-  `VerifyStreamSeal`), sealed-continuation compaction with predecessor
-  reclamation (`SealAndCompactStream`, `ReclaimSealedAncestor`), watermarked
-  local stream indexes, and storage accounting (`StorageUsage`).
+- **Seals, prefixes, compaction, & footprint:** zero-mutation stream prefix
+  capture and verification (`CurrentPrefix`, `VerifyPrefix`,
+  `VerifyStreamPrefix`, portable `"v": 1` `StreamPrefix` JSON across live,
+  detached-sealed, snapshot, and reclaimed streams), detached stream seals
+  (`SealStream`, `VerifyStreamSeal`), sealed-continuation compaction with
+  predecessor reclamation (`SealAndCompactStream`, `ReclaimSealedAncestor`),
+  watermarked local stream indexes, and storage accounting (`StorageUsage`).
 - **Cross-language verification:** `make crosscheck` executes identical
   operation scripts through Go and Rust, requiring byte-identical journals,
   `heads.idx`/`records.idx` indexes, and bodies (per-store IDs, keys, and keyed
@@ -142,7 +145,7 @@ collection pins — see
   and explicit non-goals.
 - **[Using recordprims](docs/using-recordprims.md)** — store opener selection,
   per-operation locking and CAS `RevisionConflict` retries, torn-tail recovery,
-  and disk-growth compaction.
+  disk-growth compaction, and stream prefix capture and verification.
 - **[Storage strata](docs/storage-strata.md)** — filesystem confinement,
   `OpenOrInit` / `OpenReadOnly` / `OpenSnapshot` guarantees, and internal
   backend contracts.

@@ -277,6 +277,16 @@ impl ReadOnlyStore {
         self.inner.verify_stream_seal(stream_id)
     }
 
+    /// Verify `expected` against the named stream on this read-only store
+    /// without modifying the store, supporting live, detached-sealed, and
+    /// reclaimed streams.
+    pub fn verify_stream_prefix(
+        &self,
+        expected: &crate::StreamPrefix,
+    ) -> Result<crate::PrefixVerification, Error> {
+        self.inner.verify_stream_prefix(expected)
+    }
+
     /// Return logical vs. physical byte accounting across the store.
     pub fn storage_usage(&self) -> Result<StoreStorageUsage, Error> {
         self.inner.storage_usage()
@@ -400,6 +410,20 @@ impl<'s> ReadOnlyStream<'s> {
     pub fn storage_usage(&self) -> Result<StreamStorageUsage, Error> {
         self.as_internal_stream().storage_usage()
     }
+
+    /// Return the stream's validated current tip prefix without modifying the store.
+    pub fn current_prefix(&self) -> Result<crate::StreamPrefix, Error> {
+        self.as_internal_stream().current_prefix()
+    }
+
+    /// Verify `expected` against this stream in a single validated read view
+    /// without modifying the store.
+    pub fn verify_prefix(
+        &self,
+        expected: &crate::StreamPrefix,
+    ) -> Result<crate::PrefixVerification, Error> {
+        self.as_internal_stream().verify_prefix(expected)
+    }
 }
 
 impl OwnedReadOnlyStream {
@@ -470,6 +494,20 @@ impl OwnedReadOnlyStream {
     /// Return logical vs. physical byte accounting for this stream.
     pub fn storage_usage(&self) -> Result<StreamStorageUsage, Error> {
         self.as_stream().storage_usage()
+    }
+
+    /// Return the stream's validated current tip prefix without modifying the store.
+    pub fn current_prefix(&self) -> Result<crate::StreamPrefix, Error> {
+        self.as_stream().current_prefix()
+    }
+
+    /// Verify `expected` against this stream in a single validated read view
+    /// without modifying the store.
+    pub fn verify_prefix(
+        &self,
+        expected: &crate::StreamPrefix,
+    ) -> Result<crate::PrefixVerification, Error> {
+        self.as_stream().verify_prefix(expected)
     }
 }
 

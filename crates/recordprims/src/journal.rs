@@ -626,7 +626,7 @@ pub(crate) struct SealedSourceSummary {
 }
 
 impl SealedSourceSummary {
-    fn cut_at(&self, cut_seq: i64) -> Option<SealedCutInfo> {
+    pub(crate) fn cut_at(&self, cut_seq: i64) -> Option<SealedCutInfo> {
         if cut_seq == self.cut_seq {
             return Some(SealedCutInfo {
                 cut_seq: self.cut_seq,
@@ -2348,6 +2348,11 @@ impl State {
             ));
         }
         slice_digest(&self.journal[..(cut_seq as usize)])
+    }
+
+    /// Whether `cut_seq` (1-based) ends a complete atomic group in the replayed journal.
+    pub(crate) fn is_complete_cut(&self, cut_seq: i64) -> bool {
+        complete_cut(&self.journal, cut_seq)
     }
 
     /// Own effective restriction manifest digest at `1..=cut_seq` if complete.

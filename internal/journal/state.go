@@ -220,6 +220,12 @@ func (s *State) CutDigest(cutSeq int64) (string, error) {
 	return sliceDigest(s.journal[:cutSeq])
 }
 
+// IsCompleteCut reports whether cutSeq (1-based) ends a complete atomic group
+// in the replayed journal (seq == group + group_size - 1).
+func (s *State) IsCompleteCut(cutSeq int64) bool {
+	return completeCut(s.journal, cutSeq)
+}
+
 func (s *State) hasRecordID(recordID string) bool {
 	for p := range s.records {
 		if p.RecordID == recordID {

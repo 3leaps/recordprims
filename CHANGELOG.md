@@ -7,6 +7,26 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- **Stable stream prefix inspection and verification (Go and Rust, additive):**
+  - Added `StreamPrefix` (`Store`, `Capability`, `Stream`, `CutSeq`,
+    `CutDigest`) with strict portable `"v": 1` canonical JSON serialization and
+    parsing (`StreamPrefixVersion`, `FormatStreamPrefixJSON`,
+    `ParseStreamPrefixJSON`, `MarshalJSON`, `UnmarshalJSON` in Go;
+    `STREAM_PREFIX_VERSION`, `StreamPrefix::to_json_bytes`,
+    `StreamPrefix::from_json_bytes` in Rust)
+  - Added zero-mutation `CurrentPrefix` / `current_prefix` and
+    `VerifyPrefix` / `verify_prefix` on `Stream`, `ReadOnlyStream`, and Rust
+    `OwnedStream` / `OwnedReadOnlyStream`, plus store-level
+    `VerifyStreamPrefix` / `verify_stream_prefix` on `Store` and
+    `ReadOnlyStore` covering live, detached-sealed (`PrefixBasisRecomputed` /
+    `PrefixBasis::Recomputed`), and reclaimed predecessor streams
+    (`PrefixBasisRecordedSeal` / `PrefixBasis::RecordedSeal`) across the full
+    7-outcome `PrefixOutcome` matrix (`exact`, `extended`, `digest_mismatch`,
+    `beyond_tip`, `incomplete_group`, `identity_mismatch`,
+    `reclaimed_unavailable`)
+  - Added conformance negative controls against the 5 vendored
+    `durable-record/v1` `seal-*` vectors, external consumer snapshot
+    publication tests, and bidirectional Go↔Rust `make crosscheck` verification
 - Contract pin moved to `3leaps/crucible` `v0.2.25` (`5623e75`). Every vendored
   `durable-record/v1`, `durable-record/v0`, and `record-collection/v0` schema,
   vector, and reference script is byte-identical to `v0.2.16`;
