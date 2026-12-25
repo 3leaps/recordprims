@@ -70,6 +70,10 @@ pub enum ErrorCode {
     SinkReentered,
     /// A `Release` callback returned an error (`sink_error`).
     SinkError,
+    /// A `ReadPage` lower or upper `StreamPrefix` bound did not match the stream's live history (`prefix_mismatch`).
+    PrefixMismatch,
+    /// The first complete atomic group after `after` exceeded the applied `PageLimits` (`page_limit_exceeded`).
+    PageLimitExceeded,
     /// A classified filesystem/I/O error (`io_error`).
     Io,
 }
@@ -97,6 +101,8 @@ impl ErrorCode {
             Self::ReaderRevoked => "reader_revoked",
             Self::SinkReentered => "sink_reentered",
             Self::SinkError => "sink_error",
+            Self::PrefixMismatch => "prefix_mismatch",
+            Self::PageLimitExceeded => "page_limit_exceeded",
             Self::Io => "io_error",
         }
     }
@@ -243,6 +249,26 @@ pub enum Error {
     SinkReentered,
     /// A `Release` callback returned an error.
     SinkError,
+    /// A well-formed `after` or `through` [`crate::StreamPrefix`] supplied to
+    /// `read_page` did not match the stream's live committed history.
+    PrefixMismatch {
+        /// Which cursor bound failed verification (`after` or `through`).
+        bound: crate::PrefixBound,
+        /// Full prefix verification result.
+        verification: Box<crate::PrefixVerification>,
+    },
+    /// The first complete atomic group after `after` in `read_page` exceeded
+    /// one or more dimensions of the applied [`crate::PageLimits`].
+    PageLimitExceeded {
+        /// Sequence number of the first entry in the oversized group.
+        group_seq: u64,
+        /// Number of entries in the oversized group.
+        group_entries: u64,
+        /// Sum of RFC 8785 JCS canonical journal-entry byte lengths in the oversized group.
+        group_canonical_bytes: u64,
+        /// Effective non-zero limits applied to the call.
+        applied_limits: crate::PageLimits,
+    },
     /// A filesystem or I/O error, without disclosing any path.
     Io {
         /// Operation name (`open`, `create`, `read`, `write`, `close`, `fsync`, `fsync_dir`, `rename`, `unlink`, `mkdir`, `stat`, `truncate`, `lock`, `append`).
@@ -321,6 +347,8 @@ impl Error {
             Self::ReaderRevoked => ErrorCode::ReaderRevoked,
             Self::SinkReentered => ErrorCode::SinkReentered,
             Self::SinkError => ErrorCode::SinkError,
+            Self::PrefixMismatch { .. } => ErrorCode::PrefixMismatch,
+            Self::PageLimitExceeded { .. } => ErrorCode::PageLimitExceeded,
             Self::Io { .. } => ErrorCode::Io,
             Self::WithCleanupIo { primary, .. } => primary.code(),
         }
@@ -382,6 +410,39 @@ impl Error {
     /// `lock` file present).
     pub fn is_directory_not_empty(&self) -> bool {
         self.store_invalid_reason() == Some(STORE_INVALID_DIR_NOT_EMPTY)
+    }
+
+    /// Returns the failed cursor bound and [`crate::PrefixVerification`] if
+    /// this error is (or wraps) [`Error::PrefixMismatch`].
+    pub fn prefix_mismatch(&self) -> Option<(crate::PrefixBound, &crate::PrefixVerification)> {
+        match self {
+            Self::PrefixMismatch {
+                bound,
+                verification,
+            } => Some((*bound, verification.as_ref())),
+            Self::WithCleanupIo { primary, .. } => primary.prefix_mismatch(),
+            _ => None,
+        }
+    }
+
+    /// Returns `(group_seq, group_entries, group_canonical_bytes, applied_limits)`
+    /// if this error is (or wraps) [`Error::PageLimitExceeded`].
+    pub fn page_limit_exceeded(&self) -> Option<(u64, u64, u64, crate::PageLimits)> {
+        match self {
+            Self::PageLimitExceeded {
+                group_seq,
+                group_entries,
+                group_canonical_bytes,
+                applied_limits,
+            } => Some((
+                *group_seq,
+                *group_entries,
+                *group_canonical_bytes,
+                *applied_limits,
+            )),
+            Self::WithCleanupIo { primary, .. } => primary.page_limit_exceeded(),
+            _ => None,
+        }
     }
 
     /// Reports whether this error is the determinate [`crate::open_or_init`]
@@ -467,6 +528,30 @@ impl fmt::Display for Error {
             Self::ReaderRevoked => write!(f, "recordprims: release reader revoked"),
             Self::SinkReentered => write!(f, "recordprims: release sink reentered the store"),
             Self::SinkError => write!(f, "recordprims: sink_error"),
+            Self::PrefixMismatch {
+                bound,
+                verification,
+            } => {
+                write!(
+                    f,
+                    "recordprims: stream prefix mismatch on {bound} ({})",
+                    verification.outcome
+                )
+            }
+            Self::PageLimitExceeded {
+                group_seq,
+                group_entries,
+                group_canonical_bytes,
+                applied_limits,
+            } => {
+                write!(
+                    f,
+                    "recordprims: page limit exceeded at group seq {group_seq} ({group_entries} entries, {group_canonical_bytes} canonical bytes; limits groups={} entries={} bytes={})",
+                    applied_limits.max_groups,
+                    applied_limits.max_entries,
+                    applied_limits.max_bytes
+                )
+            }
             Self::Io { op, class, .. } => {
                 write!(f, "recordprims: io_error{{op={op}, class={class}}}")
             }

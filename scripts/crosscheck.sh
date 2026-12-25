@@ -1584,9 +1584,358 @@ with tempfile.TemporaryDirectory(prefix="recordprims-crosscheck-") as work_dir:
     run_cross_lang_prefix_proof("go-to-rust", go_driver, rust_driver)
     run_cross_lang_prefix_proof("rust-to-go", rust_driver, go_driver)
 
+    # 10. ReadPage / PageEntryKind / PageLimits differential parity & cross-language
+    #     cursor persistence:
+    #     - Default-limit (64 groups / 1024 entries / 1 MiB) page split boundary parity
+    #       over a >70-group stream covering content, deduplicated, conflicted,
+    #       tombstoned, untombstoned, retired, and multi-entry atomic groups
+    #     - Cross-language ("v": 1 StreamPrefix JSON) cursor persistence & resume
+    #       across concurrent appends (OpenReadOnly + zero-mutation OpenSnapshot)
+    #     - Typed PageLimitExceeded, PrefixMismatch, and Schema refusal parity
+    def run_cross_lang_cursor_proof(label, writer_bin, resumer_bin):
+        cdir = os.path.join(work_dir, f"cursor-{label}-live")
+        csnap = os.path.join(work_dir, f"cursor-{label}-snap")
+        cother = os.path.join(work_dir, f"cursor-{label}-other")
+
+        def mk_rec(rid, rev=1, sup=None, val="v1"):
+            r = {
+                "v": 1,
+                "stream": "cursor.feed",
+                "record_id": rid,
+                "revision": rev,
+                "payload_contract": "contract: test/v1",
+                "provenance": {"actor_kind": "process", "actor": "crosscheck"},
+                "classification": {"retention": "standard", "sensitivity": "0-public"},
+                "payload": {"v": val},
+            }
+            if sup is not None:
+                r["supersedes"] = {"revision": sup["revision"], "digest": sup["digest"]}
+            return r
+
+        # Build 70 initial groups:
+        # seq=1 stream_opened
+        # seq=2 rec-z r1, seq=3 rec-a r1, seq=4 rec-a r1 deduplicated,
+        # seq=5..68 (64 appends item-000..item-063) -> 68 groups so far.
+        init_steps = [
+            {"op": "open_or_init", "at": "2026-10-25T16:00:00.000000Z"},
+            {"op": "open_stream", "stream": "cursor.feed", "stream_mode": "revisioned"},
+            {"op": "append", "stream": "cursor.feed", "key": "kz1", "record": mk_rec("rec-z", 1, val="z1")},
+            {"op": "append", "stream": "cursor.feed", "key": "ka1", "record": mk_rec("rec-a", 1, val="a1")},
+            {"op": "append", "stream": "cursor.feed", "key": "ka1", "record": mk_rec("rec-a", 1, val="a1")},
+        ]
+        for idx in range(64):
+            rid = f"item-{idx:03d}"
+            init_steps.append({"op": "append", "stream": "cursor.feed", "key": f"ki-{idx:03d}", "record": mk_rec(rid, 1, val=f"n{idx}")})
+        init_steps += [
+            {"op": "current_prefix", "stream": "cursor.feed"},
+            {"op": "close"},
+        ]
+        init_out = json.loads(run_driver(writer_bin, [{"id": f"cursor-{label}-init", "store_dir": cdir, "steps": init_steps}])[0])["results"]
+        pin_z1 = init_out[2]["data"]["pin"]
+        pin_a1 = init_out[3]["data"]["pin"]
+
+        # Add revision (seq=69), conflict (seq=70), tombstone (seq=71), restore (seq=72), retire (seq=73).
+        rec_z2 = mk_rec("rec-z", 2, sup=pin_z1, val="z2")
+        rec_z2_stale = mk_rec("rec-z", 2, sup=pin_z1, val="z2-stale")
+        hold_a1 = {
+            "v": 1,
+            "stream": "cursor.feed",
+            "idempotency_key": "hold-a1",
+            "action": "tombstone",
+            "target": pin_a1,
+            "scope": "record",
+            "reason": "security_hold",
+            "evidence": {"ref": "auth:cursor", "digest": "sha256:" + ("4" * 64)},
+            "observed_at": "2026-10-25T16:00:00.000000Z",
+            "provenance": {"actor_kind": "human", "actor": "auditor"},
+        }
+        restore_a1 = {
+            "v": 1,
+            "stream": "cursor.feed",
+            "idempotency_key": "restore-a1",
+            "action": "restore",
+            "target": pin_a1,
+            "scope": "record",
+            "restores": 71,
+            "reason": "hold_released",
+            "evidence": {"ref": "auth:cursor", "digest": "sha256:" + ("4" * 64)},
+            "observed_at": "2026-10-25T16:00:00.000000Z",
+            "provenance": {"actor_kind": "human", "actor": "auditor"},
+        }
+        ctrl_steps = [
+            {"op": "open_existing", "at": "2026-10-25T16:01:00.000000Z"},
+            {"op": "open_existing_stream", "stream": "cursor.feed", "stream_mode": "revisioned"},
+            {"op": "append", "stream": "cursor.feed", "key": "kz2", "record": rec_z2},
+            {"op": "append", "stream": "cursor.feed", "key": "kz2-conflict", "record": rec_z2_stale},
+            {"op": "protect", "stream": "cursor.feed", "request": hold_a1},
+            {"op": "protect", "stream": "cursor.feed", "request": restore_a1},
+            {"op": "retire", "stream": "cursor.feed", "record_id": "rec-a", "reason": "superseded"},
+            {"op": "current_prefix", "stream": "cursor.feed"},
+            {"op": "close"},
+        ]
+        ctrl_out = json.loads(run_driver(writer_bin, [{"id": f"cursor-{label}-ctrl", "store_dir": cdir, "steps": ctrl_steps}])[0])["results"]
+        if ctrl_out[-2]["data"]["prefix"]["cut_seq"] != 73:
+            raise SystemExit(f"crosscheck: cursor setup expected cut_seq=73 ({label}): {ctrl_out[-2]}")
+
+        # Append a 2-entry atomic group (seq=74..75, group=74, group_size=2) -> 74 total groups, cut_seq=75!
+        feed_hash = hashlib.sha256(b"cursor.feed").hexdigest()[:32]
+        feed_jpath = os.path.join(cdir, "streams", feed_hash, "journal.ndjson")
+        rec_g1 = mk_rec("grp-1", 1, val="g1" + ("x" * 80))
+        rec_g2 = mk_rec("grp-2", 1, val="g2" + ("y" * 80))
+        dig_g1 = digest(rec_g1)
+        dig_g2 = digest(rec_g2)
+        ge1 = jcs(
+            {
+                "v": 1,
+                "seq": 74,
+                "group": 74,
+                "group_size": 2,
+                "stream": "cursor.feed",
+                "type": "appended",
+                "at": "2026-10-25T16:01:30.000000Z",
+                "record": rec_g1,
+                "digest": dig_g1,
+                "idempotency_key": "kg-1",
+            }
+        )
+        ge2 = jcs(
+            {
+                "v": 1,
+                "seq": 75,
+                "group": 74,
+                "group_size": 2,
+                "stream": "cursor.feed",
+                "type": "appended",
+                "at": "2026-10-25T16:01:30.000000Z",
+                "record": rec_g2,
+                "digest": dig_g2,
+                "idempotency_key": "kg-2",
+            }
+        )
+        with open(feed_jpath, "ab") as jf:
+            jf.write((ge1 + "\n" + ge2 + "\n").encode("utf-8"))
+        os.chmod(feed_jpath, 0o600)
+        want_grp74_bytes = len(ge1.encode("utf-8")) + len(ge2.encode("utf-8"))
+
+        # A. Default-limit page split boundary parity: Go and Rust must emit
+        # identical 64-group page 1 and 10-group page 2 (including the 2-entry group 74..75).
+        p1_default_scen = {
+            "id": f"cursor-{label}-default-p1",
+            "store_dir": cdir,
+            "steps": [
+                {"op": "open_read_only", "at": "2026-10-25T16:02:00.000000Z"},
+                {"op": "ro_open_existing_stream", "stream": "cursor.feed"},
+                {"op": "ro_read_page", "stream": "cursor.feed"},
+                {"op": "ro_close"},
+            ],
+        }
+        dp1_go = run_driver(go_driver, [p1_default_scen])
+        dp1_rs = run_driver(rust_driver, [p1_default_scen])
+        if dp1_go != dp1_rs:
+            raise SystemExit(
+                f"crosscheck: default-limit page 1 ({label}) diverged:\n  Go:   {dp1_go[0]}\n  Rust: {dp1_rs[0]}"
+            )
+        dp1_data = json.loads(dp1_go[0])["results"][2]["data"]
+        if (
+            dp1_data["at_bound"]
+            or len(dp1_data["groups"]) != 64
+            or dp1_data["next_after"]["cut_seq"] != 64
+            or dp1_data["through"]["cut_seq"] != 75
+            or dp1_data["applied_limits"] != {"max_groups": 64, "max_entries": 1024, "max_bytes": 1048576}
+        ):
+            raise SystemExit(f"crosscheck: unexpected default page 1 ({label}): {dp1_data}")
+
+        p2_default_scen = {
+            "id": f"cursor-{label}-default-p2",
+            "store_dir": cdir,
+            "steps": [
+                {"op": "open_read_only", "at": "2026-10-25T16:02:01.000000Z"},
+                {"op": "ro_open_existing_stream", "stream": "cursor.feed"},
+                {
+                    "op": "ro_read_page",
+                    "stream": "cursor.feed",
+                    "after_prefix_json": dp1_data["next_after_json"],
+                    "through_prefix_json": dp1_data["through_json"],
+                },
+                {
+                    "op": "ro_read_page",
+                    "stream": "cursor.feed",
+                    "after_prefix_json": dp1_data["through_json"],
+                    "through_prefix_json": dp1_data["through_json"],
+                },
+                {"op": "ro_close"},
+            ],
+        }
+        dp2_go = run_driver(go_driver, [p2_default_scen])
+        dp2_rs = run_driver(rust_driver, [p2_default_scen])
+        if dp2_go != dp2_rs:
+            raise SystemExit(
+                f"crosscheck: default-limit page 2/3 ({label}) diverged:\n  Go:   {dp2_go[0]}\n  Rust: {dp2_rs[0]}"
+            )
+        dp2_rows = json.loads(dp2_go[0])["results"]
+        dp2_data = dp2_rows[2]["data"]
+        dp3_data = dp2_rows[3]["data"]
+        if (
+            not dp2_data["at_bound"]
+            or len(dp2_data["groups"]) != 10
+            or dp2_data["groups"][-1]["group_seq"] != 74
+            or dp2_data["groups"][-1]["group_size"] != 2
+            or dp2_data["groups"][-1]["end_seq"] != 75
+            or dp2_data["groups"][-1]["canonical_bytes"] != want_grp74_bytes
+            or not dp3_data["at_bound"]
+            or dp3_data["groups"] != []
+        ):
+            raise SystemExit(f"crosscheck: unexpected default page 2/3 ({label}): {dp2_rows}")
+
+        # Verify all expected PageEntryKind strings and Pin privacy across page 1 + page 2.
+        all_entries = [e for g in (dp1_data["groups"] + dp2_data["groups"]) for e in g["entries"]]
+        seen_kinds = {e["kind"] for e in all_entries}
+        want_kinds = {
+            "stream_opened",
+            "appended",
+            "revised",
+            "deduplicated",
+            "conflicted",
+            "tombstoned",
+            "untombstoned",
+            "retired",
+        }
+        if seen_kinds != want_kinds:
+            raise SystemExit(f"crosscheck: cursor kinds ({label}) got={seen_kinds} want={want_kinds}")
+        for e in all_entries:
+            if e["kind"] in ("appended", "revised"):
+                if "pin" not in e:
+                    raise SystemExit(f"crosscheck: content entry missing pin ({label}): {e}")
+            elif "pin" in e:
+                raise SystemExit(f"crosscheck: non-content entry leaked pin ({label}): {e}")
+
+        # B. Cross-language cursor persistence & resume across concurrent appends:
+        #    writer_bin captures page 1 (max_groups=73, stopping right before 2-entry group 74..75),
+        #    then writer_bin appends seq=76 ("tail-1"), and resumer_bin resumes from writer_bin's
+        #    persisted next_after_json + through_json, tests oversized refusal on group 74..75,
+        #    completes through N=75, and tails (75, nil] -> M=76!
+        pre_tail_scen = {
+            "id": f"cursor-{label}-pre-tail",
+            "store_dir": cdir,
+            "steps": [
+                {"op": "open_read_only", "at": "2026-10-25T16:03:00.000000Z"},
+                {"op": "ro_open_existing_stream", "stream": "cursor.feed"},
+                {"op": "ro_read_page", "stream": "cursor.feed", "max_groups": 73},
+                {"op": "ro_close"},
+            ],
+        }
+        pt_data = json.loads(run_driver(writer_bin, [pre_tail_scen])[0])["results"][2]["data"]
+        saved_after_73 = pt_data["next_after_json"]
+        saved_through_75 = pt_data["through_json"]
+        saved_through_obj = pt_data["through"]
+
+        tail_write_scen = {
+            "id": f"cursor-{label}-tail-write",
+            "store_dir": cdir,
+            "steps": [
+                {"op": "open_existing", "at": "2026-10-25T16:04:00.000000Z"},
+                {"op": "open_existing_stream", "stream": "cursor.feed", "stream_mode": "revisioned"},
+                {"op": "append", "stream": "cursor.feed", "key": "ktail-1", "record": mk_rec("tail-1", 1, val="t1")},
+                {"op": "close"},
+            ],
+        }
+        run_driver(writer_bin, [tail_write_scen])
+
+        copy_quiescent_without_lock(cdir, csnap)
+        snap_before = collect_tree(csnap, "streams")
+
+        mid_prefix = dict(saved_through_obj, cut_seq=74)
+        bad_dig_prefix = dict(saved_through_obj, cut_digest="sha256:" + ("e" * 64))
+        beyond_prefix = dict(saved_through_obj, cut_seq=99)
+        wrong_store_prefix = dict(saved_through_obj, store="f" * 32)
+
+        resume_and_refusals_scen = {
+            "id": f"cursor-{label}-resume-and-refusals",
+            "store_dir": csnap,
+            "steps": [
+                {"op": "open_snapshot", "at": "2026-10-25T16:05:00.000000Z"},
+                {"op": "ro_open_existing_stream", "stream": "cursor.feed"},
+                # 2: oversized first group (max_entries=1 on 2-entry group 74..75)
+                {
+                    "op": "ro_read_page",
+                    "stream": "cursor.feed",
+                    "after_prefix_json": saved_after_73,
+                    "through_prefix_json": saved_through_75,
+                    "max_entries": 1,
+                },
+                # 3: oversized first group by 1 byte short of canonical bytes
+                {
+                    "op": "ro_read_page",
+                    "stream": "cursor.feed",
+                    "after_prefix_json": saved_after_73,
+                    "through_prefix_json": saved_through_75,
+                    "max_bytes": want_grp74_bytes - 1,
+                },
+                # 4: exact byte budget succeeds and finishes bounded traversal at cut_seq=75 (ignoring seq=76!)
+                {
+                    "op": "ro_read_page",
+                    "stream": "cursor.feed",
+                    "after_prefix_json": saved_after_73,
+                    "through_prefix_json": saved_through_75,
+                    "max_bytes": want_grp74_bytes,
+                },
+                # 5: tail poll from saved_through_75 with through omitted -> delivers seq=76!
+                {
+                    "op": "ro_read_page",
+                    "stream": "cursor.feed",
+                    "after_prefix_json": saved_through_75,
+                },
+                # 6..9: prefix_mismatch refusals (incomplete_group, digest_mismatch, beyond_tip, identity_mismatch)
+                {"op": "ro_read_page", "stream": "cursor.feed", "after_prefix": mid_prefix},
+                {"op": "ro_read_page", "stream": "cursor.feed", "after_prefix": bad_dig_prefix},
+                {"op": "ro_read_page", "stream": "cursor.feed", "through_prefix": beyond_prefix},
+                {"op": "ro_read_page", "stream": "cursor.feed", "after_prefix": wrong_store_prefix},
+                # 10..12: schema refusals (malformed JSON, ceiling exceeded, after > through)
+                {"op": "ro_read_page", "stream": "cursor.feed", "after_prefix_json": '{"v":2}'},
+                {"op": "ro_read_page", "stream": "cursor.feed", "max_bytes": (64 << 20) + 1},
+                {
+                    "op": "ro_read_page",
+                    "stream": "cursor.feed",
+                    "after_prefix_json": saved_through_75,
+                    "through_prefix_json": saved_after_73,
+                },
+                {"op": "ro_close"},
+            ],
+        }
+        rr_go = run_driver(go_driver, [resume_and_refusals_scen])
+        rr_rs = run_driver(rust_driver, [resume_and_refusals_scen])
+        if rr_go != rr_rs:
+            raise SystemExit(
+                f"crosscheck: cursor resume & refusals ({label}) diverged:\n  Go:   {rr_go[0]}\n  Rust: {rr_rs[0]}"
+            )
+        rr = json.loads(run_driver(resumer_bin, [resume_and_refusals_scen])[0])["results"]
+        want_ple_reason = f"74:2:{want_grp74_bytes}"
+        if (
+            (rr[2].get("error_code"), rr[2].get("reason")) != ("page_limit_exceeded", want_ple_reason)
+            or (rr[3].get("error_code"), rr[3].get("reason")) != ("page_limit_exceeded", want_ple_reason)
+            or not rr[4]["data"]["at_bound"]
+            or rr[4]["data"]["next_after"]["cut_seq"] != 75
+            or not rr[5]["data"]["at_bound"]
+            or len(rr[5]["data"]["groups"]) != 1
+            or rr[5]["data"]["groups"][0]["group_seq"] != 76
+            or (rr[6].get("error_code"), rr[6].get("reason")) != ("prefix_mismatch", "after:incomplete_group")
+            or (rr[7].get("error_code"), rr[7].get("reason")) != ("prefix_mismatch", "after:digest_mismatch")
+            or (rr[8].get("error_code"), rr[8].get("reason")) != ("prefix_mismatch", "through:beyond_tip")
+            or (rr[9].get("error_code"), rr[9].get("reason")) != ("prefix_mismatch", "after:identity_mismatch")
+            or rr[10].get("error_code") != "schema"
+            or rr[11].get("error_code") != "schema"
+            or rr[12].get("error_code") != "schema"
+        ):
+            raise SystemExit(f"crosscheck: unexpected cursor resume/refusal results ({label}): {rr}")
+        if collect_tree(csnap, "streams") != snap_before or os.path.exists(os.path.join(csnap, "lock")):
+            raise SystemExit(f"crosscheck: snapshot ReadPage ({label}) mutated directory")
+
+    run_cross_lang_cursor_proof("go-to-rust", go_driver, rust_driver)
+    run_cross_lang_cursor_proof("rust-to-go", rust_driver, go_driver)
+
 print(
     f"[ok] crosscheck ({len(boundary_cases)} boundary scenarios, "
-    "byte-identical store/body/stream/compaction/readonly/open_or_init/prefix layout, Go<->Rust cross-open, "
+    "byte-identical store/body/stream/compaction/readonly/open_or_init/prefix/cursor layout, Go<->Rust cross-open, "
     f"{len(inputs)} producer instants)"
 )
 PY

@@ -424,6 +424,19 @@ impl<'s> ReadOnlyStream<'s> {
     ) -> Result<crate::PrefixVerification, Error> {
         self.as_internal_stream().verify_prefix(expected)
     }
+
+    /// Read a bounded sequence of complete atomic journal groups over
+    /// `(after, through]` in ascending journal sequence order under the store's
+    /// shared lock (or locklessly on [`open_snapshot`] handles) without
+    /// modifying the store.
+    pub fn read_page(
+        &self,
+        after: Option<&crate::StreamPrefix>,
+        through: Option<&crate::StreamPrefix>,
+        limits: crate::PageLimits,
+    ) -> Result<crate::Page, Error> {
+        self.as_internal_stream().read_page(after, through, limits)
+    }
 }
 
 impl OwnedReadOnlyStream {
@@ -508,6 +521,19 @@ impl OwnedReadOnlyStream {
         expected: &crate::StreamPrefix,
     ) -> Result<crate::PrefixVerification, Error> {
         self.as_stream().verify_prefix(expected)
+    }
+
+    /// Read a bounded sequence of complete atomic journal groups over
+    /// `(after, through]` in ascending journal sequence order under the store's
+    /// shared lock (or locklessly on [`open_snapshot`] handles) without
+    /// modifying the store.
+    pub fn read_page(
+        &self,
+        after: Option<&crate::StreamPrefix>,
+        through: Option<&crate::StreamPrefix>,
+        limits: crate::PageLimits,
+    ) -> Result<crate::Page, Error> {
+        self.as_stream().read_page(after, through, limits)
     }
 }
 

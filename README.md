@@ -87,9 +87,11 @@ What each surface promises:
 - **Not a query engine or raw telemetry firehose:** build disposable SQL or
   analytical projections above `recordprims`.
 - **No verified at-write collection closure** in `record-collection/v0`.
-- **No cursor- or offset-based incremental stream tailing yet:** reads use
-  full-stream `Release` or known `record_id` / `Pin` lookups (`Head`,
-  `Revisions`, `ReadServed`).
+- **Stateless pull cursor replays from the first entry (no byte-offset seek):**
+  each `ReadPage` / `read_page` call replays and validates the stream journal
+  from the first entry; `PageLimits` bounds the returned metadata projection
+  rather than internal per-call replay work, and individual page split
+  boundaries are not a cross-version stability contract.
 
 ## Capabilities at a glance (Go and Rust parity)
 
@@ -114,10 +116,14 @@ Both the pure-Go module (`conformance/v1-ledger.json`) and the Rust crate
 - **Content-addressed bodies:** `PutBody` / `put_body` and `RemoveBody` /
   `remove_body` with designated-stream lifecycle, hold awareness, and removal
   eligibility.
-- **Seals, prefixes, compaction, & footprint:** zero-mutation stream prefix
-  capture and verification (`CurrentPrefix`, `VerifyPrefix`,
+- **Seals, prefixes, cursors, compaction, & footprint:** zero-mutation stream
+  prefix capture and verification (`CurrentPrefix`, `VerifyPrefix`,
   `VerifyStreamPrefix`, portable `"v": 1` `StreamPrefix` JSON across live,
-  detached-sealed, snapshot, and reclaimed streams), detached stream seals
+  detached-sealed, snapshot, and reclaimed streams), stateless bounded
+  whole-group pull cursor (`ReadPage` / `read_page` over `(after, through]` with
+  the 12-kind `PageEntryKind` trusted store-reader metadata projection,
+  independent `PageLimits` defaults and ceilings, and typed
+  `ErrPageLimitExceeded` / `ErrPrefixMismatch` refusals), detached stream seals
   (`SealStream`, `VerifyStreamSeal`), sealed-continuation compaction with
   predecessor reclamation (`SealAndCompactStream`, `ReclaimSealedAncestor`),
   watermarked local stream indexes, and storage accounting (`StorageUsage`).
@@ -145,7 +151,8 @@ collection pins — see
   and explicit non-goals.
 - **[Using recordprims](docs/using-recordprims.md)** — store opener selection,
   per-operation locking and CAS `RevisionConflict` retries, torn-tail recovery,
-  disk-growth compaction, and stream prefix capture and verification.
+  disk-growth compaction, stream prefix capture and verification, and bounded
+  pull cursor (`ReadPage`) usage.
 - **[Storage strata](docs/storage-strata.md)** — filesystem confinement,
   `OpenOrInit` / `OpenReadOnly` / `OpenSnapshot` guarantees, and internal
   backend contracts.

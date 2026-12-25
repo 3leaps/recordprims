@@ -7,6 +7,31 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- **Stateless bounded pull cursor (Go and Rust, additive):**
+  - Added zero-mutation `ReadPage` / `read_page` across `Stream`,
+    `ReadOnlyStream`, and Rust `OwnedStream` / `OwnedReadOnlyStream` over
+    `(after, through]` in ascending journal sequence order, returning `Page`,
+    `PageGroup`, and `PageEntry` with the total 12-kind `PageEntryKind`
+    trusted store-reader metadata projection (`Pin` populated only on
+    `appended` and `revised`, verified against the pinned
+    `durable-record/v1/journal-entry.schema.json` `type` enum)
+  - Added `PageLimits` with independent per-field defaults (`64` groups,
+    `1024` entries, `1 MiB` canonical RFC 8785 JCS journal-entry bytes) and
+    ceilings (`1,048,576` groups/entries, `64 MiB` bytes), echoed on
+    `Page.AppliedLimits` / `page.applied_limits`, plus typed determinate
+    refusals `*ErrPageLimitExceeded` / `Error::PageLimitExceeded`
+    (`ErrorCode::PageLimitExceeded`, zero cursor advance when the first group
+    exceeds budget) and `*ErrPrefixMismatch` / `Error::PrefixMismatch`
+    (`ErrorCode::PrefixMismatch`, `PrefixBound`)
+  - Work model: each `ReadPage` / `read_page` call replays and validates the
+    journal from the first entry; `PageLimits` bounds the returned projection
+    rather than internal replay work, and individual page split boundaries are
+    not a cross-version stability contract
+  - Added 8-scenario Go and Rust qualification tests (including consumer
+    restart-equivalence against full `Release` with `PurposeReuse` and
+    `ClosureMetadataOnly`), bidirectional Go↔Rust `make crosscheck` cursor
+    boundary and portable `"v": 1` `StreamPrefix` persistence checks, and local
+    `make bench-cursor` replay-cost benchmarks
 - **Stable stream prefix inspection and verification (Go and Rust, additive):**
   - Added `StreamPrefix` (`Store`, `Capability`, `Stream`, `CutSeq`,
     `CutDigest`) with strict portable `"v": 1` canonical JSON serialization and

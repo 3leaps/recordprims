@@ -17,7 +17,7 @@ endif
 .DEFAULT_GOAL := help
 .PHONY: all help check check-platform byte-exact byte-exact-test precommit fmt fmt-check lint test test-go test-rust \
         example-check example-schemas lint-yaml fmt-yaml \
-        test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test release-crates-check release-source-check contract-oracle conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test deny go-standalone bench-collections surface-scan content-check \
+        test-faultpoints faultpoint-exclusion contract-check contract-check-test crate-package crate-copies-check-test release-crates-check release-source-check contract-oracle conformance crosscheck unsafe-check unsafe-check-test deps-check api-scan api-scan-test deny go-standalone bench-collections bench-cursor surface-scan content-check \
         surface-tests prepush pr-final workflow-pin release-tooling-test checklist-targets doctor doctor-test \
         release-ceremony-test release-export-pin release-validate-pin release-insert-anchors \
         release-github-preflight release-preflight release-prepare-tag-message release-tag release-push-tag release-verify-tag \
@@ -394,8 +394,16 @@ go-standalone: ## The Go module stands alone: copied outside the repo, no skippe
 
 BENCH_COUNT ?= 1
 BENCH_TIME ?= 1x
+BENCH_OUT ?=
 bench-collections: ## Run collection benchmarks locally (not in CI; numbers stay out-of-band)
 	CGO_ENABLED=0 go test -run='^$$' -bench='^Benchmark' -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) -timeout=30m ./collection
+
+bench-cursor: ## Run ReadPage replay-cost benchmarks locally (stdout or BENCH_OUT; numbers stay out-of-band)
+	@if [ -n "$(BENCH_OUT)" ]; then \
+		CGO_ENABLED=0 go test -run='^$$' -bench='^BenchmarkReadPageReplayCost$$' -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) -timeout=30m . | tee "$(BENCH_OUT)"; \
+	else \
+		CGO_ENABLED=0 go test -run='^$$' -bench='^BenchmarkReadPageReplayCost$$' -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) -timeout=30m .; \
+	fi
 
 
 version: ## Print the version
