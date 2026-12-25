@@ -160,6 +160,7 @@ impl fmt::Display for IoClass {
 
 /// Kind of damaged tail on a stream journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DamagedTailKind {
     /// The final NDJSON line lacks its terminating LF or is malformed JSON.
     TornLine,

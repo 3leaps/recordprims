@@ -39,6 +39,7 @@ impl ReleaseSink for MemorySink {
         match header.kind {
             FrameKind::Record => self.record_bytes = buf,
             FrameKind::Body => self.body_bytes = Some(buf),
+            _ => return Err(Error::SinkError),
         }
         Ok(())
     }
@@ -67,6 +68,7 @@ fn read_current_json_body(
             Ok(Some((head.pin, bytes)))
         }
         ServedReadOutcome::NotServed | ServedReadOutcome::Refused => Ok(None),
+        _ => Err(Error::SinkError),
     }
 }
 

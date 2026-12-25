@@ -117,6 +117,7 @@ pub struct RemoveBodyRequest {
 
 /// Outcome of [`Store::remove_body`] (`RemoveBodyOutcome` in `body.go`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum RemoveBodyOutcome {
     /// Body bytes were unlinked and `body_removed` was recorded (`"removed"`).
     Removed,
@@ -160,6 +161,7 @@ impl RemoveBodyOutcome {
 
 /// Result returned by [`Store::remove_body`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RemoveBodyResult {
     /// Outcome of the removal evaluation.
     pub outcome: RemoveBodyOutcome,
