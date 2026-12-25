@@ -17,11 +17,11 @@ use recordprims::{
     open_or_init, open_read_only, open_snapshot, parse_instant, Authorization, Clock,
     CompactedRecord, CompactionRequest, Continues, Error, FileLock, FrameHeader, FrameKind,
     FrameReader, FsOptions, InitOptions, Instant, IoClass, Mode, OpenOptions, OpenOrInitOptions,
-    OwnedReadOnlyStream, OwnedStream, Pin, ProtectionRequest, Provenance, ReadOnlyOptions,
-    ReadOnlyStore, Receipt, ReclaimRequest, ReclaimResult, ReleaseOutcome, ReleaseSink,
-    RemoveBodyReason, RemoveBodyRequest, RestrictionReview, RetireReason, SealStreamRequest,
-    ServedReadOutcome, SnapshotOptions, SourcePin, Store, StoreStorageUsage, StreamInfo,
-    StreamPrefix, StreamSeal, StreamStorageUsage, UseClosure, UsePurpose, UseRequest,
+    OwnedReadOnlyStream, OwnedStream, Page, PageLimits, Pin, ProtectionRequest, Provenance,
+    ReadOnlyOptions, ReadOnlyStore, Receipt, ReclaimRequest, ReclaimResult, ReleaseOutcome,
+    ReleaseSink, RemoveBodyReason, RemoveBodyRequest, RestrictionReview, RetireReason,
+    SealStreamRequest, ServedReadOutcome, SnapshotOptions, SourcePin, Store, StoreStorageUsage,
+    StreamInfo, StreamPrefix, StreamSeal, StreamStorageUsage, UseClosure, UsePurpose, UseRequest,
     Write as RecordWrite,
 };
 
@@ -146,6 +146,7 @@ fn classify_err(op: &str, err: &Error) -> Node {
         }
         cur = primary;
     }
+    let mut owned_reason: Option<String> = None;
     let (code, reason, state) = match cur {
         Error::StoreInvalid(_) | Error::StoreInvalidAfterProgress(_) => {
             if cur.is_incomplete_init() {
@@ -179,11 +180,34 @@ fn classify_err(op: &str, err: &Error) -> Node {
         Error::StaleCut => ("stale_cut", None, None),
         Error::Closed => ("closed", None, None),
         Error::DamagedTail { .. } => ("damaged_tail", None, None),
+        Error::PrefixMismatch {
+            bound,
+            verification,
+        } => {
+            owned_reason = Some(format!(
+                "{}:{}",
+                bound.as_str(),
+                verification.outcome.as_str()
+            ));
+            ("prefix_mismatch", None, None)
+        }
+        Error::PageLimitExceeded {
+            group_seq,
+            group_entries,
+            group_canonical_bytes,
+            ..
+        } => {
+            owned_reason = Some(format!(
+                "{group_seq}:{group_entries}:{group_canonical_bytes}"
+            ));
+            ("page_limit_exceeded", None, None)
+        }
         Error::ReaderRevoked => ("reader_revoked", None, None),
         Error::SinkReentered => ("sink_reentered", None, None),
         Error::Io { .. } | Error::WithCleanupIo { .. } => ("io_error", None, None),
         _ => ("other", None, None),
     };
+    let reason = reason.or(owned_reason.as_deref());
     let mut fields = vec![
         Member {
             name: "op".to_owned(),
@@ -873,6 +897,7 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                 | "current_prefix"
                 | "verify_prefix"
                 | "verify_stream_prefix"
+                | "read_page"
                 | "seal_stream"
                 | "verify_stream_seal"
                 | "seal_and_compact_stream"
@@ -907,7 +932,8 @@ fn run_scenario(sc: &Node) -> Result<Node, String> {
                 | "ro_resolve_source_pin"
                 | "ro_stream_storage_usage"
                 | "ro_current_prefix"
-                | "ro_verify_prefix" => {
+                | "ro_verify_prefix"
+                | "ro_read_page" => {
                     let he = ro_handles
                         .get_mut(&hname)
                         .ok_or_else(|| format!("unknown ro handle {hname:?}"))?;
@@ -1790,8 +1816,94 @@ fn run_stream_op(
             let v = s.verify_prefix(&exp)?;
             Ok(prefix_verification_data(&v))
         }
+        "read_page" => {
+            let (after, through, lim) = read_page_args_from_step(st)?;
+            let pg = s.read_page(after.as_ref(), through.as_ref(), lim)?;
+            page_data(&pg)
+        }
         other => Err(Error::Schema(format!("unsupported stream op {other:?}"))),
     }
+}
+
+fn optional_prefix_from_step(
+    st: &Node,
+    obj_key: &str,
+    json_key: &str,
+) -> Result<Option<StreamPrefix>, Error> {
+    if let Some(pj) = opt_str(st, json_key).filter(|s| !s.is_empty()) {
+        return StreamPrefix::from_json_bytes(pj.as_bytes()).map(Some);
+    }
+    if let Some(pn) = st.get(obj_key).filter(|n| n.kind == Kind::Object) {
+        return Ok(Some(StreamPrefix {
+            store: opt_str(pn, "store").unwrap_or_default(),
+            capability: opt_str(pn, "capability").unwrap_or_default(),
+            stream: opt_str(pn, "stream").unwrap_or_default(),
+            cut_seq: opt_u64(pn, "cut_seq").unwrap_or(0),
+            cut_digest: opt_str(pn, "cut_digest").unwrap_or_default(),
+        }));
+    }
+    Ok(None)
+}
+
+fn read_page_args_from_step(
+    st: &Node,
+) -> Result<(Option<StreamPrefix>, Option<StreamPrefix>, PageLimits), Error> {
+    let after = optional_prefix_from_step(st, "after_prefix", "after_prefix_json")?;
+    let through = optional_prefix_from_step(st, "through_prefix", "through_prefix_json")?;
+    let lim = PageLimits::new()
+        .with_max_groups(opt_u64(st, "max_groups").unwrap_or(0))
+        .with_max_entries(opt_u64(st, "max_entries").unwrap_or(0))
+        .with_max_bytes(opt_u64(st, "max_bytes").unwrap_or(0));
+    Ok((after, through, lim))
+}
+
+fn page_data(pg: &Page) -> Result<Node, Error> {
+    let t_json = String::from_utf8(pg.through.to_json_bytes()?).unwrap_or_default();
+    let n_json = String::from_utf8(pg.next_after.to_json_bytes()?).unwrap_or_default();
+    let groups: Vec<Node> = pg
+        .groups
+        .iter()
+        .map(|g| {
+            let entries: Vec<Node> = g
+                .entries
+                .iter()
+                .map(|e| {
+                    let mut ef = vec![
+                        ("seq", Node::uint(e.seq)),
+                        ("kind", Node::string(e.kind.as_str())),
+                        ("at", Node::string(&e.at)),
+                    ];
+                    if let Some(p) = &e.pin {
+                        ef.push(("pin", pin_data(p)));
+                    }
+                    obj(ef)
+                })
+                .collect();
+            obj(vec![
+                ("group_seq", Node::uint(g.group_seq)),
+                ("group_size", Node::uint(g.group_size)),
+                ("end_seq", Node::uint(g.end_seq)),
+                ("canonical_bytes", Node::uint(g.canonical_bytes)),
+                ("entries", Node::array(entries)),
+            ])
+        })
+        .collect();
+    Ok(obj(vec![
+        ("through", prefix_data(&pg.through)),
+        ("through_json", Node::string(t_json)),
+        ("next_after", prefix_data(&pg.next_after)),
+        ("next_after_json", Node::string(n_json)),
+        ("at_bound", Node::boolean(pg.at_bound)),
+        (
+            "applied_limits",
+            obj(vec![
+                ("max_groups", Node::uint(pg.applied_limits.max_groups)),
+                ("max_entries", Node::uint(pg.applied_limits.max_entries)),
+                ("max_bytes", Node::uint(pg.applied_limits.max_bytes)),
+            ]),
+        ),
+        ("groups", Node::array(groups)),
+    ]))
 }
 
 fn prefix_from_step(st: &Node) -> Result<StreamPrefix, Error> {
@@ -2131,6 +2243,11 @@ fn run_ro_op(he: &mut RoHandleEntry, op: &str, st: &Node) -> Result<Node, Error>
                     let exp = prefix_from_step(st)?;
                     let v = s.verify_prefix(&exp)?;
                     Ok(prefix_verification_data(&v))
+                }
+                "ro_read_page" => {
+                    let (after, through, lim) = read_page_args_from_step(st)?;
+                    let pg = s.read_page(after.as_ref(), through.as_ref(), lim)?;
+                    page_data(&pg)
                 }
                 other => Err(Error::Schema(format!("unsupported ro op {other:?}"))),
             }

@@ -38,16 +38,19 @@ rewriting derived indexes.
 - **Structural holds (`protect`):** block serving, export, and reuse
   (`read_served` / `release`) without deleting bytes; metadata remains readable
   on disk while authorized audit read paths are left to the adopter.
-- **Content-addressed bodies, stream prefixes, detached seals, and compaction:**
-  deduplicate large payloads with `put_body` / `remove_body`, capture and
-  verify committed stream prefixes without mutating store or index bytes via
-  `current_prefix`, `verify_prefix`, and `verify_stream_prefix` (with portable
-  `"v": 1` `StreamPrefix` JSON across `Stream`, `OwnedStream`,
-  `ReadOnlyStream`, `OwnedReadOnlyStream`, `Store`, and `ReadOnlyStore`),
-  anchor cuts with detached cryptographic seals (`seal_stream` /
-  `verify_stream_seal`), monitor footprint with `storage_usage`, and compact
-  long-lived streams via `seal_and_compact_stream`, `reclaim_sealed_ancestor`,
-  and `resolve_source_pin`.
+- **Content-addressed bodies, stream prefixes, bounded pull cursor, detached
+  seals, and compaction:** deduplicate large payloads with `put_body` /
+  `remove_body`, capture and verify committed stream prefixes without mutating
+  store or index bytes via `current_prefix`, `verify_prefix`, and
+  `verify_stream_prefix` (with portable `"v": 1` `StreamPrefix` JSON across
+  `Stream`, `OwnedStream`, `ReadOnlyStream`, `OwnedReadOnlyStream`, `Store`, and
+  `ReadOnlyStore`), paginate whole atomic journal groups in ascending sequence
+  order via `read_page` (`PageLimits`, 12-kind `PageEntryKind` trusted
+  store-reader metadata projection, `Error::PageLimitExceeded`, and
+  `Error::PrefixMismatch`), anchor cuts with detached cryptographic seals
+  (`seal_stream` / `verify_stream_seal`), monitor footprint with
+  `storage_usage`, and compact long-lived streams via `seal_and_compact_stream`,
+  `reclaim_sealed_ancestor`, and `resolve_source_pin`.
 
 ## Quick start
 
@@ -119,8 +122,11 @@ can read or append to a store created by Go (and vice versa) directly.
   power-loss survival is not claimed.
 - **Not a SQL engine or raw telemetry firehose:** build disposable query or
   analytics projections above `recordprims`.
-- **No cursor-based incremental tailing yet:** reads use full-stream `release`
-  or known `record_id` / `Pin` lookups (`head`, `revisions`, `read_served`).
+- **Stateless pull cursor replays from the first entry (no byte-offset seek):**
+  each `read_page` call replays and validates the stream journal from the first
+  entry; `PageLimits` bounds the returned metadata projection rather than
+  internal per-call replay work, and individual page split boundaries are not a
+  cross-version stability contract.
 - **Collections are Go-only:** the experimental `collection` package
   (`record-collection/v0`) is implemented only in the Go module and is not
   included in this crate.
@@ -132,7 +138,7 @@ can read or append to a store created by Go (and vice versa) directly.
   boundaries
 - [Using recordprims](https://github.com/3leaps/recordprims/blob/main/docs/using-recordprims.md) —
   store openers, per-operation locking, CAS retries, torn-tail recovery,
-  compaction, and stream prefix verification
+  compaction, stream prefix verification, and `read_page` pull cursors
 - [Storage strata](https://github.com/3leaps/recordprims/blob/main/docs/storage-strata.md) —
   filesystem confinement, locking, and stratum guarantees
 - [Changelog](https://github.com/3leaps/recordprims/blob/main/CHANGELOG.md) and

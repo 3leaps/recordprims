@@ -307,6 +307,14 @@ func (rs *ReadOnlyStream) VerifyPrefix(ctx context.Context, expected StreamPrefi
 	return rs.st.VerifyPrefix(ctx, expected)
 }
 
+// ReadPage reads a bounded sequence of complete atomic journal groups from rs
+// over (after, through] in ascending journal sequence order under the store's
+// shared lock (or locklessly on OpenSnapshot handles) without modifying the
+// store.
+func (rs *ReadOnlyStream) ReadPage(ctx context.Context, after, through *StreamPrefix, limits PageLimits) (Page, error) {
+	return rs.st.ReadPage(ctx, after, through, limits)
+}
+
 // ListStreams discovers every content stream in the store (excluding the
 // designated body-removal stream) sorted in bytewise UTF-8 order by stream ID.
 //

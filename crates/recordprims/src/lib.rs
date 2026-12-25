@@ -10,6 +10,7 @@
 mod body;
 mod canon;
 mod compaction;
+mod cursor;
 mod error;
 mod fsroot;
 mod index;
@@ -33,6 +34,8 @@ mod readme_doctests {}
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
+mod cursor_tests;
+#[cfg(test)]
 mod open_or_init_tests;
 #[cfg(test)]
 mod prefix_tests;
@@ -50,6 +53,11 @@ pub use compaction::{
     RestrictionReview, RestrictionReviewOutcome, RestrictionReviewResult, SealOutcome,
     SealRefusalReason, SealStreamRequest, SealStreamResult, SealTrustProfile, StoreStorageUsage,
     StreamSeal, StreamStorageUsage,
+};
+pub use cursor::{
+    Page, PageEntry, PageEntryKind, PageGroup, PageLimits, PrefixBound, DEFAULT_PAGE_MAX_BYTES,
+    DEFAULT_PAGE_MAX_ENTRIES, DEFAULT_PAGE_MAX_GROUPS, MAX_PAGE_BYTES_CEILING,
+    MAX_PAGE_ENTRIES_CEILING, MAX_PAGE_GROUPS_CEILING,
 };
 pub use error::{
     is_indeterminate, DamagedTailKind, Error, ErrorCode, IoClass,

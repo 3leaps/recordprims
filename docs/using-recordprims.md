@@ -80,10 +80,10 @@ Each stream operates in one fixed mode:
   manifests.
 
 For reads, use `Head`, `Revisions`, and `ReadServed` when you know the
-`record_id` or `Pin`, or `Release` when exporting or processing a stream under
-explicit use-purpose rules (`serve`, `export`, `reuse`). Note that
-`recordprims` does not yet offer cursor- or offset-based incremental stream
-tailing.
+`record_id` or `Pin`, `Release` when exporting or processing a stream under
+explicit use-purpose rules (`serve`, `export`, `reuse`), or `ReadPage` /
+`read_page` (§6 below) when paginating whole journal groups in ascending
+sequence order from a caller-persisted `StreamPrefix` cursor.
 
 ## 2. Per-operation locking, contention, and optimistic concurrency (CAS)
 
@@ -330,3 +330,91 @@ journal bytes are present).
   `stream-seal.json` and `reclaimed.json` summary (`Basis: "recorded_seal"`,
   populating `SealedFinal` / `sealed_final` and leaving `Observed` / `observed`
   empty).
+
+## 6. Incremental metadata tailing with `ReadPage` / `read_page`
+
+When an observer or local consumer needs to read committed journal activity in
+ascending journal sequence order across bounded pages and resume from a
+persisted `StreamPrefix`, use `ReadPage` / `read_page`:
+
+- **Go (takes `ctx context.Context`; `ctx` cancellation applies to Go):**
+  - `(*Stream).ReadPage(ctx, after, through, limits) (Page, error)`
+  - `(*ReadOnlyStream).ReadPage(ctx, after, through, limits) (Page, error)`
+- **Rust (available on all four stream handle types; no cancellation parameter):**
+  - `Stream::read_page(after, through, limits) -> Result<Page, Error>`
+  - `OwnedStream::read_page(after, through, limits) -> Result<Page, Error>`
+  - `ReadOnlyStream::read_page(after, through, limits) -> Result<Page, Error>`
+  - `OwnedReadOnlyStream::read_page(after, through, limits) -> Result<Page, Error>`
+
+### Traversal contract, budgets, and work model
+
+- **Interval `(after, through]`:** omitting `after` (`nil` / `None`) starts
+  before `seq = 1` and emits the `seq = 1` `"stream_opened"` group first.
+  Omitting `through` (`nil` / `None`) captures the stream's live
+  `CurrentPrefix` in the same locked view, returns it as `Page.Through` /
+  `page.through`, and bounds the page to it. Pass that fixed `Through` on
+  subsequent calls to finish a multi-page traversal against a stable upper
+  bound while writers continue appending. Repeating `ReadPage` when
+  `after == through` returns an empty page with `AtBound == true` and
+  `NextAfter == through`; pass `through = nil` / `None` on the next poll to
+  capture a new upper prefix.
+- **Validation and failure safety:** both `after` and `through` (when supplied)
+  are verified against the same live stream view before returning data.
+  Malformed inputs, `after.CutSeq > through.CutSeq`, or limit values above
+  ceiling fail determinately with `ErrSchema` / `Error::Schema`; valid tokens
+  that do not match the live stream fail with `*ErrPrefixMismatch` /
+  `Error::PrefixMismatch` (`ErrorCode::PrefixMismatch`, reporting `Bound` and
+  the `PrefixVerification`, omitting `Observed` on `"identity_mismatch"`). On
+  any error or Go `ctx` cancellation, `ReadPage` returns no usable `NextAfter`;
+  persist `NextAfter` (via `FormatStreamPrefixJSON` /
+  `StreamPrefix::to_json_bytes`) only after committing derived consumer state.
+- **Independent per-field `PageLimits` defaults and ceilings:** each zero field
+  on `PageLimits` defaults independently (`DefaultPageMaxGroups` /
+  `DEFAULT_PAGE_MAX_GROUPS = 64`, `DefaultPageMaxEntries` /
+  `DEFAULT_PAGE_MAX_ENTRIES = 1024`, `DefaultPageMaxBytes` /
+  `DEFAULT_PAGE_MAX_BYTES = 1 MiB`; ceilings `1,048,576` groups/entries and
+  `64 MiB` canonical RFC 8785 JCS journal-entry bytes); there is no unlimited
+  mode, and `Page.AppliedLimits` / `page.applied_limits` echoes the effective
+  limits. If the first complete atomic group after `after` exceeds any applied
+  limit, `ReadPage` fails determinately with `*ErrPageLimitExceeded` /
+  `Error::PageLimitExceeded` (`ErrorCode::PageLimitExceeded`) with zero cursor
+  advance; a later oversized group ends a non-empty page cleanly at the
+  preceding complete group (`AtBound == false`).
+- **Work-model and boundary disclosures:**
+  1. **Each `ReadPage` / `read_page` call replays the journal from the first
+     entry.** `PageLimits` bounds only the returned `Page` projection, not the
+     internal memory or I/O of the replay.
+  2. **Individual page split boundaries are not a cross-version stability
+     contract;** only `(after, through]` coverage and whole-group atomicity are
+     normative.
+  3. **Use `OpenReadOnly` (`LOCK_SH`) for cross-process tailing:** calling
+     `ReadPage` / `read_page` on a writable `Stream` / `OwnedStream` holds the
+     exclusive store lock (`LOCK_EX` / exclusive `LockFileEx`) for the full
+     replay before releasing it on return.
+
+### Trusted store-reader metadata projection and `Release` interaction
+
+`ReadPage` / `read_page` is a trusted store-reader metadata projection isolated
+from `Release`, `ReadServed`, and `collection` verification:
+
+- Each `PageEntry` reports only `Seq`, `Kind` (one of the 12 closed
+  `PageEntryKind` values matching `durable-record/v1` `journal-entry.schema.json`
+  `type`), `At`, and `Pin` (populated **only** on `"appended"` and
+  `"revised"`). Payloads, labels, idempotency keys, retirement/conflict
+  `record_id` values, protection requests, authorization, provenance, and
+  external body bytes are excluded.
+- **`Through` never freezes authorization:** a `"tombstoned"` hold applied
+  after `Through` was captured still blocks `Release` and `ReadServed` from
+  delivering an earlier `Pin`.
+- **Empty-selection guard:** never pass an empty `Selection` derived from a
+  control-only or empty `Page` to `Release` / `release` — an empty `Selection`
+  requests every eligible revision on the stream.
+- **Handling control entries and explicit-selection refusals:** unlike a
+  full-stream `Release` (which omits held revisions in `Omitted`), an explicit
+  `Selection` refuses the entire `Release` call with `"protected_use"` if any
+  selected `Pin` is ineligible. When a page carries `"tombstoned"`,
+  `"untombstoned"`, `"retired"`, or `"restrictions_reviewed"` entries — or when
+  an explicit-selection `Release` refuses with `"protected_use"` — re-evaluate
+  individual pins or fall back to a full `Release` rescan under the consumer's
+  purpose (for example `PurposeReuse` with `ClosureMetadataOnly` when
+  rebuilding state that includes retired records).

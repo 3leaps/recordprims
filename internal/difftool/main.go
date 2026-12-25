@@ -141,6 +141,13 @@ type stepInput struct {
 	DestinationAppliedStateDigest string                 `json:"destination_applied_state_digest,omitempty"`
 	Prefix                        *prefixInput           `json:"prefix,omitempty"`
 	PrefixJSON                    string                 `json:"prefix_json,omitempty"`
+	AfterPrefix                   *prefixInput           `json:"after_prefix,omitempty"`
+	AfterPrefixJSON               string                 `json:"after_prefix_json,omitempty"`
+	ThroughPrefix                 *prefixInput           `json:"through_prefix,omitempty"`
+	ThroughPrefixJSON             string                 `json:"through_prefix_json,omitempty"`
+	MaxGroups                     uint64                 `json:"max_groups,omitempty"`
+	MaxEntries                    uint64                 `json:"max_entries,omitempty"`
+	MaxBytes                      uint64                 `json:"max_bytes,omitempty"`
 }
 
 type stepOutput struct {
@@ -184,6 +191,8 @@ func classifyErr(op string, err error) stepOutput {
 	var bi *recordprims.ErrBodyIncomplete
 	var ci *recordprims.ErrCompactionIncomplete
 	var dt *recordprims.ErrDamagedTail
+	var pm *recordprims.ErrPrefixMismatch
+	var ple *recordprims.ErrPageLimitExceeded
 	var ioe *recordprims.IOError
 	switch {
 	case errors.Is(err, recordprims.ErrIncompleteInit):
@@ -231,6 +240,12 @@ func classifyErr(op string, err error) stepOutput {
 		out.ErrorCode = "closed"
 	case errors.As(err, &dt):
 		out.ErrorCode = "damaged_tail"
+	case errors.As(err, &pm):
+		out.ErrorCode = "prefix_mismatch"
+		out.Reason = fmt.Sprintf("%s:%s", pm.Bound, pm.Verification.Outcome)
+	case errors.As(err, &ple):
+		out.ErrorCode = "page_limit_exceeded"
+		out.Reason = fmt.Sprintf("%d:%d:%d", ple.GroupSeq, ple.GroupEntries, ple.GroupCanonicalBytes)
 	case errors.Is(err, recordprims.ErrReaderRevoked):
 		out.ErrorCode = "reader_revoked"
 	case errors.Is(err, recordprims.ErrSinkReentered):
@@ -696,7 +711,7 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 
 		case "open_stream", "open_existing_stream", "append", "retire", "protect", "head", "revisions", "reconcile", "release", "read_served",
 			"continuation_state", "establish_restrictions", "resolve_source_pin", "stream_storage_usage",
-			"current_prefix", "verify_prefix", "verify_stream_prefix",
+			"current_prefix", "verify_prefix", "verify_stream_prefix", "read_page",
 			"seal_stream", "verify_stream_seal", "seal_and_compact_stream", "reclaim_sealed_ancestor", "store_storage_usage", "list_streams":
 			he, ok := handles[hname]
 			if !ok {
@@ -715,7 +730,7 @@ func runScenario(sc scenarioInput) (scenarioOutput, error) {
 
 		case "ro_list_streams", "ro_verify_stream_seal", "ro_verify_stream_prefix", "ro_store_storage_usage", "ro_open_existing_stream",
 			"ro_head", "ro_revisions", "ro_release", "ro_read_served", "ro_continuation_state",
-			"ro_resolve_source_pin", "ro_stream_storage_usage", "ro_current_prefix", "ro_verify_prefix":
+			"ro_resolve_source_pin", "ro_stream_storage_usage", "ro_current_prefix", "ro_verify_prefix", "ro_read_page":
 			he, ok := roHandles[hname]
 			if !ok {
 				return scenarioOutput{}, fmt.Errorf("unknown ro handle %q", hname)
@@ -1312,8 +1327,102 @@ func runStreamOp(ctx context.Context, storeDir string, he *handleEntry, st stepI
 			return nil, err
 		}
 		return prefixVerificationData(v), nil
+	case "read_page":
+		after, through, lim, err := readPageArgsFromStep(st)
+		if err != nil {
+			return nil, err
+		}
+		pg, err := s.ReadPage(ctx, after, through, lim)
+		if err != nil {
+			return nil, err
+		}
+		return pageData(pg)
 	}
 	return nil, fmt.Errorf("unsupported stream op %q", st.Op)
+}
+
+func optionalPrefix(p *prefixInput, pj string) (*recordprims.StreamPrefix, error) {
+	if pj != "" {
+		parsed, err := recordprims.ParseStreamPrefixJSON([]byte(pj))
+		if err != nil {
+			return nil, err
+		}
+		return &parsed, nil
+	}
+	if p != nil {
+		out := recordprims.StreamPrefix{
+			Store:      p.Store,
+			Capability: p.Capability,
+			Stream:     p.Stream,
+			CutSeq:     p.CutSeq,
+			CutDigest:  p.CutDigest,
+		}
+		return &out, nil
+	}
+	return nil, nil
+}
+
+func readPageArgsFromStep(st stepInput) (*recordprims.StreamPrefix, *recordprims.StreamPrefix, recordprims.PageLimits, error) {
+	after, err := optionalPrefix(st.AfterPrefix, st.AfterPrefixJSON)
+	if err != nil {
+		return nil, nil, recordprims.PageLimits{}, err
+	}
+	through, err := optionalPrefix(st.ThroughPrefix, st.ThroughPrefixJSON)
+	if err != nil {
+		return nil, nil, recordprims.PageLimits{}, err
+	}
+	lim := recordprims.PageLimits{
+		MaxGroups:  st.MaxGroups,
+		MaxEntries: st.MaxEntries,
+		MaxBytes:   st.MaxBytes,
+	}
+	return after, through, lim, nil
+}
+
+func pageData(pg recordprims.Page) (map[string]any, error) {
+	tJSON, err := recordprims.FormatStreamPrefixJSON(pg.Through)
+	if err != nil {
+		return nil, err
+	}
+	nJSON, err := recordprims.FormatStreamPrefixJSON(pg.NextAfter)
+	if err != nil {
+		return nil, err
+	}
+	groups := make([]map[string]any, 0, len(pg.Groups))
+	for _, g := range pg.Groups {
+		entries := make([]map[string]any, 0, len(g.Entries))
+		for _, e := range g.Entries {
+			em := map[string]any{
+				"seq":  e.Seq,
+				"kind": string(e.Kind),
+				"at":   e.At,
+			}
+			if e.Pin != nil {
+				em["pin"] = pinData(*e.Pin)
+			}
+			entries = append(entries, em)
+		}
+		groups = append(groups, map[string]any{
+			"group_seq":       g.GroupSeq,
+			"group_size":      g.GroupSize,
+			"end_seq":         g.EndSeq,
+			"canonical_bytes": g.CanonicalBytes,
+			"entries":         entries,
+		})
+	}
+	return map[string]any{
+		"through":         prefixData(pg.Through),
+		"through_json":    string(tJSON),
+		"next_after":      prefixData(pg.NextAfter),
+		"next_after_json": string(nJSON),
+		"at_bound":        pg.AtBound,
+		"applied_limits": map[string]any{
+			"max_groups":  pg.AppliedLimits.MaxGroups,
+			"max_entries": pg.AppliedLimits.MaxEntries,
+			"max_bytes":   pg.AppliedLimits.MaxBytes,
+		},
+		"groups": groups,
+	}, nil
 }
 
 func prefixFromStep(st stepInput) (recordprims.StreamPrefix, error) {
@@ -1604,6 +1713,16 @@ func runROOp(ctx context.Context, he *roHandleEntry, st stepInput) (any, error) 
 			return nil, err
 		}
 		return prefixVerificationData(v), nil
+	case "ro_read_page":
+		after, through, lim, err := readPageArgsFromStep(st)
+		if err != nil {
+			return nil, err
+		}
+		pg, err := s.ReadPage(ctx, after, through, lim)
+		if err != nil {
+			return nil, err
+		}
+		return pageData(pg)
 	}
 	return nil, fmt.Errorf("unsupported ro op %q", st.Op)
 }

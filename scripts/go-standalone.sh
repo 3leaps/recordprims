@@ -19,7 +19,9 @@ while IFS= read -r f; do
   cp "$f" "$dest/mod/$f"
 done < <(
   git ls-files 'go.mod' 'go.sum' '*.go' 'internal/shape/schemas/*.json' 'collection/schemas/*.json' 'internal/shape/testdata/*.json' 'testdata/*.json' | grep -v '^crates/' | grep -v '^contract/' | grep -v '^examples/'
-  git ls-files --error-unmatch 'contract/crucible/schemas/record-collection/v0/record-collection.schema.json'
+  git ls-files --error-unmatch \
+    'contract/crucible/schemas/record-collection/v0/record-collection.schema.json' \
+    'contract/crucible/schemas/durable-record/v1/journal-entry.schema.json'
 )
 
 cd "$dest/mod"
