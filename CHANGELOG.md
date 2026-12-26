@@ -7,7 +7,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-- **Rust `#[non_exhaustive]` output-type sweep (Rust crate, minor-version
+## [0.4.0] - 2026-12-26
+
+Verify stream continuity across restarts and handoffs, and catch up on whole
+atomic journal groups without mutating a live store in Go or Rust. Rust output
+types gain `#[non_exhaustive]` to allow additive fields and variants in future
+`0.4.x` releases; upgrading from `0.3.x` requires the pattern changes below.
+No breaking Go API or on-disk store format changes.
+
+- **Rust `#[non_exhaustive]` outputs (Rust crate, minor-version
   source migration):**
   - Added `#[non_exhaustive]` to all existing library-constructed output
     structs and enums in `recordprims` so future additive fields or variants do
@@ -55,11 +63,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     (`ErrorCode::PageLimitExceeded`, zero cursor advance when the first group
     exceeds budget) and `*ErrPrefixMismatch` / `Error::PrefixMismatch`
     (`ErrorCode::PrefixMismatch`, `PrefixBound`)
-  - Work model: each `ReadPage` / `read_page` call replays and validates the
-    journal from the first entry; `PageLimits` bounds the returned projection
-    rather than internal replay work, and individual page split boundaries are
-    not a cross-version stability contract
-  - Added 8-scenario Go and Rust qualification tests (including consumer
+  - Work model:
+    Each `ReadPage` call replays the journal from the first entry.
+    The same applies to Rust `read_page`. `PageLimits` bounds the returned
+    projection rather than internal replay work, and individual page split
+    boundaries are not a cross-version stability contract
+  - `Through` does not freeze hold enforcement: later holds still block
+    `Release` / `ReadServed` of earlier pins. Skip `Release` when a page yields
+    no pins for an explicit selection; an empty `Selection` requests all
+    eligible revisions. Errors and Go context cancellation return no usable
+    `NextAfter`.
+  - Added Go and Rust tests covering eight scenarios (including consumer
     restart-equivalence against full `Release` with `PurposeReuse` and
     `ClosureMetadataOnly`), bidirectional Go↔Rust `make crosscheck` cursor
     boundary and portable `"v": 1` `StreamPrefix` persistence checks, and local
@@ -80,7 +94,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     (`PrefixBasisRecordedSeal` / `PrefixBasis::RecordedSeal`) across the full
     7-outcome `PrefixOutcome` matrix (`exact`, `extended`, `digest_mismatch`,
     `beyond_tip`, `incomplete_group`, `identity_mismatch`,
-    `reclaimed_unavailable`)
+    `reclaimed_unavailable`). `Observed` carries the recomputed tip and
+    `SealedFinal` the recorded final seal; both are omitted on
+    `identity_mismatch`. Journal validation fails closed on the whole stream.
   - Added conformance negative controls against the 5 vendored
     `durable-record/v1` `seal-*` vectors, external consumer snapshot
     publication tests, and bidirectional Go↔Rust `make crosscheck` verification
@@ -464,7 +480,8 @@ The first tag. Pre-release; the API will change before 0.1.0.
   oracle, sibling-prim allow-list, exported-API scan, workflow digest pins, a
   vocabulary-free content check, and a maintainer public-surface scan
 
-[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/3leaps/recordprims/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/3leaps/recordprims/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/3leaps/recordprims/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/3leaps/recordprims/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/3leaps/recordprims/compare/v0.1.4...v0.2.0

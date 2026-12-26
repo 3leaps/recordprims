@@ -74,9 +74,12 @@ Automated agents, build runners, and evaluation harnesses produce run logs,
 provenance receipts, and large tool or artifact outputs that must remain
 verifiable after the run completes. Store structured execution envelopes in
 append-only streams, deduplicate large artifacts as content-addressed external
-bodies (`PutBody` / `put_body`), and inspect live or archived runs through
-zero-mutation `OpenReadOnly` / `OpenSnapshot` handles without disturbing active
-writers.
+bodies (`PutBody` / `put_body`), and verify that a stream still matches a
+checkpoint after a restart or handoff (`CurrentPrefix` / `VerifyPrefix` /
+`VerifyStreamPrefix`). Catch up on whole atomic journal groups with `ReadPage`
+/ `read_page` through `OpenReadOnly` for a live store or `OpenSnapshot` for a
+quiescent copy. These reads do not mutate the store; live read-only calls hold
+a shared lock for the full replay, so they can delay writers.
 
 ### 2. Durable ledgers and accounting journals
 
@@ -196,10 +199,13 @@ contract:
 - **Process-loss durability, not power-loss survival:** the declared failure
   model is `survives_process_loss` — an accepted write with a receipt survives
   the writer process being killed. Hardware power-loss survival is not claimed.
-- **No cursor- or offset-based incremental stream tailing yet:** reads today use
-  full-stream `Release` or known `record_id` / `Pin` lookups (`Head`,
-  `Revisions`, `ReadServed`). Applications needing incremental catch-up should
-  account for this when sizing streams and compaction cuts.
+- **Stateless pull cursor replays from the first entry (no byte-offset seek):**
+  `ReadPage` / `read_page` paginates whole atomic groups over `(after, through]`
+  for trusted store-reader catch-up, and each `ReadPage` call replays and
+  validates the journal from the first entry rather than seeking by file byte
+  offset (`PageLimits` bounds the returned metadata projection rather than
+  internal replay work). Applications needing frequent polling should account
+  for full-stream replay cost when sizing streams and compaction cuts.
 
 ## Next steps
 

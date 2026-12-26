@@ -257,9 +257,10 @@ or large payloads should combine three built-in mechanisms:
 
 ## 5. Capturing and verifying committed stream prefixes
 
-When publishing a snapshot, checkpointing an observer, or proving that a later
-copy of a stream extends an earlier published cut without fencing writes via
-`SealStream`, use `StreamPrefix` inspection and verification:
+Use a saved `StreamPrefix` to verify that a stream has not diverged after a
+restart, snapshot publication, or handoff to another reader. Inspection and
+verification leave store bytes unchanged and do not seal the stream against
+future writes:
 
 - **Stream-handle capture and verification (live or detached-sealed streams):**
   - Go: `(*Stream).CurrentPrefix(ctx)`, `(*Stream).VerifyPrefix(ctx, expected)`,
@@ -283,6 +284,9 @@ copy of a stream extends an earlier published cut without fencing writes via
 
 ### Outcomes, `PrefixBasis`, and locking
 
+Treat `exact` and `extended` as confirmation that the saved prefix matches.
+Other outcomes do not confirm continuity, even when the call returns no error.
+
 All prefix calls are strictly zero-mutation: they never create streams, never
 write or sync `heads.idx` / `keys.idx` / `records.idx`, and never salvage a
 prefix from a damaged tail (replaying and validating the full journal when
@@ -291,7 +295,8 @@ journal bytes are present).
 - **Choose `OpenReadOnly` or `OpenSnapshot` for observers:** calling
   `CurrentPrefix`, `VerifyPrefix`, or `VerifyStreamPrefix` on a writable
   `Store` / `Stream` / `OwnedStream` holds the exclusive store lock (`LOCK_EX`
-  / exclusive `LockFileEx`) for a full journal replay. Cross-process observers
+  / exclusive `LockFileEx`) for the whole call, including full replay when
+  journal bytes remain. Cross-process observers
   on a live store should use `OpenReadOnly` / `open_read_only` (shared lock),
   and offline verifiers inspecting a quiescent copy or backup should use
   `OpenSnapshot` / `open_snapshot` (no lock file created or touched).
@@ -333,9 +338,13 @@ journal bytes are present).
 
 ## 6. Incremental metadata tailing with `ReadPage` / `read_page`
 
-When an observer or local consumer needs to read committed journal activity in
-ascending journal sequence order across bounded pages and resume from a
-persisted `StreamPrefix`, use `ReadPage` / `read_page`:
+Use `ReadPage` / `read_page` to catch up incrementally on committed journal
+activity without splitting atomic groups or mutating the store. Pages contain
+metadata in ascending sequence order; save a `StreamPrefix` to resume after a
+restart. Each call still replays the full journal, so page limits bound the
+returned projection rather than replay work.
+
+Available stream handles:
 
 - **Go (takes `ctx context.Context`; `ctx` cancellation applies to Go):**
   - `(*Stream).ReadPage(ctx, after, through, limits) (Page, error)`

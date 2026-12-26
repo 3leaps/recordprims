@@ -38,19 +38,31 @@ rewriting derived indexes.
 - **Structural holds (`protect`):** block serving, export, and reuse
   (`read_served` / `release`) without deleting bytes; metadata remains readable
   on disk while authorized audit read paths are left to the adopter.
-- **Content-addressed bodies, stream prefixes, bounded pull cursor, detached
-  seals, and compaction:** deduplicate large payloads with `put_body` /
-  `remove_body`, capture and verify committed stream prefixes without mutating
-  store or index bytes via `current_prefix`, `verify_prefix`, and
-  `verify_stream_prefix` (with portable `"v": 1` `StreamPrefix` JSON across
-  `Stream`, `OwnedStream`, `ReadOnlyStream`, `OwnedReadOnlyStream`, `Store`, and
-  `ReadOnlyStore`), paginate whole atomic journal groups in ascending sequence
-  order via `read_page` (`PageLimits`, 12-kind `PageEntryKind` trusted
-  store-reader metadata projection, `Error::PageLimitExceeded`, and
-  `Error::PrefixMismatch`), anchor cuts with detached cryptographic seals
-  (`seal_stream` / `verify_stream_seal`), monitor footprint with
-  `storage_usage`, and compact long-lived streams via `seal_and_compact_stream`,
-  `reclaim_sealed_ancestor`, and `resolve_source_pin`.
+- **Verify continuity across restarts and handoffs:** capture and verify
+  committed stream prefixes without mutating store or index bytes via
+  `current_prefix`, `verify_prefix`, and store-level `verify_stream_prefix`.
+  Portable `"v": 1` `StreamPrefix` JSON lets Go and Rust readers exchange
+  checkpoints across live stores, snapshots, and sealed or reclaimed streams.
+- **Catch up incrementally without splitting atomic writes:** `read_page`
+  returns whole atomic journal groups in ascending sequence order, with
+  `PageLimits` for the metadata projection and typed `Error::PageLimitExceeded`
+  and `Error::PrefixMismatch` refusals. Read eligible content through `release`
+  or `read_served`, which enforce current holds.
+- **Manage long-lived store growth:** use content-addressed bodies (`put_body`
+  / `remove_body`), detached stream seals (`seal_stream` /
+  `verify_stream_seal`), storage accounting (`storage_usage`), and compaction
+  with predecessor reclamation (`seal_and_compact_stream`,
+  `reclaim_sealed_ancestor`, and `resolve_source_pin`).
+
+## Upgrading to 0.4.0
+
+Rust output types now carry `#[non_exhaustive]` so future additive fields and
+variants can ship in `0.4.x` without another source migration. When upgrading
+from `0.3.x`, add `..` to output struct patterns and a `_` wildcard arm to
+output enum matches. Caller-constructed inputs and coordinates remain
+exhaustive. Build `PageLimits` with `Default` or `PageLimits::new()`, then use
+its public fields or `with_max_*` builders. See the
+[complete migration inventory](https://github.com/3leaps/recordprims/blob/main/docs/releases/v0.4.0.md#compatibility-and-migration).
 
 ## Quick start
 
