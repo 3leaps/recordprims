@@ -140,6 +140,7 @@ impl WriteOutcome {
 
 /// The `durable-record/v1` write receipt returned by [`Stream::append`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Receipt {
     /// Stream identifier.
     pub stream: String,
@@ -161,6 +162,7 @@ pub struct Receipt {
 
 /// The `durable-record/v1` reconciliation result.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Reconciliation {
     /// `found` or `unknown`.
     pub result: String,
@@ -232,6 +234,7 @@ impl RetireOutcome {
 
 /// The result of [`Stream::retire`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RetireResult {
     /// The outcome.
     pub outcome: RetireOutcome,
@@ -252,6 +255,7 @@ pub struct ProtectionRequest {
 
 /// The result of [`Stream::protect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProtectionReceipt {
     /// `tombstoned`, `untombstoned` or `rejected`.
     pub outcome: String,
@@ -267,6 +271,7 @@ pub struct ProtectionReceipt {
 
 /// The latest revision of a record on a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HeadInfo {
     /// The head revision.
     pub pin: Pin,
@@ -279,6 +284,7 @@ pub struct HeadInfo {
 
 /// Redacted metadata of one record revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RevisionView {
     /// The revision.
     pub pin: Pin,
@@ -357,6 +363,7 @@ pub struct UseRequest {
 
 /// Outcome of [`Stream::release`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReleaseOutcome {
     /// Every frame was delivered.
     Released,
@@ -370,6 +377,7 @@ pub enum ReleaseOutcome {
 
 /// Result of [`Stream::release`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReleaseResult {
     /// Outcome.
     pub outcome: ReleaseOutcome,
@@ -396,6 +404,7 @@ pub struct ReleaseResult {
 
 /// Kind of a released frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FrameKind {
     /// Canonical record bytes.
     Record,
@@ -405,6 +414,7 @@ pub enum FrameKind {
 
 /// Describes one frame delivered to a [`ReleaseSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameHeader {
     /// Frame index.
     pub index: usize,
@@ -1892,6 +1902,7 @@ struct ReleaseMeta {
 
 /// Outcome of [`Stream::read_served`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServedReadOutcome {
     /// The revision is served at the cut; delivery progress is in
     /// [`ServedRead::delivery`] and the frame counters.
@@ -1908,6 +1919,7 @@ pub enum ServedReadOutcome {
 
 /// Result of [`Stream::read_served`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ServedRead {
     /// Outcome.
     pub outcome: ServedReadOutcome,

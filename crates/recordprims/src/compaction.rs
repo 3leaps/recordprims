@@ -33,6 +33,7 @@ const MAX_JOURNAL_BYTES: i64 = 64 << 20;
 
 /// Summarizes the current restriction-review state of a [`Stream`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ContinuationState {
     /// Whether this stream was opened with a `continues` binding.
     pub is_continuation: bool,
@@ -100,6 +101,7 @@ impl RestrictionReviewOutcome {
 
 /// Result returned by [`Stream::establish_restrictions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RestrictionReviewResult {
     /// Review outcome.
     pub outcome: RestrictionReviewOutcome,
@@ -111,6 +113,7 @@ pub struct RestrictionReviewResult {
 
 /// One entry in a [`StreamSeal`]'s `ancestor_seals` array.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct AncestorSealRef {
     /// Store identifier that issued the ancestor seal.
     pub store: String,
@@ -126,6 +129,7 @@ pub struct AncestorSealRef {
 
 /// Trust profile bound in a [`StreamSeal`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct SealTrustProfile {
     /// Profile identifier (`"recordprims-fs"`).
     pub id: String,
@@ -135,6 +139,7 @@ pub struct SealTrustProfile {
 
 /// A detached `durable-record/v1` `stream-seal.schema.json` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamSeal {
     /// Schema version (`1`).
     pub v: i64,
@@ -227,6 +232,7 @@ pub struct SealStreamRequest {
 
 /// Result returned by [`Store::seal_stream`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SealStreamResult {
     /// Outcome.
     pub outcome: SealOutcome,
@@ -387,6 +393,7 @@ impl std::fmt::Debug for CompactionRequest {
 
 /// Pairs a historical source pin with its imported destination pin.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ImportedPinMapping {
     /// Historical source pin.
     pub source_pin: Pin,
@@ -396,6 +403,7 @@ pub struct ImportedPinMapping {
 
 /// Result returned by [`Store::seal_and_compact_stream`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompactionResult {
     /// Compaction outcome.
     pub outcome: CompactionOutcome,
@@ -480,6 +488,7 @@ pub struct ReclaimRequest {
 
 /// Result returned by [`Store::reclaim_sealed_ancestor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReclaimResult {
     /// Outcome.
     pub outcome: ReclaimOutcome,
@@ -503,6 +512,7 @@ pub struct ReclaimResult {
 
 /// Logical vs. physical byte accounting for one stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamStorageUsage {
     /// Stream identifier.
     pub stream: String,
@@ -526,6 +536,7 @@ pub struct StreamStorageUsage {
 
 /// Logical vs. physical byte accounting across a [`Store`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StoreStorageUsage {
     /// Total journal bytes across all streams.
     pub logical_journal_bytes: i64,

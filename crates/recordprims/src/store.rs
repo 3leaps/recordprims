@@ -47,6 +47,7 @@ pub(crate) const STORE_ID_BYTES: usize = 16;
 
 /// Immutable build capabilities section of `profile.json` (`ProfileBuild` in `store.go`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProfileBuild {
     /// Library name (`"recordprims"`).
     pub name: String,
@@ -64,6 +65,7 @@ pub struct ProfileBuild {
 
 /// Supported deletion surfaces section of `profile.json` (`ProfileDeletion` in `store.go`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProfileDeletion {
     /// Live head deletion support (`"supported"`).
     pub live_head: String,
@@ -81,6 +83,7 @@ pub struct ProfileDeletion {
 
 /// Runtime section of a store's `profile.json` (`ProfileRuntime` in `store.go`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProfileRuntime {
     /// Stratum identifier (`"journal-files"`).
     pub stratum: String,
@@ -110,6 +113,7 @@ pub struct ProfileRuntime {
 
 /// Store stratum profile (`profile.json`, `Profile` in `store.go`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Profile {
     /// Contract capabilities (`["contract: durable-record/v1"]`).
     pub capabilities: Vec<String>,
@@ -191,6 +195,7 @@ pub struct Pin {
 
 /// Reference to an external body stored in a [`Store`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct BodyRef {
     /// Content digest (`sha256:<64 lowercase hex>`).
     pub digest: String,

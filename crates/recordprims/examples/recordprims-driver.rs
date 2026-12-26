@@ -1123,6 +1123,7 @@ impl ReleaseSink for CollectSink {
                 Node::string(match h.kind {
                     FrameKind::Record => "record",
                     FrameKind::Body => "body",
+                    other => panic!("unexpected frame kind: {other:?}"),
                 }),
             ),
             ("length", Node::uint(h.length)),
@@ -1665,6 +1666,7 @@ fn run_stream_op(
                         ReleaseOutcome::Partial => "released_partial",
                         ReleaseOutcome::Uncertain => "released_uncertain",
                         ReleaseOutcome::Refused => "refused",
+                        other => panic!("unexpected release outcome: {other:?}"),
                     }),
                 ),
                 ("cut", Node::uint(res.cut)),
@@ -1715,6 +1717,7 @@ fn run_stream_op(
                         ServedReadOutcome::Served => "served",
                         ServedReadOutcome::NotServed => "not_served",
                         ServedReadOutcome::Refused => "refused",
+                        other => panic!("unexpected served read outcome: {other:?}"),
                     }),
                 ),
                 ("frame_count", Node::uint(res.frames as u64)),
@@ -1735,6 +1738,7 @@ fn run_stream_op(
                         ReleaseOutcome::Partial => "released_partial",
                         ReleaseOutcome::Uncertain => "released_uncertain",
                         ReleaseOutcome::Refused => "refused",
+                        other => panic!("unexpected delivery outcome: {other:?}"),
                     }),
                 ));
             }
@@ -2111,6 +2115,7 @@ fn run_ro_op(he: &mut RoHandleEntry, op: &str, st: &Node) -> Result<Node, Error>
                                 ReleaseOutcome::Partial => "released_partial",
                                 ReleaseOutcome::Uncertain => "released_uncertain",
                                 ReleaseOutcome::Refused => "refused",
+                                other => panic!("unexpected release outcome: {other:?}"),
                             }),
                         ),
                         ("cut", Node::uint(res.cut)),
@@ -2161,6 +2166,7 @@ fn run_ro_op(he: &mut RoHandleEntry, op: &str, st: &Node) -> Result<Node, Error>
                                 ServedReadOutcome::Served => "served",
                                 ServedReadOutcome::NotServed => "not_served",
                                 ServedReadOutcome::Refused => "refused",
+                                other => panic!("unexpected served read outcome: {other:?}"),
                             }),
                         ),
                         ("frame_count", Node::uint(res.frames as u64)),
@@ -2181,6 +2187,7 @@ fn run_ro_op(he: &mut RoHandleEntry, op: &str, st: &Node) -> Result<Node, Error>
                                 ReleaseOutcome::Partial => "released_partial",
                                 ReleaseOutcome::Uncertain => "released_uncertain",
                                 ReleaseOutcome::Refused => "refused",
+                                other => panic!("unexpected delivery outcome: {other:?}"),
                             }),
                         ));
                     }

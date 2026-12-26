@@ -7,6 +7,38 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- **Rust `#[non_exhaustive]` output-type sweep (Rust crate, minor-version
+  source migration):**
+  - Added `#[non_exhaustive]` to all existing library-constructed output
+    structs and enums in `recordprims` so future additive fields or variants do
+    not force semver-breaking migrations:
+    - **Structs (27):** `AncestorSealRef`, `BodyRef`, `CompactionResult`,
+      `ContinuationState`, `FrameHeader`, `HeadInfo`, `ImportedPinMapping`,
+      `Profile`, `ProfileBuild`, `ProfileDeletion`, `ProfileRuntime`,
+      `ProtectionReceipt`, `Receipt`, `ReclaimResult`, `Reconciliation`,
+      `ReleaseResult`, `RemoveBodyResult`, `RestrictionReviewResult`,
+      `RetireResult`, `RevisionView`, `SealStreamResult`, `SealTrustProfile`,
+      `ServedRead`, `StoreStorageUsage`, `StreamInfo`, `StreamSeal`,
+      `StreamStorageUsage` (alongside the new `0.4.0` output/budget structs
+      `Page`, `PageEntry`, `PageGroup`, `PageLimits` [with `Default` and
+      `with_max_*` builders], and `PrefixVerification`)
+    - **Enums (5):** `DamagedTailKind`, `FrameKind`, `ReleaseOutcome`,
+      `RemoveBodyOutcome`, `ServedReadOutcome` (alongside the 13 previously
+      `#[non_exhaustive]` enums and the new `0.4.0` enums `PageEntryKind`,
+      `PrefixBasis`, `PrefixBound`, and `PrefixOutcome`)
+    - **Caller-constructed input/coordinate types remain exhaustive:**
+      `Authorization`, `CompactedRecord`, `CompactionRequest`, `Continues`,
+      `FsOptions`, `InitOptions`, `Mode`, `OpenOptions`, `OpenOrInitOptions`,
+      `Pin`, `ProtectionRequest`, `Provenance`, `PublicationLease`,
+      `ReadOnlyOptions`, `ReclaimRequest`, `RemoveBodyReason`,
+      `RemoveBodyRequest`, `RestrictionReview`, `RetireReason`,
+      `SealStreamRequest`, `SnapshotOptions`, `SourcePin`, `StreamPrefix`,
+      `SystemClock`, `UseClosure`, `UsePurpose`, `UseRequest`, and `Write`
+    - **Migration:** include `..` when destructuring output structs (for
+      example `let HeadInfo { pin, retired, .. } = head;`) and include a `_`
+      wildcard arm when `match`ing output enums (for example on
+      `ReleaseOutcome`, `ServedReadOutcome`, `FrameKind`, `DamagedTailKind`,
+      and `RemoveBodyOutcome`)
 - **Stateless bounded pull cursor (Go and Rust, additive):**
   - Added zero-mutation `ReadPage` / `read_page` across `Stream`,
     `ReadOnlyStream`, and Rust `OwnedStream` / `OwnedReadOnlyStream` over

@@ -58,6 +58,7 @@ pub struct SnapshotOptions {
 /// Summary metadata for one content stream discovered by [`Store::list_streams`]
 /// or [`ReadOnlyStore::list_streams`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamInfo {
     /// Stream identifier.
     pub id: String,
