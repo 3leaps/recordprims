@@ -10,7 +10,7 @@ Two strata exist today:
 
 | Stratum | Store format | Status |
 | --- | --- | --- |
-| `journal-files` | `recordprims-fs/v2` | The local filesystem store behind the public Go API. |
+| `journal-files` | `recordprims-fs/v2` | The shared local filesystem store behind the public Go and Rust APIs. |
 | `ndjson-cas` | bucket CAS | Internal. A conditional-write object store layout; not yet reachable through the public API. |
 
 The stratum seam is internal and may change in any release. This document

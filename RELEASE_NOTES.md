@@ -7,6 +7,58 @@ oldest is removed; its notes remain in `docs/releases/`.
 
 ---
 
+## v0.4.0 - 2026-12-26
+
+Verify stream continuity after restarts or handoffs and catch up incrementally
+on whole atomic journal groups without mutating a live store. This minor
+release adds portable stream checkpoints and `ReadPage` / `read_page` in Go
+and Rust, plus `#[non_exhaustive]` Rust outputs to accommodate future additive
+fields and variants in `0.4.x`. Upgrading Rust consumers from `0.3.x` requires
+pattern changes described below. No breaking Go API or on-disk store format
+changes. Pinned to `3leaps/crucible` `v0.2.25` (`5623e75`).
+
+- **Stable stream prefix inspection and verification (Go and Rust, additive):**
+  added `StreamPrefix` (`Store`, `Capability`, `Stream`, `CutSeq`, `CutDigest`)
+  with strict `"v": 1` canonical RFC 8785 JCS JSON encoding and parsing,
+  zero-mutation `CurrentPrefix` / `current_prefix` and `VerifyPrefix` /
+  `verify_prefix` on `Stream`, `ReadOnlyStream`, and Rust `OwnedStream` /
+  `OwnedReadOnlyStream`, and store-level `VerifyStreamPrefix` /
+  `verify_stream_prefix` on `Store` and `ReadOnlyStore` across live,
+  detached-sealed (`recomputed`), and reclaimed predecessor (`recorded_seal`)
+  streams and all seven `PrefixOutcome` values.
+- **Stateless bounded pull cursor (`ReadPage` / `read_page`, Go and Rust,
+  additive):** paginate complete atomic journal groups over `(after, through]`
+  in ascending sequence order with `Page`, `PageGroup`, `PageEntry`, the total
+  12-kind `PageEntryKind` trusted store-reader metadata projection (`Pin`
+  populated only on `appended` and `revised`), independent per-field
+  `PageLimits` defaults (`64` groups, `1024` entries, `1 MiB` canonical entry
+  bytes; ceilings `1,048,576`, `1,048,576`, `64 MiB`) echoed on `AppliedLimits`
+  / `applied_limits`, and typed `*ErrPageLimitExceeded` /
+  `Error::PageLimitExceeded` (`ErrorCode::PageLimitExceeded`) and
+  `*ErrPrefixMismatch` / `Error::PrefixMismatch` (`ErrorCode::PrefixMismatch`)
+  refusals.
+  Each `ReadPage` call replays the journal from the first entry.
+  The same applies to Rust `read_page`. `PageLimits` bounds the returned
+  projection rather than internal replay work, and individual page split
+  boundaries are not a cross-version stability contract.
+- **Breaking (Rust source migration — `#[non_exhaustive]` outputs):**
+  marked 27 existing library-constructed output structs (`HeadInfo`,
+  `RevisionView`, `Receipt`, `ReleaseResult`, `FrameHeader`, `ServedRead`,
+  `BodyRef`, `Profile*`, `StreamInfo`, `StreamSeal`, `CompactionResult`,
+  `ReclaimResult`, `*StorageUsage`, etc.) and 5 output enums
+  (`DamagedTailKind`, `FrameKind`, `ReleaseOutcome`, `RemoveBodyOutcome`,
+  `ServedReadOutcome`) `#[non_exhaustive]` alongside the new `0.4.0`
+  output/budget types, while keeping caller-constructed inputs and coordinates
+  (`StreamPrefix`, `Pin`, `PublicationLease`, option/request structs, and input
+  enums) exhaustive. Migrate by adding `..` in output struct patterns and a `_`
+  wildcard arm in output enum `match` expressions.
+- One signed tag, `v0.4.0`, is the common source for the Go module and the
+  `recordprims` `0.4.0` Rust crate.
+
+Details: [docs/releases/v0.4.0.md](docs/releases/v0.4.0.md).
+
+---
+
 ## v0.3.1 - 2026-12-23
 
 Patch release pinned to `3leaps/crucible` `v0.2.16` (`919f673`) with **no
@@ -97,41 +149,3 @@ and expanded consumer documentation and examples.
   `recordprims` `0.3.0` Rust crate.
 
 Details: [docs/releases/v0.3.0.md](docs/releases/v0.3.0.md).
-
----
-
-## v0.2.0 - 2026-12-15
-
-Minor release pinned to `3leaps/crucible` `v0.2.16` (`919f673`), adding the
-experimental Go `collection` package (`record-collection/v0`), removing the
-deprecated flat filesystem admission fields in Go and Rust, and bounding schema
-number-token conversion work.
-
-- **Breaking:** removed `InitOptions.AllowOverlay`, `InitOptions.AllowTmpfs`,
-  `OpenOptions.AllowOverlay`, and `OpenOptions.AllowTmpfs` in Go, and
-  `OpenOptions::allow_overlay` in Rust.
-  - Go migration: `InitOptions{AllowOverlay: true}` -> `InitOptions{FS: FSOptions{AllowOverlay: true}}` (same for `AllowTmpfs` and `OpenOptions`).
-  - Rust migration: `OpenOptions { allow_overlay: true, ..Default::default() }` -> `OpenOptions { fs: FsOptions { allow_overlay: true, ..Default::default() }, ..Default::default() }`.
-- **Experimental Go `collection` package (`github.com/3leaps/recordprims/collection`):**
-  Go-only implementation of the proposed `record-collection/v0` contract (shape
-  layer, `AppendCollection`, serving-mode `Verify`, collection-of-collections
-  guide and tests, and local benchmark harness). May change in a `0.2.x`
-  release while the contract is proposed.
-  - Verified `complete_at_write` closure is not offered in this release
-    (`AppendCollection` refuses it with `*ClosureRefusal` before publication;
-    `Verify` reports `closure_unproven`).
-  - Conformance ledger (`conformance/record-collection-v0-ledger.json`): 20 of
-    27 vectors passing (13 `shape`, 5 `serving`, 2 test-only `audit-test`), 7
-    deferred (6 `deferred-audit`, 1 `deferred-store`).
-  - **Rust crate:** carries the `allow_overlay` removal and number-token bound
-    only; **no collection support** in `0.2.0`.
-- **Bounded number-token conversion work (Go and Rust):** shape validation
-  refuses exponents with more than 18 significant digits as `local_limit`.
-- **Known limitation (Windows, Rust):** opening an existing lock file on
-  Windows rewrites its DACL to owner-only before verifying it, so a permissive
-  existing lock file is adopted rather than refused when the caller holds
-  `WRITE_DAC`.
-- One signed tag, `v0.2.0`, is the common source for the Go module and the
-  `recordprims` `0.2.0` Rust crate.
-
-Details: [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).

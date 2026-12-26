@@ -57,8 +57,8 @@ func (c *pinUnderSharedLockContext) Err() error {
 
 // heapHighWaterSampler polls lock-free runtime/metrics heap counters every
 // 200µs in a background goroutine (plus explicit Sample() checkpoints at page
-// and frame boundaries) to capture the true high-water live heap footprint of a
-// benchmark scenario without triggering stop-the-world ReadMemStats pauses.
+// and frame boundaries) to capture a sampled Go heap maximum for a benchmark
+// scenario without triggering stop-the-world ReadMemStats pauses.
 type heapHighWaterSampler struct {
 	mu               sync.Mutex
 	baseObjectsBytes uint64
@@ -431,8 +431,9 @@ func BenchmarkReadPageReplayCost(b *testing.B) {
 				b.Fatalf("expected zero-timeout LOCK_EX probe to fail with ErrLocked while ReadPage holds LOCK_SH, got %v", probeErr)
 			}
 
-			// Release the reader to begin its replay 200µs after the writer begins waiting
-			// on LOCK_EX, guaranteeing overlap at the blocking lock acquisition attempt.
+			// Start a 200µs timer immediately before the timed blocking LOCK_EX
+			// call so pinCtx.Release fires ~200µs after the wait begins under normal
+			// goroutine scheduling (without guaranteeing overlap across arbitrary stalls).
 			timer := time.AfterFunc(200*time.Microsecond, pinCtx.Release)
 			tLock := time.Now()
 			_, relEx, lockErr := acquireRootLockExclusive(store.root, store.fso, 30*time.Second)

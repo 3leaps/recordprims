@@ -7,7 +7,7 @@
 // through the root package's public API.
 //
 // Experimental: the record-collection/v0 contract is proposed, and this
-// package may change in a 0.3.x release while it is.
+// package may change in a 0.4.x release while it is.
 //
 // # Kinds
 //
